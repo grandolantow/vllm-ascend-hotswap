@@ -45,8 +45,9 @@ def forward(path, x):
 
 
 def micro(build):
-    if os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != "0":
-        raise RuntimeError("Device 0 only")
+    vis = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip()
+    if not vis or "," in vis:
+        raise RuntimeError(f"Single-card only: set ASCEND_RT_VISIBLE_DEVICES to one card ID (got {vis!r})")
     import torch
     import torch_npu
     torch.manual_seed(42)

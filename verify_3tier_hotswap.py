@@ -17,6 +17,7 @@ Tests on an isolated container (never touches host / or other containers):
 """
 
 import argparse
+import ast
 import concurrent.futures
 import json
 import os
@@ -288,72 +289,96 @@ def launch_server(
     return proc, log_path, boot_s
 
 
+def _is_triton_jit(fn_node: ast.AST) -> bool:
+    for dec in getattr(fn_node, "decorator_list", []):
+        src = ast.dump(dec)
+        if "jit" in src or "triton" in src:
+            return True
+    return False
+
+
 def build_tier1b_sampler_patch(orig_src: str) -> str:
-    """Create a semantically identical modified version of apply_top_k_top_p.py."""
-    marker = "def apply_top_k_top_p("
-    if marker not in orig_src:
-        raise ValueError("Cannot locate `def apply_top_k_top_p(` in apply_top_k_top_p.py")
-    # Inject a tiny lossless fast-path guard inside apply_top_k_top_p so AST diff detects change
-    # and the function is cleanly rebound & counted on every sampling call.
-    target = "    if k is None and p is None:\n        return logits"
-    if target in orig_src:
-        replacement = (
-            "    # [RedRSI Tier-1B Hot-Swap] lossless out-of-graph fast-path\n"
-            "    if k is None and p is None:\n"
-            "        return logits"
-        )
-        # Ensure AST body actually changes (comments alone are stripped by AST)
-        replacement = (
-            "    _orsi_tier1b_active = True\n"
-            "    if _orsi_tier1b_active and k is None and p is None:\n"
-            "        return logits"
-        )
-        return orig_src.replace(target, replacement, 1)
-    # Fallback: add a lossless local flag right after function signature line
+    """Create a semantically identical modified version of apply_top_k_top_p.py (AST-resilient across vllm-ascend versions)."""
+    tree = ast.parse(orig_src)
     lines = orig_src.splitlines()
-    out = []
-    injected = False
-    in_sig = False
-    for ln in lines:
-        out.append(ln)
-        if not injected and ln.startswith("def apply_top_k_top_p("):
-            in_sig = True
-        if in_sig and ln.rstrip().endswith(":"):
-            out.append("    _orsi_tier1b_fastpath = True")
-            in_sig = False
-            injected = True
+
+    def _first_exec_stmt(fn: ast.FunctionDef) -> Optional[ast.stmt]:
+        for stmt in fn.body:
+            if isinstance(stmt, ast.Expr) and isinstance(getattr(stmt, "value", None), ast.Constant) and isinstance(stmt.value.value, str):
+                continue
+            return stmt
+        return None
+
+    candidates: List[Tuple[int, ast.FunctionDef]] = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and not _is_triton_jit(node):
+            pri = 0 if node.name == "apply_top_k_top_p" else (1 if ("top_k" in node.name or "apply" in node.name) else 3)
+            candidates.append((pri, node))
+        elif isinstance(node, ast.ClassDef):
+            for sub in node.body:
+                if isinstance(sub, ast.FunctionDef) and not _is_triton_jit(sub) and not sub.name.startswith("__"):
+                    pri = 2 if ("top_k" in sub.name or "apply" in sub.name or "forward" in sub.name) else 4
+                    candidates.append((pri, sub))
+    if not candidates:
+        raise ValueError("Cannot locate any non-triton Python function in apply_top_k_top_p.py")
+    candidates.sort(key=lambda item: item[0])
+    target_fn = candidates[0][1]
+    stmt = _first_exec_stmt(target_fn)
+    if stmt is None:
+        raise ValueError(f"Empty function body in {target_fn.name}")
+    stmt_line = lines[stmt.lineno - 1]
+    indent = stmt_line[: len(stmt_line) - len(stmt_line.lstrip())]
+    out = lines[: stmt.lineno - 1] + [f"{indent}_orsi_tier1b_fastpath = True"] + lines[stmt.lineno - 1 :]
     return "\n".join(out) + "\n"
+
+
+def _replace_ascend_silu_forward_oot(orig_src: str, new_method_lines: List[str], prefix_code: str = "") -> str:
+    """Replace AscendSiluAndMul.forward_oot via AST line spans so it works across vllm-ascend versions."""
+    tree = ast.parse(orig_src)
+    lines = orig_src.splitlines()
+    target_cls = None
+    target_fn = None
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "AscendSiluAndMul":
+            target_cls = node
+            for sub in node.body:
+                if isinstance(sub, ast.FunctionDef) and sub.name == "forward_oot":
+                    target_fn = sub
+                    break
+            break
+    if target_cls is None or target_fn is None or target_fn.end_lineno is None:
+        raise ValueError("Cannot locate AscendSiluAndMul.forward_oot in activation.py")
+    fn_start = target_fn.lineno - 1
+    if target_fn.decorator_list:
+        fn_start = min(fn_start, target_fn.decorator_list[0].lineno - 1)
+    fn_end = target_fn.end_lineno
+    cls_line = lines[target_cls.lineno - 1]
+    cls_indent = cls_line[: len(cls_line) - len(cls_line.lstrip())]
+    method_indent = cls_indent + "    "
+    indented_method = [f"{method_indent}{ln}" if ln else "" for ln in new_method_lines]
+    updated = lines[:fn_start] + indented_method + lines[fn_end:]
+    if prefix_code:
+        cls_start = target_cls.lineno - 1
+        if target_cls.decorator_list:
+            cls_start = min(cls_start, target_cls.decorator_list[0].lineno - 1)
+        updated = updated[:cls_start] + prefix_code.strip().splitlines() + ["", ""] + updated[cls_start:]
+    return "\n".join(updated) + "\n"
 
 
 def build_tier2a_activation_pytorch_patch(orig_src: str) -> str:
     """Replace AscendSiluAndMul.forward_oot with an explicit PyTorch-NPU silu*gate rewrite."""
-    old_block = (
-        "class AscendSiluAndMul(SiluAndMul):\n"
-        "    def forward_oot(self, x: torch.Tensor) -> torch.Tensor:\n"
-        "        out = torch_npu.npu_swiglu(x)\n"
-        "        return out"
-    )
-    new_block = (
-        "class AscendSiluAndMul(SiluAndMul):\n"
-        "    def forward_oot(self, x: torch.Tensor) -> torch.Tensor:\n"
-        "        # [RedRSI Tier-2A Hot-Swap] in-graph PyTorch-NPU SiLU*Mul (recaptured into ACLGraph)\n"
-        "        d = x.shape[-1] // 2\n"
-        "        return torch.nn.functional.silu(x[..., :d]) * x[..., d:]"
-    )
-    if old_block not in orig_src:
-        raise ValueError("Cannot locate expected AscendSiluAndMul block in activation.py")
-    return orig_src.replace(old_block, new_block, 1)
+    method_lines = [
+        "def forward_oot(self, x: torch.Tensor) -> torch.Tensor:",
+        "    # [RedRSI Tier-2A Hot-Swap] in-graph PyTorch-NPU SiLU*Mul (recaptured into ACLGraph)",
+        "    d = x.shape[-1] // 2",
+        "    return torch.nn.functional.silu(x[..., :d]) * x[..., d:]",
+    ]
+    return _replace_ascend_silu_forward_oot(orig_src, method_lines)
 
 
 def build_tier2b_activation_triton_patch(orig_src: str) -> str:
     """Replace AscendSiluAndMul.forward_oot with a REAL @triton.jit Triton-Ascend kernel."""
-    old_block = (
-        "class AscendSiluAndMul(SiluAndMul):\n"
-        "    def forward_oot(self, x: torch.Tensor) -> torch.Tensor:\n"
-        "        out = torch_npu.npu_swiglu(x)\n"
-        "        return out"
-    )
-    triton_addition = '''
+    triton_kernel_code = '''
 import triton
 import triton.language as tl
 
@@ -380,31 +405,28 @@ def _orsi_silu_and_mul_kernel(
     silu_a = a * tl.sigmoid(a)
     y = (silu_a * b).to(out_ptr.dtype.element_ty)
     tl.store(out_ptr + row_id * stride_out_row + offs, y, mask=mask)
-
-
-class AscendSiluAndMul(SiluAndMul):
-    def forward_oot(self, x: torch.Tensor) -> torch.Tensor:
-        # [RedRSI Tier-2B Hot-Swap] REAL Triton-Ascend fused SiLU*Mul kernel recaptured into ACLGraph
-        d = x.shape[-1] // 2
-        x_2d = x.reshape(-1, 2 * d).contiguous()
-        n_rows = x_2d.shape[0]
-        out_2d = torch.empty((n_rows, d), dtype=x.dtype, device=x.device)
-        block_d = 1024
-        grid = (n_rows, (d + block_d - 1) // block_d)
-        _orsi_silu_and_mul_kernel[grid](
-            x_2d,
-            out_2d,
-            n_rows,
-            d,
-            x_2d.stride(0),
-            out_2d.stride(0),
-            BLOCK_D=block_d,
-        )
-        return out_2d.reshape(*x.shape[:-1], d)
 '''
-    if old_block not in orig_src:
-        raise ValueError("Cannot locate expected AscendSiluAndMul block in activation.py")
-    return orig_src.replace(old_block, triton_addition.strip(), 1)
+    method_lines = [
+        "def forward_oot(self, x: torch.Tensor) -> torch.Tensor:",
+        "    # [RedRSI Tier-2B Hot-Swap] REAL Triton-Ascend fused SiLU*Mul kernel recaptured into ACLGraph",
+        "    d = x.shape[-1] // 2",
+        "    x_2d = x.reshape(-1, 2 * d).contiguous()",
+        "    n_rows = x_2d.shape[0]",
+        "    out_2d = torch.empty((n_rows, d), dtype=x.dtype, device=x.device)",
+        "    block_d = 1024",
+        "    grid = (n_rows, (d + block_d - 1) // block_d)",
+        "    _orsi_silu_and_mul_kernel[grid](",
+        "        x_2d,",
+        "        out_2d,",
+        "        n_rows,",
+        "        d,",
+        "        x_2d.stride(0),",
+        "        out_2d.stride(0),",
+        "        BLOCK_D=block_d,",
+        "    )",
+        "    return out_2d.reshape(*x.shape[:-1], d)",
+    ]
+    return _replace_ascend_silu_forward_oot(orig_src, method_lines, prefix_code=triton_kernel_code)
 
 
 def run_phase_tier12(args: argparse.Namespace) -> Dict[str, Any]:
