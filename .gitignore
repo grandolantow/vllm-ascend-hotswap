@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.so
+*.o
+*.log
+*.zip
+build*/
+tmp*/
+results*.json
+.pytest_cache/
+.DS_Store
