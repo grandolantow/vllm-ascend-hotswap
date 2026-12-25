@@ -1,4 +1,4 @@
-"""Single canonical hot-swap helper module for RedRSI-Serve vLLM-Ascend piercing.
+"""Single canonical hot-swap helper module for RedRSI-Serve vLLM-Ascend hot-swap.
 
 Eliminates the upstream dual-module split (`redrsi_serve.sglang_hot_hook` vs bare
 `sglang_hot_hook`) so `_CALL_COUNTS` and `_EAGER_CALL_COUNTS` always share one
@@ -12,6 +12,8 @@ import sys
 from typing import Any, Dict, List
 
 _CALL_COUNTS: Dict[str, int] = {}
+_CAPTURE_CALL_COUNTS = {}
+_INFER_CALL_COUNTS = {}
 _EAGER_CALL_COUNTS: Dict[str, int] = {}
 
 
@@ -23,6 +25,7 @@ def _wrap_callable_with_counter(fn: Any, sym_key: str) -> Any:
     """Wrap a pure Python function with a lightweight execution counter."""
     if not inspect.isfunction(fn) or getattr(fn, "_orsi_counted", False):
         return fn
+    _CAPTURE_CALL_COUNTS[sym_key] = _INFER_CALL_COUNTS[sym_key] = 0
     _CALL_COUNTS[sym_key] = 0
     _EAGER_CALL_COUNTS[sym_key] = 0
 
@@ -30,6 +33,14 @@ def _wrap_callable_with_counter(fn: Any, sym_key: str) -> Any:
     def _counted(*args: Any, **kwargs: Any) -> Any:
         _CALL_COUNTS[sym_key] = _CALL_COUNTS.get(sym_key, 0) + 1
         _EAGER_CALL_COUNTS[sym_key] = _EAGER_CALL_COUNTS.get(sym_key, 0) + 1
+        npu = getattr(sys.modules.get("torch"), "npu", None)
+        try:
+            capturing = getattr(npu, "is_current_stream_capturing", lambda: False)()
+        except RuntimeError:
+            pass  # unknown stream state
+        else:
+            counts = _CAPTURE_CALL_COUNTS if capturing else _INFER_CALL_COUNTS
+            counts[sym_key] = counts.get(sym_key, 0) + 1
         return fn(*args, **kwargs)
 
     _counted._orsi_counted = True  # type: ignore[attr-defined]

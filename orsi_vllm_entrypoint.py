@@ -1,14 +1,12 @@
-"""Minimal fixed vLLM API entrypoint with authenticated `/orsi/control` route.
+"""Preserve the native launcher and add one authenticated local control route.
 
-Fixes upstream RedRSI-Serve P0-2 bug:
-- Removed `from __future__ import annotations` and hoisted FastAPI `Request` / `HTTPException`
-  so FastAPI resolves `request: Request` cleanly without `NameError`.
-
-Adds:
-- Tier-1A `hot_sched` & `get_sched` via EngineCore utility RPC (`orsi_hot_sched` / `orsi_get_sched`).
-- Tier-2 `hot_code` / `revert` / `reset_stats` / `freeze_stats` / `get_stats` / `commit` /
-  `inspect_targets` with 180s RPC timeout for ACLGraph recapture.
-- Tier-3B `sleep` / `wake_up` / `is_sleeping` / `probe_ipc` diagnostics.
+Integrates vllm-ascend-hotswap upgrades while retaining full RedRSI-Serve compatibility:
+- Fixes upstream P0-2 bug by removing `from __future__ import annotations` and hoisting
+  FastAPI `Request` / `HTTPException` so FastAPI resolves `request: Request` cleanly.
+- Adds Tier-1A `hot_sched` / `get_sched` via EngineCore utility RPC (`orsi_hot_sched` / `orsi_get_sched`).
+- Adds Tier-2 `inspect_targets`, `probe_ipc`, and configurable 180s RPC timeout for ACLGraph recapture.
+- Adds Tier-3B `sleep` / `wake_up` / `is_sleeping` diagnostics.
+- Preserves `operator_probe`, `profile_start`, `profile_stop`, `flush_cache`, and `--headless`.
 """
 
 import asyncio
@@ -18,12 +16,22 @@ import os
 import sys
 from typing import Any, Dict
 
-from fastapi import HTTPException, Request
+try:
+    from fastapi import HTTPException, Request
+except Exception:  # pragma: no cover - 0-dep unit test fallback when FastAPI is absent
+    class HTTPException(RuntimeError):  # type: ignore[no-redef]
+        def __init__(self, status_code: int = 500, detail: Any = "") -> None:
+            super().__init__(f"HTTP {status_code}: {detail}")
+            self.status_code = status_code
+            self.detail = detail
+
+    Request = Any  # type: ignore[misc,assignment]
 
 
 _COLLECTIVE_RPC_ACTIONS = frozenset(
     {
         "ping",
+        "operator_probe",
         "inspect_targets",
         "hot_code",
         "revert",
@@ -32,6 +40,7 @@ _COLLECTIVE_RPC_ACTIONS = frozenset(
         "get_stats",
         "commit",
         "probe_ipc",
+        "verify_weight_content_digest",
     }
 )
 
@@ -40,7 +49,7 @@ def attach_control(app: Any) -> Any:
     """Register the token-authenticated `/orsi/control` RPC route on a vLLM FastAPI app."""
     token = os.environ.get("OPEN_RSI_CONTROL_TOKEN", "")
     if not token:
-        raise RuntimeError("Resident control requires OPEN_RSI_CONTROL_TOKEN")
+        raise RuntimeError("Resident control requires a generation-specific token")
 
     async def control(request: Request) -> Dict[str, Any]:
         auth_header = request.headers.get("authorization", "")
@@ -52,7 +61,7 @@ def attach_control(app: Any) -> Any:
         client = request.app.state.engine_client
         core = client.engine_core
 
-        if action in _COLLECTIVE_RPC_ACTIONS:
+        if action in _COLLECTIVE_RPC_ACTIONS or (isinstance(action, str) and action.startswith("mk_")):
             command["run_dir"] = os.environ["OPEN_RSI_V12_CMD_DIR"]
             command["generation"] = os.environ["OPEN_RSI_ENGINE_GENERATION"]
             rpc_timeout = float(command.pop("rpc_timeout", 180.0))
@@ -70,30 +79,66 @@ def attach_control(app: Any) -> Any:
                 core.call_utility_all_async("orsi_hot_sched", updates),
                 timeout=20.0,
             )
-            return {"ok": all(r.get("ok") for r in results if isinstance(r, dict)), "results": results}
+            ok = bool(results) and all(isinstance(r, dict) and bool(r.get("ok")) for r in results)
+            return {"ok": ok, "results": results}
 
         if action == "get_sched":
             results = await asyncio.wait_for(
                 core.call_utility_all_async("orsi_get_sched"),
                 timeout=20.0,
             )
-            return {"ok": all(r.get("ok") for r in results if isinstance(r, dict)), "results": results}
+            ok = bool(results) and all(isinstance(r, dict) and bool(r.get("ok")) for r in results)
+            return {"ok": ok, "results": results}
+
+        if action == "revert_sched":
+            results = await asyncio.wait_for(
+                core.call_utility_all_async("orsi_revert_sched"),
+                timeout=20.0,
+            )
+            ok = bool(results) and all(isinstance(r, dict) and bool(r.get("ok")) for r in results)
+            return {"ok": ok, "results": results}
+
+        if action == "commit_sched":
+            results = await asyncio.wait_for(
+                core.call_utility_all_async("orsi_commit_sched"),
+                timeout=20.0,
+            )
+            ok = bool(results) and all(isinstance(r, dict) and bool(r.get("ok")) for r in results)
+            return {"ok": ok, "results": results}
 
         if action == "flush_cache":
             results = await asyncio.wait_for(
-                core.call_utility_all_async("reset_prefix_cache"),
+                core.call_utility_all_async("orsi_flush_cache" if os.environ.get("OPEN_RSI_SPIKE_ENABLE_SCHED_HOOK") == "1" else "reset_prefix_cache"),
                 timeout=30.0,
             )
-            return {"ok": True, "results": results}
+            ok = bool(results) and all(bool(r) for r in results)
+            return {"ok": ok, "results": results}
+
+        if action == "profile_start":
+            await client.start_profile(profile_prefix=command.get("profile_prefix"))
+            return {"ok": True}
+
+        if action == "profile_stop":
+            await client.stop_profile()
+            detach = {
+                "action": "profile_detach",
+                "run_dir": os.environ["OPEN_RSI_V12_CMD_DIR"],
+                "generation": os.environ["OPEN_RSI_ENGINE_GENERATION"],
+            }
+            groups = await core.call_utility_all_async(
+                "collective_rpc", "orsi_control", 20, (json.dumps(detach),), {}
+            )
+            return {"ok": all(worker.get("ok") for group in groups for worker in group)}
 
         if action == "sleep":
             level = int(command.get("level", 1))
             mode = str(command.get("mode", "abort"))
-            await asyncio.wait_for(
+            results = await asyncio.wait_for(
                 core.call_utility_all_async("sleep", level, mode),
                 timeout=180.0,
             )
-            return {"ok": True, "level": level, "mode": mode}
+            ok = all(r is not False for r in results) if isinstance(results, list) else results is not False
+            return {"ok": ok, "results": results, "level": level, "mode": mode}
 
         if action == "wake_up":
             tags = command.get("tags", None)
@@ -101,7 +146,8 @@ def attach_control(app: Any) -> Any:
                 core.call_utility_all_async("wake_up", tags),
                 timeout=240.0,
             )
-            return {"ok": True, "results": results}
+            ok = all(r is not False for r in results) if isinstance(results, list) else results is not False
+            return {"ok": ok, "results": results}
 
         if action == "is_sleeping":
             results = await asyncio.wait_for(
@@ -116,7 +162,28 @@ def attach_control(app: Any) -> Any:
     return app
 
 
+def _run_headless_worker() -> None:
+    from vllm.entrypoints.cli.serve import run_headless
+    from vllm.entrypoints.launchers.cli_args import make_arg_parser, validate_parsed_serve_args
+    from vllm.entrypoints.serve.utils.api_utils import cli_env_setup
+    from vllm.logger import configure_logging_from_args
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    cli_env_setup()
+    parser = make_arg_parser(FlexibleArgumentParser(description="vLLM Headless DP/TP Worker"))
+    args = parser.parse_args()
+    if getattr(args, "api_server_count", None) is None:
+        args.api_server_count = 0
+    configure_logging_from_args(args)
+    validate_parsed_serve_args(args)
+    run_headless(args)
+
+
 def main() -> None:
+    if "--headless" in sys.argv[1:]:
+        _run_headless_worker()
+        return
+
     from vllm.entrypoints.launchers.api_server import entry
 
     original_build_app = entry.build_app

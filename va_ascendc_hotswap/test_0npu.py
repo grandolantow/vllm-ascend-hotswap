@@ -70,11 +70,11 @@ class Tests(unittest.TestCase):
             worker.compilation_config = SimpleNamespace(cudagraph_mode="FULL_DECODE_ONLY")
             x = SimpleNamespace(shape=(2, 37888))
 
-            def capture():
+            def capture(retain_accepted=False):
                 for _ in range(8):
                     for layer in layers:
                         layer._forward_method(x)
-                return True, [], {}
+                return True, [], {"recaptured_graphs": 4}
 
             worker._clear_and_recapture_vllm_graphs = capture
 
