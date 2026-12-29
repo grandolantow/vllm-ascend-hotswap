@@ -970,7 +970,7 @@ class VllmWorker(Worker):
         compiled = self.plan.requires_compiler_invalidation
         selected = next(
             (m for path, m in instances if path == "model.norm" or path.endswith(".model.norm")),
-            None if compiled or not instances else instances[0][1],
+            instances[0][1] if instances else None,
         )
         if (compiled or isinstance(owner, type)) and selected is None:
             raise ConsistencyError("missing live operator")

@@ -25,14 +25,23 @@ def source(norm):
     if norm:
         from vllm_ascend.ops.layernorm import AscendRMSNorm as cls
 
-        op, change = "self.variance_epsilon", "(self.variance_epsilon + 1e-2)"
+        method = inspect.getsource(cls.forward_oot)
+        unfused = "torch_npu.npu_rms_norm(x, self.weight, self.variance_epsilon)"
+        if unfused in method:
+            op = unfused
+            change = (
+                "torch_npu.npu_rms_norm(x, self.weight, "
+                "self.variance_epsilon + 1e-2 if self.hidden_size > 256 else self.variance_epsilon)"
+            )
+        else:
+            op, change = "self.variance_epsilon", "(self.variance_epsilon + 1e-2)"
     else:
         from vllm_ascend.ops.activation import AscendSiluAndMul as cls
 
+        method = inspect.getsource(cls.forward_oot)
         op = "torch_npu.npu_swiglu(x)"
         change = f"({op} * 0.99)"
     original = inspect.getsource(cls)
-    method = inspect.getsource(cls.forward_oot)
     require(op in method and original.count(method) == 1, "unexpected operator implementation")
     changed = method.replace(op, change)
     return (
