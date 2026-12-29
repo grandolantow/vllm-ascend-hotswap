@@ -65,11 +65,17 @@ def can_share_cross_process_ipc(weights):
 def capture_weight_descriptors(model, weight_epoch=0):
     import torch
     import torch_npu
+    from .vllm_ascend import _sample_tensor_bytes
 
+    if hasattr(torch, "npu") and callable(getattr(torch.npu, "synchronize", None)):
+        try:
+            if not callable(getattr(torch.npu, "is_available", None)) or torch.npu.is_available():
+                torch.npu.synchronize()
+        except Exception:
+            pass
     for name, p in model.named_parameters():
         raw = p.detach()
-        cpu = raw.to("cpu").reshape(-1)[:65536] if raw.ndim > 1 else raw.reshape(-1)[:65536].to("cpu")
-        sample = hashlib.sha256(cpu.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
+        sample = hashlib.sha256(_sample_tensor_bytes(raw, torch)).hexdigest()
         yield WeightTensorDescriptor(
             name,
             tuple(p.shape),

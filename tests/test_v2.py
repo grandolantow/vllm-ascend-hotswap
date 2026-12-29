@@ -1215,6 +1215,40 @@ class Hardening(unittest.TestCase):
         raw.reshape.assert_not_called()
         raw.to.assert_called_once_with("cpu")
 
+    def test_npu_noncontiguous_nz_c0_16_acl_memcpy_sampling(self):
+        import ctypes
+
+        backing = (ctypes.c_ubyte * 16)(*range(16))
+        copied = []
+
+        def fake_memcpy(dst, dst_len, src, count, kind):
+            copied.append((dst_len, src, count, kind))
+            ctypes.memmove(dst, src, count)
+            return 0
+
+        fake_acl = NS(rt=NS(memcpy=fake_memcpy))
+        st = NS(nbytes=lambda: 16, data_ptr=lambda: ctypes.addressof(backing))
+        raw = NS(
+            device=NS(type="npu"),
+            shape=(4, 4),
+            dtype="torch.float8_e4m3fn",
+            stride=lambda: (1, 4),
+            storage_offset=lambda: 2,
+            element_size=lambda: 1,
+            numel=lambda: 16,
+            data_ptr=lambda: ctypes.addressof(backing) + 2,
+            untyped_storage=lambda: st,
+            to=Mock(side_effect=AssertionError("must not call .to('cpu') on NPU NZ tensor")),
+        )
+        raw.detach = lambda: raw
+        with patch.dict(sys.modules, {"acl": fake_acl, "torch_npu": NS(get_npu_format=lambda _: 37)}):
+            digest1, ptrs1 = _sample_weights(NS(named_parameters=lambda: [("w", raw)]), NS(uint8=0))
+            backing[2] = 99
+            digest2, _ = _sample_weights(NS(named_parameters=lambda: [("w", raw)]), NS(uint8=0))
+        self.assertEqual(ptrs1, [ctypes.addressof(backing) + 2])
+        self.assertNotEqual(digest1, digest2)
+        self.assertEqual(copied[0][2:], (14, 2))
+
     def test_backend_strip(self):
         class Backend:
             def __call__(self, gm):

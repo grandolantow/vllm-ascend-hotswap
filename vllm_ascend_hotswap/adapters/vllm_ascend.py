@@ -171,21 +171,71 @@ class _Sampler:
         return self.original(*args, **kw)
 
 
+def _sample_tensor_bytes(raw, torch, limit=65536):
+    """Sample up to `limit` raw storage bytes without triggering ACLNN format casts on NZ/C0_16."""
+    dev = getattr(raw, "device", None)
+    dev_type = getattr(dev, "type", None)
+    if dev_type == "npu":
+        try:
+            import acl
+            import ctypes
+        except ImportError:
+            acl = None
+        if acl is not None:
+            st = raw.untyped_storage()
+            nbytes = int(st.nbytes())
+            offset = min(int(raw.storage_offset()) * int(raw.element_size()), nbytes)
+            n = min(nbytes - offset, limit)
+            if n <= 0:
+                if raw.numel() > 0:
+                    raise RuntimeError("empty NPU storage for non-empty parameter")
+                return b""
+            ptr = int(st.data_ptr())
+            if ptr == 0:
+                raise RuntimeError("null NPU storage pointer for non-empty parameter")
+            buf = (ctypes.c_ubyte * n)()
+            ret = acl.rt.memcpy(ctypes.addressof(buf), n, ptr + offset, n, 2)
+            if ret != 0:
+                raise RuntimeError(f"acl.rt.memcpy D2H weight sample failed: rc={ret}")
+            return bytes(buf)
+    elif dev_type == "cpu":
+        st = raw.untyped_storage()
+        nbytes = int(st.nbytes())
+        offset = min(int(raw.storage_offset()) * int(raw.element_size()), nbytes)
+        n = min(nbytes - offset, limit)
+        return bytes(st[offset : offset + n]) if n > 0 else b""
+    # Keep rank >= 2 before .to("cpu") so CANN aclnnNpuFormatCast(NZ->ND) preserves Nz-dim == ND-dim + 2.
+    sample = (
+        raw.reshape(-1)[:limit].to("cpu").contiguous()
+        if len(raw.shape) <= 1
+        else raw.to("cpu").reshape(-1)[:limit].contiguous()
+    )
+    return sample.view(torch.uint8).numpy().tobytes()
+
+
 def _sample_weights(model, torch):
-    """Bound host transfers per tensor. Interpret NZ storage as bytes only on CPU."""
+    """Bound host transfers per tensor. Read raw physical bytes for NPU NZ/C0_16 & CPU tensors."""
     weights = hashlib.sha256()
     pointers = []
+    npu_mod = getattr(torch, "npu", None)
+    if npu_mod is not None and callable(getattr(npu_mod, "synchronize", None)):
+        try:
+            if not callable(getattr(npu_mod, "is_available", None)) or npu_mod.is_available():
+                npu_mod.synchronize()
+        except Exception:
+            pass
+    torch_npu = sys.modules.get("torch_npu")
     for name, p in model.named_parameters():
         pointers.append(p.data_ptr())
-        weights.update(json.dumps([name, list(p.shape), str(p.dtype), list(p.stride())]).encode())
         raw = p.detach()
-        # Keep rank >= 2 before .to("cpu") so CANN aclnnNpuFormatCast(NZ->ND) preserves Nz-dim == ND-dim + 2.
-        sample = (
-            raw.reshape(-1)[:65536].to("cpu").contiguous()
-            if len(p.shape) <= 1
-            else raw.to("cpu").reshape(-1)[:65536].contiguous()
-        )
-        weights.update(sample.view(torch.uint8).numpy().tobytes())
+        fmt = None
+        if getattr(getattr(raw, "device", None), "type", None) == "npu" and torch_npu is not None:
+            try:
+                fmt = int(torch_npu.get_npu_format(raw))
+            except Exception:
+                fmt = None
+        weights.update(json.dumps([name, list(p.shape), str(p.dtype), list(p.stride()), fmt]).encode())
+        weights.update(_sample_tensor_bytes(raw, torch))
     return weights.hexdigest(), pointers
 
 
