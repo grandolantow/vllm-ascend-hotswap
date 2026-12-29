@@ -1,17 +1,42 @@
 """One staging slot outside the committed LRU. Physical ownership follows descriptors."""
 
 import gc
+import itertools
 import sys
+import weakref
 from dataclasses import dataclass, field
 from typing import Any
 from .types import BankState as State, ConsistencyError, digest
+
+_GRAPH_SEQ = itertools.count(1)
+_GRAPH_IDS: dict[int, tuple[weakref.ref, int]] = {}
+
+
+def _evict_graph_uid(ref, addr):
+    cur = _GRAPH_IDS.get(addr)
+    if cur is not None and cur[0] is ref:
+        _GRAPH_IDS.pop(addr, None)
+
+
+def _graph_uid(graph):
+    addr = id(graph)
+    cur = _GRAPH_IDS.get(addr)
+    if cur is not None and cur[0]() is graph:
+        return cur[1]
+    uid = next(_GRAPH_SEQ)
+    try:
+        ref = weakref.ref(graph, lambda r, a=addr: _evict_graph_uid(r, a))
+    except TypeError:
+        return addr
+    _GRAPH_IDS[addr] = (ref, uid)
+    return uid
 
 
 def graph_identity_map(items):
     """Include every descriptor, even when several query lengths share one bucket."""
     grouped = {}
     for key, graph in items:
-        grouped.setdefault(str(getattr(key, "num_tokens", key)), []).append((repr(key), id(graph)))
+        grouped.setdefault(str(getattr(key, "num_tokens", key)), []).append((repr(key), _graph_uid(graph)))
     return {
         k: ids[0][1] if len(ids) == 1 else int(digest(sorted(ids))[:15], 16) for k, ids in grouped.items()
     }

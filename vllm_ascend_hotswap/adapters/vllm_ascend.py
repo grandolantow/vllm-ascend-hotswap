@@ -5,7 +5,7 @@ import gc
 from dataclasses import is_dataclass, replace
 from enum import Enum
 import json
-from types import UnionType
+from types import MethodType, UnionType
 from typing import get_args, get_origin
 import weakref
 import copy
@@ -102,6 +102,25 @@ def slot_digest(slots):
 
 # One assigned device per worker. The compiled graph owns the tensor lifetime.
 _TOUCH_BUFFERS = weakref.WeakValueDictionary()
+_COMPILED_MARK_STATE = None
+
+
+def _compiled_norm_witness(self, *args, **kwargs):
+    fn, touch, _ = _COMPILED_MARK_STATE
+    out = fn(self, *args, **kwargs)
+    if isinstance(out, tuple):
+        return (touch(out[0]), *out[1:])
+    return touch(out)
+
+
+def _compiled_owner_witness(*args, **kwargs):
+    fn, touch, selected_id = _COMPILED_MARK_STATE
+    out = fn(*args, **kwargs)
+    if id(args[0]) != selected_id:
+        return out
+    if isinstance(out, tuple):
+        return (touch(out[0]), *out[1:])
+    return touch(out)
 
 
 def compiled_touch():
@@ -957,20 +976,23 @@ class VllmWorker(Worker):
             raise ConsistencyError("missing live operator")
 
         if compiled:
+            if self.clean:
+                return
             touch = compiled_touch()
             registry_key = ("touch", marker.device)
             if registry_key in _TOUCH_BUFFERS:
                 raise ConsistencyError("occupied compiled witness device")
             _TOUCH_BUFFERS[registry_key] = marker
             self._compiled_buffer = (registry_key, marker)
-
-            def marked(*args, **kwargs):
-                out = fn(*args, **kwargs)
-                if args[0] is not selected:
-                    return out
-                if isinstance(out, tuple):
-                    return (touch(out[0]), *out[1:])
-                return touch(out)
+            global _COMPILED_MARK_STATE
+            prev_state = _COMPILED_MARK_STATE
+            _COMPILED_MARK_STATE = (fn, touch, id(selected))
+            stack.callback(lambda s=prev_state: globals().__setitem__("_COMPILED_MARK_STATE", s))
+            if getattr(getattr(selected, "_forward_method", None), "__func__", None) is fn:
+                stack.patch(selected, "_forward_method", MethodType(_compiled_norm_witness, selected))
+            else:
+                stack.patch(owner, key, _compiled_owner_witness)
+            return
         else:
 
             def marked(*args, **kwargs):

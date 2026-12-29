@@ -1009,7 +1009,7 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         config.assert_called_once_with(self.cfg)
         self.freeze.assert_called_once()
         self.assertFalse(self.w.banks.suspended_for_sleep)
-        self.assertEqual(self.w.boot_map, {"1": id(self.boot.graphs[DESC])})
+        self.assertEqual(self.w.boot_map, va.graph_identity_map(self.boot.graphs.items()))
 
 
 class Hardening(unittest.TestCase):
