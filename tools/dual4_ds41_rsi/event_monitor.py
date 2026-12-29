@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import time
@@ -22,6 +23,8 @@ SLOTS = ("slot_a_lat", "slot_b_tput")
 P0 = {"HSW_SILENT_BYPASS", "HSW_PARTIAL_RANK_COMMIT", "HSW_WEIGHT_CORRUPTION"}
 REJECTS = {
     "AGENT_SYNTAX_ERROR",
+    "AGENT_SCHEMA_REJECT",
+    "AGENT_RANGE_REJECT",
     "AGENT_DEAD_BRANCH_REJECT",
     "AGENT_ACCURACY_REJECT",
     "AGENT_INSUFFICIENT_SPEEDUP",
@@ -29,10 +32,22 @@ REJECTS = {
 }
 
 
+def normalize_tier(value):
+    match = re.fullmatch(r"(?:L)?([1-4])(?:_\w+)?", str(value).strip().upper())
+    return f"L{match[1]}" if match else "UNKNOWN"
+
+
+def error_signature(detail):
+    # Ignore ephemeral addresses, request IDs and rank prefixes, retain the cause.
+    text = " ".join(str(detail).split())
+    return re.sub(r"0x[0-9a-f]+|\b[0-9a-f]{32,64}\b|\brank[ =:]*(?:\d+)\b", "#", text, flags=re.I)
+
+
 def classify(event):
     issue = event.get("issue_classification", {})
     code = issue.get("code")
     severity = issue.get("severity", "NONE")
+    tier = normalize_tier(event.get("tier"))
     w = event.get("witness") or {}
     r = event.get("resources") or {}
     ranks = event.get("ranks") or []
@@ -55,7 +70,7 @@ def classify(event):
         or w.get("aot_loaded", 0) > 0
         or w.get("decode_py", 0) > 0
         or (
-            (event.get("tier") == "L2" or event.get("recapture_decode_graph") is True)
+            (tier == "L2" or event.get("recapture_decode_graph") is True)
             and w.get("min_rank_graph_replays") == 0
         )
         or w.get("aot_artifacts_loaded_delta", 0) > 0
@@ -119,9 +134,9 @@ def classify(event):
         else:
             severity = "NONE"
     sig = issue.get("root_error_sig")
-    key = (
-        f"{code}|{event.get('tier')}|{sorted(event.get('target_symbols', []))}|{event.get('phase')}|{sig}"
-    )
+    if not sig and severity == "P1_INFRA" and issue.get("detail"):
+        sig = error_signature(issue["detail"])
+    key = f"{code}|{tier}|{sorted(event.get('target_symbols', []))}|{event.get('phase')}|{sig}"
     return dict(
         severity=severity,
         code=code,

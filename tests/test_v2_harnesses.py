@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import asyncio
+import fcntl
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, AsyncMock
 import hashlib
@@ -274,6 +275,9 @@ class Transactions(Temporary):
         self.patch["intent"]["slots"]["attention@1"] = "def broken("
         res = ring_manager.transaction(None, self.work, "apply_patch", self.patch)
         self.assertTrue(res["server_untouched"])
+        issue = json.loads((self.work / "hotswap_events.jsonl").read_text())["issue_classification"]
+        self.assertEqual(issue["code"], "AGENT_SYNTAX_ERROR")
+        self.assertEqual(issue["root_error_sig"], "SyntaxError")
         self.assertEqual(evaluate(self.root)["p1_counts"], {})
 
     def test_clean_abort(self):
@@ -283,6 +287,110 @@ class Transactions(Temporary):
         self.assertTrue(event["clean_rollback"])
         self.assertFalse(event["server_untouched"])
         self.assertEqual(event["issue_classification"]["severity"], "NON_ISSUE")
+
+    def test_watchdog_lock_and_timeout_classification(self):
+        from urllib.error import URLError
+
+        ring_manager.transaction(self, self.work, "apply_patch", self.patch)
+        client = Mock()
+
+        def during_benchmark(*args):
+            data = ring_manager.sample(client, self.work)
+            self.assertEqual(data["resources"]["rank_sample"], "last_transaction")
+            client.open.assert_not_called()
+
+        with patch.object(ring_manager, "_benchmark", side_effect=during_benchmark):
+            ring_manager.benchmark(client, {}, self.work)
+
+        def timeout(*args, **kwargs):
+            self.assertEqual(kwargs["timeout"], 30)
+            with (self.work / ".bench.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            raise URLError(TimeoutError("timed out"))
+
+        for error in (timeout, TimeoutError("timed out")):
+            client.open.side_effect = error
+            data = ring_manager.sample(client, self.work)
+            self.assertEqual(data["resources"]["rank_sample"], "last_transaction")
+        events = list(map(json.loads, (self.work / "hotswap_events.jsonl").read_text().splitlines()))
+        self.assertEqual(len(events), 3)
+        for event in events[1:]:
+            issue = event["issue_classification"]
+            self.assertEqual(issue["severity"], "P2_ENV")
+            self.assertEqual(issue["code"], "ENV_WATCHDOG_RSS_TIMEOUT")
+        self.assertFalse(evaluate(self.root)["p1_counts"])
+        client.open.side_effect = ConnectionResetError("reset")
+        ring_manager.sample(client, self.work)
+        self.assertEqual(sum(evaluate(self.root)["p1_counts"].values()), 1)
+
+    def test_control_http_failure_preserves_trial_and_diagnoses_pending(self):
+        from urllib.error import HTTPError
+
+        self.patch["intent"]["requested_tier"] = "L2_HOT_GRAPH"
+        for pending, code in ((False, "HSW_UNEXPECTED_CONTROL_500"), (True, "HSW_RECOVERY_FENCE_TRIP")):
+            client = Mock()
+            client.control.side_effect = [
+                self.rows(),
+                HTTPError("http://localhost", 500, "control", {}, None),
+                {"pending": pending},
+            ]
+            result = ring_manager.transaction(client, self.work, "apply_patch", self.patch)
+            client.control.assert_called_with("tx_status")
+            self.assertEqual(result["verdict"], "RECOVERY_REQUIRED" if pending else "UNVERIFIED")
+            event = json.loads((self.work / "hotswap_events.jsonl").read_text().splitlines()[-1])
+            issue = event["issue_classification"]
+            self.assertEqual((issue["severity"], issue["code"]), ("P1_INFRA", code))
+            self.assertEqual(issue["root_error_sig"], "HTTPError")
+            self.assertEqual(event["tier"], "L2")
+            path = self.work / event["artifact_refs"]["candidate_diff"]
+            self.assertEqual(path.stem, event["trial_id"])
+            self.assertEqual(json.loads(path.read_text()), self.patch)
+        self.assertIn(SLOTS[0], evaluate(self.root)["fences"])
+        self.assertFalse((self.work / "active.json").exists())
+
+    def test_untouched_rejections_keep_distinct_causes_and_tiers(self):
+        def reject(reason, tier, **extra):
+            def control(op, **kwargs):
+                if op == "tx_apply":
+                    return dict(
+                        verdict="REJECTED",
+                        error=reason,
+                        effective_tier=tier,
+                        server_untouched=True,
+                        **extra,
+                    )
+                return self.control(op, **kwargs)
+
+            client = NS(control=control)
+            ring_manager.transaction(client, self.work, "apply_patch", self.patch)
+            return json.loads((self.work / "hotswap_events.jsonl").read_text().splitlines()[-1])
+
+        fingerprints = []
+        for reason, tier in (
+            ("missing live operator", 2),
+            ("runtime exceeds boot envelope", "l2"),
+            ("missing live operator", "L3_RUNTIME_RECONFIG"),
+        ):
+            event = reject(reason, tier)
+            issue = event["issue_classification"]
+            self.assertIn(event["tier"], ("L2", "L3"))
+            self.assertEqual(issue["severity"], "P1_INFRA")
+            self.assertEqual(issue["root_error_sig"], reason)
+            self.assertNotEqual(issue["code"], "AGENT_SYNTAX_ERROR")
+            fingerprints.append(issue["fingerprint"])
+        self.assertEqual(len(set(fingerprints)), 3)
+        for reason, code in (
+            ("invalid schema", "AGENT_SCHEMA_REJECT"),
+            ("max_num_seqs out of range", "AGENT_RANGE_REJECT"),
+            ("initialization change", "AGENT_L4_ESCALATED"),
+        ):
+            issue = reject(reason, 4, needs_cold_restart="initialization" in reason)[
+                "issue_classification"
+            ]
+            self.assertEqual((issue["code"], issue["severity"]), (code, "NON_ISSUE"))
+        self.assertEqual(evaluate(self.root)["distinct_p1_fingerprints"], 3)
 
     def test_fenced_heartbeat_is_one_incident(self):
         from io import BytesIO

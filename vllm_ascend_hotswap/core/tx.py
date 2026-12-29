@@ -349,6 +349,8 @@ class HotSwapTransactionController:
             phase = {}
             arm = None
             staging = False
+            materialized = False
+            votes = ()
             decided = False
             shadow = caps.supports_online_shadow_prepare and plan.effective_tier <= 2
 
@@ -391,6 +393,8 @@ class HotSwapTransactionController:
                 self._rows(votes, "prepare", base)
                 self._compare(votes)
                 vote = self._vote(votes, plan)
+                # Even a failed RPC may already have built on some ranks.
+                materialized = True
                 material = await timed("capture_ms", self.adapter.materialize, base, manifest, plan)
                 self._rows(material, "materialize", base)
                 self._compare(material)
@@ -556,21 +560,50 @@ class HotSwapTransactionController:
                         restored = await self._call(self.adapter.transition, "abort", base)
                         self._rows(restored, "abort", base)
                         self._compare(restored)
-                        rst = await self._witness("restored", base, plan, restore_probes)
-                        old = index_ranks(arm.ranks, self.ranks)
-                        if (
-                            not parity(rst.probes)
-                            or not rst.restore_accuracy_passed
-                            or any(
-                                r.bank_states != old[r.rank].bank_states
-                                or r.graph_map != old[r.rank].graph_map
-                                or r.incarnation != old[r.rank].incarnation
-                                or r.logical_state != old[r.rank].logical_state
-                                or r.pending_tx
-                                for r in rst.ranks
+                        untouched = (
+                            not materialized
+                            and not shadow
+                            and len(votes) == len(self.ranks)
+                            and {r.rank for r in votes} == set(self.ranks)
+                            and any(r.error for r in votes)
+                            and all(
+                                r.server_untouched is True
+                                and r.op == "prepare"
+                                and r.tx_id == self.env.tx_id
+                                and r.controller_term == self.term
+                                and r.version == base
+                                for r in votes
                             )
-                        ):
-                            raise RecoveryRequired("rollback not clean")
+                        )
+                        rst = await self._witness(
+                            "restored", base, plan, None if untouched else restore_probes
+                        )
+                        old = index_ranks(arm.ranks, self.ranks)
+                        reasons = []
+                        if not untouched:
+                            if not rst.probes:
+                                reasons.append("missing restore probes")
+                            for p in rst.probes:
+                                if not parity((p,)):
+                                    reasons.append(
+                                        f"probe {p.probe_id} actual={p.output_digest} "
+                                        f"expected={p.expected_digest}"
+                                    )
+                            if not rst.restore_accuracy_passed:
+                                reasons.append("restore_accuracy_passed=False")
+                        for r in rst.ranks:
+                            for field in ("bank_states", "graph_map", "incarnation", "logical_state"):
+                                actual, expected = getattr(r, field), getattr(old[r.rank], field)
+                                if actual != expected:
+                                    reasons.append(
+                                        f"rank {r.rank} {field} actual={actual!r} expected={expected!r}"
+                                    )
+                            if r.pending_tx is not None:
+                                reasons.append(f"rank {r.rank} pending_tx={r.pending_tx!r} expected=None")
+                        if reasons:
+                            with self.db:
+                                self._event("abort_verify_failed", {"reasons": reasons, "witness": rst})
+                            raise RecoveryRequired("rollback not clean: " + "; ".join(reasons))
                         await self._call(self.adapter.resume)
                         with self.db:
                             self._event("aborted", rst)

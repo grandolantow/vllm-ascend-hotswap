@@ -5,6 +5,7 @@ import asyncio
 from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 import gc
+import json
 import os
 from pathlib import Path
 import sys
@@ -403,6 +404,80 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(g.retired for g in self.captures))
         self.clean()
 
+    async def test_untouched_prepare_skips_canary_but_verifies_restored(self):
+        self.w.fault = "prepare"
+        self.link.probe = Mock(side_effect=AssertionError("unexpected canary"))
+        with self.assertRaisesRegex(ConsistencyError, "injected prepare"):
+            await self.tx.apply(self.intent, restore_probes=("base",))
+        self.assertIn("restored", self.link.ops)
+        self.assertNotIn("materialize", self.link.ops)
+        self.link.probe.assert_not_called()
+        self.assertFalse(self.tx.pending)
+
+    async def test_prepare_without_untouched_proof_still_runs_canary(self):
+        prepare = self.link.prepare
+
+        async def touched(*args):
+            (row,) = await prepare(*args)
+            return [replace(row, server_untouched=False)]
+
+        self.link.prepare = touched
+        self.w.fault = "prepare"
+        self.link.probe = Mock(return_value=[])
+        with self.assertRaisesRegex(RecoveryRequired, "missing restore probes"):
+            await self.tx.apply(self.intent, restore_probes=("base",))
+        self.link.probe.assert_called_once_with("restored", ("base",))
+        self.assertTrue(self.tx.pending)
+
+    async def test_abort_records_all_restored_rank_diffs_even_if_untouched(self):
+        witness = self.link.witness
+
+        async def dirty(env, stage, *args, **kwargs):
+            report = await witness(env, stage, *args, **kwargs)
+            if stage != "restored":
+                return report
+            (r,) = report.ranks
+            return replace(
+                report,
+                ranks=(
+                    replace(
+                        r,
+                        pending_tx="leak",
+                        bank_states={"bad": "lost"},
+                        graph_map={"bad": 0},
+                        incarnation=replace(r.incarnation, pid=r.incarnation.pid + 1),
+                        logical_state=replace(r.logical_state, dtype="changed"),
+                    ),
+                ),
+            )
+
+        self.link.witness = dirty
+        self.w.fault = "prepare"
+        with self.assertRaisesRegex(RecoveryRequired, "rollback not clean") as exc:
+            await self.tx.apply(self.intent, restore_probes=("base",))
+        self.assertTrue(self.tx.pending)
+        for field in ("bank_states", "graph_map", "incarnation", "logical_state", "pending_tx"):
+            self.assertIn("rank 0 " + field, str(exc.exception))
+        self.assertNotIn("restore_accuracy", str(exc.exception))
+
+    async def test_materialize_and_activate_abort_require_restoration_probes(self):
+        self.link.probe = Mock(return_value=[ProbeOutcome("boot", 1, ((1,),), "ok", "ok", True, 0)])
+        self.w.fault = "materialize"
+        with self.assertRaisesRegex(ConsistencyError, "injected materialize"):
+            await self.tx.apply(self.intent, restore_probes=("base",))
+        self.link.probe.assert_called_once_with("restored", ("base",))
+        self.link.probe.return_value = [ProbeOutcome("drift", 1, ((1,),), "bad", "good", False, 0)]
+        self.w.fault = "activate"
+        with self.assertRaisesRegex(RecoveryRequired, "probe drift actual=bad expected=good"):
+            await self.tx.apply(self.intent, restore_probes=("base",))
+        self.assertTrue(self.tx.pending)
+        (detail,) = self.tx.db.execute(
+            "SELECT detail FROM events WHERE phase='abort_verify_failed'"
+        ).fetchone()
+        event = json.loads(detail)
+        self.assertIn("probe drift actual=bad expected=good", event["reasons"])
+        self.assertEqual(event["witness"]["probes"][0]["probe_id"], "drift")
+
     async def test_pre_activation_error_aborts(self):
         self.w.fault = "activate"
         with self.assertRaisesRegex(ConsistencyError, "injected"):
@@ -738,6 +813,81 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
                 await self.tx.apply(replace(intent, recapture_clean_graph=True))
             self.clean()
 
+    async def test_token_subset_transaction_reads_back_in_caller_units(self):
+        descs = [GraphBankKey("FULL", n * 3, n, 3) for n in (1, 2, 3)]
+        self.boot.graphs = {d: Graph() for d in descs}
+        self.boot._decode_descs = {0: [descs[0], *descs]}
+        self.boot._capture_descs = {"FULL": descs}
+        self.boot.capture_sizes = [3, 6, 9]
+        self.w = self.worker()
+        self.link.workers = [self.w]
+
+        def capture(runner, *args, **kwargs):
+            manager = runner.cudagraph_manager
+            self.assertEqual(manager.capture_sizes, [3, 6, 9])
+            for d in manager._capture_descs["FULL"]:
+                self.w.stats.capture_call_counts[f"attention@{d.num_tokens}"] += 1
+                manager.graphs[d] = Graph(self.w.bucket_markers[d.num_tokens])
+            return {}
+
+        def probe(*args):
+            for d in descs[:2]:
+                self.runner.cudagraph_manager.run_fullgraph(d)
+            return [ProbeOutcome("decode", 1, ((1,),), "ok", "ok", True, 0)]
+
+        self.link.probe = probe
+        with patch.object(va, "_capture_model", capture):
+            updates = {"cuda_graph_bs": [3, 6]}
+            result = await self.tx.apply(replace(self.intent, slots={}, launch_updates=updates))
+            self.assertEqual(result.witness.ranks[0].runtime_readback, updates)
+            self.assertEqual(self.w.runtime.snapshot()["cuda_graph_bs"], [1, 2])
+            self.assertEqual(self.runner.cudagraph_manager.capture_sizes, [3, 6])
+            result = await self.tx.rollback()
+            self.assertEqual(result.witness.ranks[0].runtime_readback, {"cuda_graph_bs": [1, 2, 3]})
+            self.assertEqual(self.runner.cudagraph_manager.capture_sizes, [3, 6, 9])
+
+    async def test_coupled_limits_mirror_engine_and_rollback(self):
+        from vllm_ascend_hotswap.platform_hooks import _patch_engine_core_module
+
+        class Engine:
+            pass
+
+        _patch_engine_core_module(NS(EngineCore=Engine))
+        engine = Engine()
+        boot = dict(max_num_batched_tokens=4096, max_num_scheduled_tokens=4096)
+        self.cfg.scheduler_config = NS(max_num_seqs=8, **boot)
+        self.w.raw_worker.scheduler = NS(max_num_scheduled_tokens=4096)
+        engine.scheduler = NS(
+            scheduler_config=NS(max_num_seqs=8, **boot),
+            max_num_running_reqs=8,
+            max_num_scheduled_tokens=4096,
+        )
+
+        async def call(method, *args):
+            return [getattr(engine, method)(*args)]
+
+        engine.call_utility_all_async = call
+        mirror = AsyncVllmAscendHotSwapAdapter(NS(engine_core=engine), Admission())
+        updates = {"max_num_batched_tokens": 2048}
+        for apply, expected in ((True, 2048), (False, 4096)):
+            if apply:
+                result = await self.tx.apply(replace(self.intent, slots={}, launch_updates=updates))
+            else:
+                result = await self.tx.rollback()
+            (row,) = result.witness.ranks
+            self.assertEqual(row.runtime_readback, dict.fromkeys(boot, expected))
+            await mirror._scheduler_transition(
+                self.tx.env, "activate", [NS(error=None, post_apply_witness=row)]
+            )
+            await mirror._scheduler_transition(self.tx.env, "commit", [])
+            for cfg in (engine.scheduler.scheduler_config, self.cfg.scheduler_config):
+                self.assertEqual(
+                    (cfg.max_num_batched_tokens, cfg.max_num_scheduled_tokens), (expected, expected)
+                )
+            self.assertEqual(engine.scheduler.max_num_scheduled_tokens, expected)
+            self.assertEqual(self.w.raw_worker.scheduler.max_num_scheduled_tokens, expected)
+        self.assertEqual(updates, {"max_num_batched_tokens": 2048})
+
     async def test_runtime_scheduler_limits_apply_reject_and_rollback(self):
         self.cfg.scheduler_config = NS(
             max_num_seqs=8, max_num_batched_tokens=128, max_num_scheduled_tokens=100
@@ -745,7 +895,7 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         self.w.raw_worker.scheduler = NS(max_num_running_reqs=8, max_num_scheduled_tokens=100)
         for invalid in (
             {"max_num_seqs": 9},
-            {"max_num_batched_tokens": 80},
+            {"max_num_batched_tokens": 80, "max_num_scheduled_tokens": 100},
             {"cuda_graph_bs": []},
             {"cuda_graph_bs": [99]},
         ):
@@ -933,6 +1083,59 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         with patch.object(va, "reclaim_memory") as reclaim:
             self.assertTrue(extension.hybridrsi_control("reclaim"))
             reclaim.assert_called_once_with(self.npu)
+
+    async def test_deferred_compiled_module_alias_witness_under_freeze(self):
+        mod, caller = ModuleType("vllm.test_op"), ModuleType("vllm.test_model")
+        src = "def muls_add_triton(x): return x, 1"
+        exec(src, vars(mod))
+        caller.alias = mod.muls_add_triton
+        hidden = [mod.muls_add_triton]
+        self.w.plan = NS(
+            rollback=False,
+            requires_compiler_invalidation=True,
+            recapture_decode_graph=True,
+            affected_symbols=(mod.__name__ + ".muls_add_triton",),
+            recapture_clean_graph=False,
+            deleted_members=(),
+        )
+        self.w.intent = replace(
+            self.intent,
+            slots={},
+            modules=(ModulePatch(mod.__name__, "op.py", src, src.replace("1", "2")),),
+        )
+        self.w.manifest = {"kind": "apply"}
+        self.w._active_tx_id = "x"
+        self.w.native_meta = ()
+        marker = Scalar()
+        marker.device = "npu:0"
+        self.w.bucket_markers = {3: marker}
+        with (
+            patch.dict(sys.modules, {mod.__name__: mod, caller.__name__: caller}),
+            patch.object(va, "_TOUCH_BUFFERS", {}),
+            patch.object(va, "compiled_touch", return_value=lambda x: ("touched", x)),
+        ):
+            gc.freeze()
+            try:
+                self.w.stage()
+                checks, staged = self.w._deferred
+                self.assertNotIn("old", checks[0].__code__.co_freevars)
+                self.assertTrue(all(v is not mod.muls_add_triton for _, _, v in staged[0].changes))
+                with self.assertRaisesRegex(EscapedReferenceError, "refcount=5, expected=4, aliases=1"):
+                    self.w._activate_bindings()
+                hidden.clear()
+                self.w._activate_bindings()
+                with HookStack() as stack:
+                    self.w.patch_target(stack, (3,))
+                    self.assertIsNone(va._compiled_fn_witness.__closure__)
+                    self.assertIs(caller.alias, va._compiled_fn_witness)
+                    self.assertIs(mod.muls_add_triton, caller.alias)
+                    self.assertEqual(caller.alias(5), (("touched", 5), 2))
+                self.assertIs(mod.muls_add_triton, caller.alias)
+                self.assertEqual(caller.alias(5), (5, 2))
+                self.w.binder.finish("x", False)
+                self.assertEqual(caller.alias(5), (5, 1))
+            finally:
+                gc.unfreeze()
 
     async def test_dynamo_reset_then_strict_scan_and_draft_rebind(self):
         mod = ModuleType("vllm.test_norm")
@@ -1139,6 +1342,29 @@ class Hardening(unittest.TestCase):
             undo()
             self.assertEqual(vars(env), {"VLLM_USE_AOT_COMPILE": None})
 
+    def test_deferred_referrers_and_unreachable_cycles(self):
+        mod = ModuleType("fixture")
+        src = "def f():return 1"
+        exec(src, vars(mod))
+        checks = []
+        staged = stage_module_patch(
+            mod,
+            ModulePatch("fixture", "f.py", src, src.replace("1", "2")),
+            deferred_checks=checks,
+        )
+        self.assertTrue(staged.changes)
+        hidden = {"guard": mod.f}
+        cell = (lambda fn: lambda: fn)(mod.f)
+        with self.assertRaises(EscapedReferenceError) as exc:
+            checks[0]()
+        self.assertIn("dict[guard]", str(exc.exception))
+        self.assertIn("CellType", str(exc.exception))
+        self.assertIn("refcount=5, expected=3, aliases=0, forwards=0", str(exc.exception))
+        del cell
+        hidden["cycle"] = hidden
+        del hidden
+        checks[0]()
+
     def test_frozen_invisible(self):
         mod = ModuleType("fixture")
         exec("def f():return 1", vars(mod))
@@ -1151,6 +1377,7 @@ class Hardening(unittest.TestCase):
                     mod, ModulePatch("fixture", "f.py", "def f():return 1", "def f():return 2")
                 )
             self.assertTrue(ctx.exception.needs_cold_restart and ctx.exception.server_untouched)
+            self.assertIn("refcount=4, expected=3, aliases=0, forwards=0", str(ctx.exception))
         finally:
             gc.unfreeze()
 
@@ -1372,6 +1599,31 @@ assert any(r.path == '/orsi/control' for r in app.routes)
             check=True,
         )
 
+    def test_spec_decode_token_subset_and_request_precedence(self):
+        descs = [NS(num_tokens=n * 3, num_reqs=n) for n in (1, 2, 3)]
+        manager = NS(_decode_descs={0: descs}, _capture_descs={"FULL": descs}, capture_sizes=[3, 6, 9])
+        controller = va.VllmRuntimeController(
+            NS(model_runner=NS(cudagraph_manager=manager), vllm_config=NS())
+        )
+        boot = controller.snapshot()
+        self.assertEqual(boot["cuda_graph_bs"], [1, 2, 3])
+        for sizes, reqs, tokens in (([3], [3], [9]), ([3, 6], [1, 2], [3, 6]), ([2], [2], [6])):
+            self.assertTrue(controller.reconfigure({"cuda_graph_bs": sizes}))
+            self.assertEqual(controller.snapshot()["cuda_graph_bs"], reqs)
+            self.assertEqual(manager.capture_sizes, tokens)
+        for sizes in ([3, 6, 9], [1, 6], [6, 6], [True], [12]):
+            self.assertFalse(controller.reconfigure({"cuda_graph_bs": sizes}))
+        controller.restore(boot)
+        self.assertEqual(manager.capture_sizes, [3, 6, 9])
+        del manager._decode_descs
+        capture_only = va.VllmRuntimeController(
+            NS(model_runner=NS(cudagraph_manager=manager), vllm_config=NS())
+        )
+        self.assertEqual(capture_only.boot_sizes, [1, 2, 3])
+        self.assertTrue(capture_only.reconfigure({"cuda_graph_bs": [6]}))
+        self.assertEqual(capture_only.snapshot()["cuda_graph_bs"], [2])
+        self.assertEqual(manager.capture_sizes, [6])
+
     def test_full_decode_only_tables_and_live_snapshot(self):
         from vllm_ascend_hotswap.adapters.runtime import VllmRuntimeController
 
@@ -1393,7 +1645,7 @@ assert any(r.path == '/orsi/control' for r in app.routes)
         table = manager._decode_descs[key]
         self.assertEqual(table, [one, one, two])
         self.assertIsNone(table[4] if 4 < len(table) else None)
-        self.assertEqual(manager.capture_sizes, [1, 2])
+        self.assertEqual(manager.capture_sizes, [2, 4])
         self.assertEqual(manager._capture_descs["FULL"], [one, two])
         table.pop()
         self.assertEqual(controller.snapshot()["cuda_graph_bs"], [1])

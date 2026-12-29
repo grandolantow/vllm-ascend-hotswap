@@ -22,7 +22,15 @@ import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from tools.dual4_ds41_rsi.event_monitor import STOP, SLOTS, emit, evaluate, watch
+from tools.dual4_ds41_rsi.event_monitor import (
+    STOP,
+    SLOTS,
+    emit,
+    error_signature,
+    evaluate,
+    normalize_tier,
+    watch,
+)
 from tools.v2_950dt_verify.common import BOOT, IMAGE, SUITE, atomic, docker, idle, lease, require, smi
 from tools.v2_950dt_verify.online import Client
 
@@ -384,6 +392,13 @@ def prompts(p, concurrency):
 
 
 def benchmark(c, p, work):
+    work.mkdir(parents=True, exist_ok=True)
+    with (work / ".bench.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _benchmark(c, p, work)
+
+
+def _benchmark(c, p, work):
     scores = []
     for concurrency in p["concurrency"]:
         require(not (work.parent / STOP).exists(), "breaker tripped")
@@ -433,6 +448,9 @@ def transaction(c, work, action, patch):
     atomic(work / (trial + ".json"), patch)
     common = dict(
         trial_id=trial,
+        tier=normalize_tier(
+            change.get("requested_tier") or patch.get("requested_tier") or patch.get("tier")
+        ),
         iteration=patch.get("iteration"),
         target_symbols=list(change.get("slots", {}))
         + [x["module_name"] for x in change.get("modules", [])]
@@ -452,6 +470,7 @@ def transaction(c, work, action, patch):
                 work,
                 "apply",
                 code="AGENT_SYNTAX_ERROR",
+                root_error_sig=type(e).__name__,
                 phase="prepare",
                 verdict="REJECTED",
                 server_untouched=True,
@@ -459,6 +478,34 @@ def transaction(c, work, action, patch):
                 **common,
             )
             return dict(verdict="REJECTED", server_untouched=True, error=str(e))
+    op = "rollback" if rollback else "apply"
+    try:
+        return _control_transaction(c, work, op, patch, common)
+    except HTTPError as exc:
+        try:
+            pending = c.control("tx_status")["pending"]
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            pending = None
+        code = "HSW_RECOVERY_FENCE_TRIP" if pending else "HSW_UNEXPECTED_CONTROL_500"
+        verdict = "RECOVERY_REQUIRED" if pending else "UNVERIFIED"
+        emit(
+            work,
+            op,
+            code=code,
+            phase="abort",
+            verdict=verdict,
+            detail=str(exc),
+            root_error_sig=type(exc).__name__,
+            **common,
+        )
+        return dict(verdict=verdict, error=str(exc), pending=pending)
+
+
+def _control_transaction(c, work, op, patch, common):
+    rollback = op == "rollback"
+    saved = work / "active.json"
+    trial = common["trial_id"]
+    change = patch["intent"]
     before = c.control("tx_inspect")
     require(len(before) == 4 and {x["rank"] for x in before} == set(range(4)), "missing preflight rank")
     result = c.control(
@@ -469,7 +516,7 @@ def transaction(c, work, action, patch):
     )
     atomic(work / (trial + "_receipt.json"), result)
     common["artifact_refs"]["receipt"] = trial + "_receipt.json"
-    op = "rollback" if rollback else "apply"
+    common["tier"] = normalize_tier(result.get("effective_tier") or result.get("tier") or common["tier"])
     if result.get("verdict") not in ("RECOMPILED_VERIFIED", "HOT_VERIFIED"):
         status = c.control("tx_status")
         clean = False
@@ -480,10 +527,12 @@ def transaction(c, work, action, patch):
                 return {x["rank"]: (x["incarnation"], x["logical_state"], x["version"]) for x in rows}
 
             clean = identity(after) == identity(before) and c.control("check_cleanliness")["ok"]
-        reason = str(result.get("error") or result.get("reasons"))
+        reason = result.get("error") or result.get("reasons") or result.get("verdict", "missing verdict")
+        reason = "; ".join(map(str, reason)) if isinstance(reason, list) else str(reason)
         code = "HSW_RECOVERY_FENCE_TRIP" if status["pending"] else "HSW_ROLLBACK_DIRTY"
         untouched = result.get("server_untouched", False)
         if clean and not rollback:
+            code = "HSW_UNEXPECTED_WORKER_REJECT"
             if result.get("needs_cold_restart") or "unsupported tier" in reason:
                 code = "AGENT_L4_ESCALATED"
             elif "parity" in reason:
@@ -492,13 +541,22 @@ def transaction(c, work, action, patch):
                 code = "AGENT_DEAD_BRANCH_REJECT"
             elif "native artifact" in reason:
                 code = "HSW_ASCENDC_ABI_OR_HANDLE_BUG"
-            elif untouched:
-                code = "AGENT_SYNTAX_ERROR"
+            elif untouched and re.search(
+                r"\b(invalid schema|schema validation|schema error|unknown field|unexpected keyword argument)\b",
+                reason,
+                re.I,
+            ):
+                code = "AGENT_SCHEMA_REJECT"
+            elif untouched and re.search(
+                r"\b(out of range|must be positive|invalid range)\b", reason, re.I
+            ):
+                code = "AGENT_RANGE_REJECT"
         emit(
             work,
             op,
             code=code,
             detail=reason,
+            root_error_sig=error_signature(reason),
             phase="abort",
             verdict="REJECTED",
             server_untouched=untouched,
@@ -555,7 +613,6 @@ def transaction(c, work, action, patch):
         phase="commit",
         tx_id=result["tx_id"],
         verdict=result["verdict"],
-        tier=f"L{result['effective_tier']}",
         timings_ms=result["phase_timings"],
         incarnation_epoch=rows[0]["incarnation"]["incarnation_epoch"],
         cleanliness=dict(
@@ -572,8 +629,19 @@ def transaction(c, work, action, patch):
 
 
 def sample(c, work):
+    with (work / ".bench.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            data = telemetry(work)
+            data["resources"]["rank_sample"] = "last_transaction"
+            return data
+        return _sample_locked(c, work)
+
+
+def _sample_locked(c, work):
     try:
-        with c.open("/orsi/control", {"action": "rss_anatomy"}, timeout=10) as response:
+        with c.open("/orsi/control", {"action": "rss_anatomy"}, timeout=30) as response:
             data = telemetry(work, fresh=json.load(response)["results"])
         data["resources"]["rank_sample"] = "live"
     except OSError as exc:
@@ -583,10 +651,12 @@ def sample(c, work):
             if work.name not in evaluate(work.parent)["fences"]:
                 emit(work, "diagnostic", verdict="RECOVERY_REQUIRED", code="HSW_RECOVERY_FENCE_TRIP")
         else:
+            timeout = isinstance(getattr(exc, "reason", exc), TimeoutError)
             emit(
                 work,
                 "diagnostic",
-                code="HSW_COLLECTIVE_RPC_TIMEOUT",
+                code="ENV_WATCHDOG_RSS_TIMEOUT" if timeout else "HSW_COLLECTIVE_RPC_TIMEOUT",
+                severity="P2_ENV" if timeout else "P1_INFRA",
                 root_error_sig=type(exc).__name__,
                 detail=str(exc),
             )

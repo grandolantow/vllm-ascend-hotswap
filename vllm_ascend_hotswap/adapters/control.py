@@ -236,7 +236,7 @@ class AsyncVllmAscendHotSwapAdapter:
 
     async def witness(self, env, stage, version, plan, *, probes=()):
         outcomes = []
-        if stage in ("active", "restored", "restart"):
+        if stage in ("active", "restored", "restart") and probes is not None:
             from vllm import SamplingParams
 
             for p in probes:

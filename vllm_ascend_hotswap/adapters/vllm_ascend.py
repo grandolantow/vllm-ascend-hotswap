@@ -5,7 +5,7 @@ import gc
 from dataclasses import is_dataclass, replace
 from enum import Enum
 import json
-from types import MethodType, UnionType
+from types import MethodType, ModuleType, UnionType
 from typing import get_args, get_origin
 import weakref
 import copy
@@ -118,6 +118,14 @@ def _compiled_owner_witness(*args, **kwargs):
     out = fn(*args, **kwargs)
     if id(args[0]) != selected_id:
         return out
+    if isinstance(out, tuple):
+        return (touch(out[0]), *out[1:])
+    return touch(out)
+
+
+def _compiled_fn_witness(*args, **kwargs):
+    fn, touch, _ = _COMPILED_MARK_STATE
+    out = fn(*args, **kwargs)
     if isinstance(out, tuple):
         return (touch(out[0]), *out[1:])
     return touch(out)
@@ -811,6 +819,12 @@ class VllmWorker(Worker):
             if self.intent.launch_updates:
                 observed = self._runtime_values(self.runtime.snapshot())
                 if observed == self.runtime_expected:
+                    # Compare the actual dispatch table in requests first. The witness
+                    # uses the caller's units, including unambiguous token subsets.
+                    sizes = self.intent.launch_updates.get("cuda_graph_bs")
+                    if not self.plan.rollback and sizes and sizes != observed["cuda_graph_bs"]:
+                        tokens = dict(zip(self.runtime_expected["cuda_graph_bs"], sizes))
+                        observed["cuda_graph_bs"] = [tokens[n] for n in observed["cuda_graph_bs"]]
                     row = replace(row, runtime_readback=observed)
         return row
 
@@ -1022,10 +1036,12 @@ class VllmWorker(Worker):
             (m for path, m in instances if path == "model.norm" or path.endswith(".model.norm")),
             instances[0][1] if instances else None,
         )
-        if (compiled or isinstance(owner, type)) and selected is None:
+        if isinstance(owner, type) and selected is None:
             raise ConsistencyError("missing live operator")
 
         if compiled:
+            if isinstance(owner, ModuleType) and not callable(fn):
+                raise ConsistencyError("non-callable compiled target")
             if self.clean:
                 return
             touch = compiled_touch()
@@ -1038,7 +1054,13 @@ class VllmWorker(Worker):
             prev_state = _COMPILED_MARK_STATE
             _COMPILED_MARK_STATE = (fn, touch, id(selected))
             stack.callback(lambda s=prev_state: globals().__setitem__("_COMPILED_MARK_STATE", s))
-            if getattr(getattr(selected, "_forward_method", None), "__func__", None) is fn:
+            if isinstance(owner, ModuleType):
+                stack.patch(owner, key, _compiled_fn_witness)
+                # activate() clears staged. previous retains the exact rebound locations.
+                for mod, alias, _ in self.binder.previous[0]:
+                    if isinstance(mod, ModuleType) and vars(mod).get(alias) is fn:
+                        stack.patch(mod, alias, _compiled_fn_witness)
+            elif getattr(getattr(selected, "_forward_method", None), "__func__", None) is fn:
                 stack.patch(selected, "_forward_method", MethodType(_compiled_norm_witness, selected))
             else:
                 stack.patch(owner, key, _compiled_owner_witness)
@@ -1068,7 +1090,7 @@ class VllmWorker(Worker):
         return digest([slot_digest(self.slots), codes, [m.ref.sha256 for m in self.native_meta]])
 
     def _runtime_values(self, snapshot):
-        keys = self.intent.launch_updates
+        keys = self.runtime_expected
         if isinstance(snapshot, dict):
             return {k: snapshot[k] for k in keys if k in snapshot}
         if len(keys) == 1 and snapshot is not None:
@@ -1110,9 +1132,6 @@ class VllmWorker(Worker):
             if not runtime or self.intent.env_updates or self.plan.effective_tier not in (1, 3):
                 raise ConsistencyError("unsupported live runtime change")
             self.runtime_before = copy.deepcopy(runtime.snapshot())
-            prior = self._runtime_values(self.runtime_before)
-            if prior.keys() != self.intent.launch_updates.keys():
-                raise ConsistencyError("incomplete runtime snapshot")
             self.runtime_expected = (
                 self.runtime_history.get(self.logical.version)
                 if self.plan.rollback
@@ -1120,6 +1139,14 @@ class VllmWorker(Worker):
             )
             if self.runtime_expected is None:
                 raise ConsistencyError("missing committed runtime snapshot")
+            if isinstance(runtime, VllmRuntimeController) and not self.plan.rollback:
+                self.runtime_expected = runtime.effective_updates(self.runtime_expected)
+            prior = self._runtime_values(self.runtime_before)
+            if (
+                prior.keys() != self.runtime_expected.keys()
+                or not self.intent.launch_updates.keys() <= prior.keys()
+            ):
+                raise ConsistencyError("incomplete runtime snapshot")
             if not strict_rpc_ok(runtime.validate(self.runtime_expected, self.manifest["kind"])):
                 raise ConsistencyError("runtime exceeds boot envelope")
         if any(

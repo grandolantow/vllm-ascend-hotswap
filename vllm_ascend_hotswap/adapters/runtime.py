@@ -267,7 +267,7 @@ def _bucket_size(desc):
 
 
 def _live_sizes(manager):
-    for attr in ("_decode_descs", "_candidates"):
+    for attr in ("_decode_descs", "_candidates", "_capture_descs"):
         groups = getattr(manager, attr, None)
         if groups:
             size = _dispatch_size if attr == "_decode_descs" else _bucket_size
@@ -290,9 +290,12 @@ class VllmRuntimeController:
             {d.num_tokens for d in getattr(manager, "graphs", {})}
         )
         self.active = list(self.boot_sizes)
-        self.capture_sizes = list(getattr(manager, "capture_sizes", self.boot_sizes))
         self.candidates = deepcopy(getattr(manager, "_candidates", None) or None)
         self.capture_descs = deepcopy(getattr(manager, "_capture_descs", None))
+        self.token_to_reqs = {}
+        for group in (self.capture_descs or {}).values():
+            for d in group:
+                self.token_to_reqs.setdefault(d.num_tokens, set()).add(_bucket_size(d))
         self.decode_descs = {}
         for key, table in (getattr(manager, "_decode_descs", None) or {}).items():
             unique = {_dispatch_size(d): d for d in table}
@@ -304,9 +307,34 @@ class VllmRuntimeController:
         values["cuda_graph_bs"] = _live_sizes(getattr(self.runner, "cudagraph_manager", None))
         return values
 
+    def effective_updates(self, updates):
+        updates = dict(updates)
+        batched = updates.get("max_num_batched_tokens")
+        scheduled = getattr(self.sc, "max_num_scheduled_tokens", None)
+        if (
+            "max_num_scheduled_tokens" not in updates
+            and type(batched) is int
+            and type(scheduled) is int
+            and scheduled > batched
+        ):
+            updates["max_num_scheduled_tokens"] = batched
+        sizes = updates.get("cuda_graph_bs")
+        if (
+            isinstance(sizes, (list, tuple))
+            and all(type(n) is int for n in sizes)
+            and not set(sizes).issubset(self.boot_sizes)
+            and set(sizes) < self.token_to_reqs.keys()
+            and all(len(self.token_to_reqs[n]) == 1 for n in sizes)
+        ):
+            requests = [next(iter(self.token_to_reqs[n])) for n in sizes]
+            if set(requests).issubset(self.boot_sizes):
+                updates["cuda_graph_bs"] = requests
+        return updates
+
     def validate(self, updates, kind="apply"):
         if not updates or not updates.keys() <= {*SCHEDULER_KEYS, "cuda_graph_bs"}:
             return False
+        updates = self.effective_updates(updates)
         for key, value in updates.items():
             if key == "cuda_graph_bs":
                 if (
@@ -357,8 +385,12 @@ class VllmRuntimeController:
                         if (selected := [d for d in group if boot or _bucket_size(d) in allowed])
                     },
                 )
-        if hasattr(manager, "capture_sizes"):
-            manager.capture_sizes = list(self.capture_sizes if boot else active)
+        if self.capture_descs:
+            manager.capture_sizes = sorted(
+                {d.num_tokens for group in manager._capture_descs.values() for d in group}
+            )
+        elif hasattr(manager, "capture_sizes"):
+            manager.capture_sizes = list(active)
 
     def _write(self, updates):
         for key, value in updates.items():
@@ -393,7 +425,7 @@ class VllmRuntimeController:
     def reconfigure(self, updates, kind="apply"):
         if not self.validate(updates, kind):
             return False
-        return self._write(updates)
+        return self._write(self.effective_updates(updates))
 
     def restore(self, snapshot):
         return self._write(snapshot)

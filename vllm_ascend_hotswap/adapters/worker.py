@@ -431,7 +431,9 @@ class SerialAdapter:
 
     async def witness(self, envelope, stage, expected_version, plan, *, probes=()):
         outcomes = ()
-        if stage in ("active", "restored", "restart"):
+        # None requests a structural-only restored witness. Empty tuples still
+        # run the adapter's default canary after materialization.
+        if stage in ("active", "restored", "restart") and probes is not None:
             outcomes = tuple(self.probe(stage, probes))
         ranks = self.rpc(envelope, stage)
         return WitnessReport(

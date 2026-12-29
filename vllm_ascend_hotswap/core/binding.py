@@ -370,6 +370,7 @@ def scan_references(
         return aliases, forwards
     # B rejects visible immutable/indirect owners. C counts every direct
     # reference, including those hidden by gc.freeze or native registries.
+    expected_count = 3 + len(aliases) + len(forwards)
     for attempt in range(2):
         unexpected = {
             type(r).__name__
@@ -379,11 +380,38 @@ def scan_references(
             )
         }
         # 'old' is one local (or cell), getrefcount adds one temporary.
-        if not unexpected and sys.getrefcount(old) == 3 + len(aliases) + len(forwards):
+        refcount = sys.getrefcount(old)
+        if not unexpected and refcount == expected_count:
             return aliases, forwards
         if not attempt:
+            # Retry after dropping unreachable cycles, without a full heap
+            # collection on every successful scan. Frozen owners still count.
             gc.collect()
-    raise EscapedReferenceError(",".join(sorted(unexpected)) or "unaccounted frozen or native owner")
+    reason = ",".join(sorted(unexpected)) or _unaccounted_refs(old, owner, key, aliases, forwards)
+    raise EscapedReferenceError(
+        f"{reason} (refcount={refcount}, expected={expected_count}, "
+        f"aliases={len(aliases)}, forwards={len(forwards)})"
+    )
+
+
+def _unaccounted_refs(old, owner, key, aliases, forwards):
+    # Only inspect after measuring. Never repr arbitrary values or dump frame locals.
+    locations = {(id(vars(m)), name) for m, name in aliases}
+    if isinstance(owner, types.ModuleType):
+        locations.add((id(vars(owner)), key))
+    methods = {id(inst._forward_method) for inst, _ in forwards}
+    details = []
+    for ref in gc.get_referrers(old):
+        if isinstance(ref, dict):
+            for name, value in tuple(dict.items(ref)):
+                if value is old and (id(ref), name) not in locations:
+                    label = name[:80] if type(name) is str else type(name).__name__
+                    details.append(f"dict[{label}]")
+        elif isinstance(ref, types.CellType):
+            details.append("CellType")
+        elif id(ref) not in methods:
+            details.append(type(ref).__name__)
+    return ", ".join(sorted(details)) or "unaccounted frozen or native owner"
 
 
 def stage_module_patch(

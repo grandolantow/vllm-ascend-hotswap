@@ -211,11 +211,21 @@ class WitnessGate:
                     errors.append("unchanged or missing compiler artifact")
             evidence = []
             if plan.launch_updates and not generation:
+                requested = plan.launch_updates
+                scheduled, batched = "max_num_scheduled_tokens", "max_num_batched_tokens"
+                # The only implicit write allowed is a clamp to the requested batch
+                # limit. Rollback restores the prior pair, which may have differed.
+                if (
+                    batched in requested
+                    and scheduled not in requested
+                    and scheduled in (c.runtime_readback or {})
+                ):
+                    requested = {**requested, scheduled: requested[batched]}
                 if (
                     not c.runtime_readback
                     or b.runtime_readback != c.runtime_readback
-                    or c.runtime_readback.keys() != plan.launch_updates.keys()
-                    or (not plan.rollback and c.runtime_readback != plan.launch_updates)
+                    or c.runtime_readback.keys() != requested.keys()
+                    or (not plan.rollback and c.runtime_readback != requested)
                 ):
                     errors.append("missing or inconsistent runtime read-back")
                 else:
