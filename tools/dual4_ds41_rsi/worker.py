@@ -4,6 +4,19 @@ from pathlib import Path
 
 from tools.v2_950dt_verify.common import atomic
 from vllm_ascend_hotswap.adapters.vllm_ascend import HybridRsiVllmExtension, hsb_memory
+from vllm_ascend_hotswap.core.graph_bank import reclaim_memory
+
+
+def _reclaim_npu():
+    try:
+        import torch
+    except ModuleNotFoundError as exc:
+        if exc.name != "torch":
+            raise
+        return
+
+    if getattr(torch, "npu", None) is not None:
+        reclaim_memory(torch.npu)
 
 
 class RingWorker(HybridRsiVllmExtension):
@@ -28,6 +41,22 @@ class RingWorker(HybridRsiVllmExtension):
         )
 
     def hybridrsi_control(self, op, *args, **kwargs):
+        if op == "rebaseline_memory":
+            w = getattr(self, "_hybridrsi", None)
+            if (
+                w is None
+                or not getattr(self, "vahs_can_rebaseline", False)
+                or w.logical.version != "Base"
+                or w._active_tx_id is not None
+                or w.shadow is not None
+            ):
+                return dict(ok=False, error="rebaseline requires idle Base before the first trial")
+            _reclaim_npu()
+            self.vahs_boot = hsb_memory()
+            self.vahs_can_rebaseline = False
+            rank = w.identity.rank
+            atomic(Path(f"worker_{rank}.json"), dict(rank=rank, **self.vahs_boot))
+            return dict(ok=True, rank=rank, **self.vahs_boot)
         row = super().hybridrsi_control(op, *args, **kwargs)
         if op in ("check_cleanliness", "rss_anatomy"):
             return row
@@ -35,7 +64,10 @@ class RingWorker(HybridRsiVllmExtension):
         rank = w.identity.rank
         if op == "install":
             self.vahs_boot = hsb_memory()
+            self.vahs_can_rebaseline = True
             atomic(Path(f"worker_{rank}.json"), dict(rank=rank, **self.vahs_boot))
+        elif op in ("prepare", "shadow_prepare"):
+            self.vahs_can_rebaseline = False
         elif op == "activate" and not row.get("error"):
             self.vahs_post = row.get("post_apply_witness")
         elif op == "post_apply":
@@ -69,6 +101,9 @@ class RingWorker(HybridRsiVllmExtension):
             )
         elif op in ("commit", "abort"):
             w.assert_post_tx_clean()
+            self.vahs_can_rebaseline = False
+            if op == "commit" and (w.logical.version == "Base" or getattr(w.plan, "rollback", False)):
+                _reclaim_npu()
             atomic(
                 Path(f"worker_{rank}.json"),
                 dict(
@@ -83,3 +118,6 @@ class RingWorker(HybridRsiVllmExtension):
                 ),
             )
         return row
+
+    # The base class alias is bound to its own implementation at class creation.
+    hotswap_control = hybridrsi_control

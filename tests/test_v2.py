@@ -357,6 +357,64 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         await self.tx.rollback()
         self.clean()
 
+    async def test_plan_b_compiler_predicates_and_diagnostics(self):
+        from vllm_ascend_hotswap.core.types import CompilerWitness, CompiledOpBypassError
+        from vllm_ascend_hotswap.core.witness import WitnessGate
+
+        evaluate = WitnessGate.evaluate_clean
+        with patch.object(WitnessGate, "evaluate_clean", autospec=True, side_effect=evaluate) as gate:
+            await self.tx.apply(replace(self.intent, recapture_clean_graph=True))
+        instance, plan, arm, verified, post, active = gate.call_args.args
+        plan = replace(plan, requires_compiler_invalidation=True)
+        x = CompilerWitness("3", "3", True, 1, "boot", "ir", backend_compilations_delta=1)
+        y = replace(x, compiler_epoch=2)
+
+        def compiled(report, cw, breaks=0):
+            rank = replace(report.ranks[0], compiler_witness=cw, dynamo_graph_breaks_delta=breaks)
+            return replace(report, ranks=(rank,))
+
+        def check(before, after, breaks=0):
+            return evaluate(
+                instance,
+                plan,
+                arm,
+                compiled(verified, x),
+                compiled(post, before),
+                compiled(active, after, breaks),
+            )
+
+        self.assertTrue(check(y, y).plan_b_ir_equivalent)
+        with self.assertRaisesRegex(CompiledOpBypassError, "missing clean witness y"):
+            check(None, None)
+        with self.assertRaisesRegex(CompiledOpBypassError, "b!=y compiler_epoch"):
+            check(x, y)
+        changed = replace(y, compiler_artifact_digest_after="different")
+        with self.assertRaisesRegex(CompiledOpBypassError, "digest_after x=ir y=different"):
+            check(changed, changed)
+        bad = replace(
+            changed,
+            production_compatible=False,
+            compile_cache_hit=True,
+            aot_artifacts_loaded_delta=2,
+            dynamo_graph_breaks_delta=3,
+            backend_compilations_delta=0,
+        )
+        with self.assertRaises(CompiledOpBypassError) as err:
+            check(y, bad, 3)
+        for reason in (
+            "clean IR mismatch: rank=0",
+            "b!=y",
+            "production_compatible=False",
+            "aot=2",
+            "breaks=3",
+            "rank_breaks=3",
+            "compile_cache_hit=True",
+            "compilations=0",
+            "digest_after x=ir y=different",
+            "compilations(x,y)=(1,0)",
+        ):
+            self.assertIn(reason, str(err.exception))
+
     async def test_parity_failure_records_probe_evidence(self):
         import json
 
@@ -1951,6 +2009,87 @@ assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
             turbo.uninstall_turbo_camem_shadow(NS(CaMemAllocator=type("C", (), {})))
             self.assertIsNone(turbo._weight_digest)
             self.assertFalse(turbo._ALLOC_LIFETIME_IDS)
+
+    def test_plan_b_mode3_observer_resets_and_renames_symbols_only(self):
+        from vllm_ascend_hotswap.adapters.compiler import _analyze_fx_graph, _is_touch
+
+        class SymInt:
+            def __init__(self, expr):
+                self.expr = expr
+
+            def __repr__(self):
+                return self.expr
+
+        class Backend:
+            def __call__(self, gm):
+                return gm
+
+        def graph(a, b, touch=None, *, alpha=2, attr="weight", label="s2", change=False):
+            nodes = []
+
+            def node(op, target, *args, **kwargs):
+                item = NS(op=op, target=target, args=args, kwargs=kwargs, users=[], meta={})
+                nodes.append(item)
+                return item
+
+            def forward(t):
+                return t + 1
+
+            x = node("placeholder", "hidden_" + a)
+            node("placeholder", a).meta["example_value"] = SymInt(a)
+            node("placeholder", b).meta["example_value"] = SymInt(b)
+            weight = node("get_attr", attr)
+            expr = SymInt(f"2*{a} + {b}")
+            result = node("call_function", forward, x, weight, expr, object(), alpha=alpha, label=label)
+            if touch:
+                result = node("call_function", touch, result)
+            node("output", "output", (x if change else result,))
+            return NS(graph=NS(nodes=nodes))
+
+        clean = graph("s17", "s21")
+        expected = _analyze_fx_graph(clean)[0]
+        for target in (
+            "vahs_witness::touch",
+            "vahs_witness.touch.default",
+            "torch.ops.vahs_witness.touch.default",
+            "<OpOverload(op='vahs_witness.touch', overload='default')>",
+            NS(_schema=NS(name="vahs_witness::touch", overload_name="")),
+        ):
+            self.assertTrue(_is_touch(target))
+            self.assertEqual(_analyze_fx_graph(graph("s0", "s1", target))[0], expected)
+        for different in (
+            graph("s0", "s0"),
+            graph("s0", "s1", alpha=3),
+            graph("s0", "s1", attr="bias"),
+            graph("s0", "s1", label="s3"),
+            graph("s0", "s1", change=True),
+            graph("s0", "s1", "vahs_witness.touch.other"),
+            graph("s0", "s1", "aten.clone.default"),
+        ):
+            self.assertNotEqual(_analyze_fx_graph(different)[0], expected)
+
+        runner = NS(vllm_config=NS(compilation_config=NS(mode=3, cache_dir=None)))
+        observer = ScopedVllmBackendObserver(runner)
+        hook = va.NativeCompilerCacheHook(runner, observer, ())
+        hook.mode, hook.counters, hook.before, hook.aot_loaded_before = "3", {}, (0, 0), 0
+        hook.last_invalidation = dict(wrappers_reset_count=1, aot_compile_disabled_count=1)
+        hook._loaded = lambda: 0
+        boot = {"0": "boot"}
+        observer.regions = boot.copy()
+        results = []
+        with patch.dict(sys.modules, {"vllm.compilation.backends": NS(VllmBackend=Backend)}):
+            for gm in (graph("s0", "s1", "vahs_witness::touch"), clean):
+                prior = observer.regions.copy(), observer.matches.copy()
+                with HookStack() as stack:
+                    observer.attach(stack)
+                    Backend()(gm)
+                    ok, w = hook.verify_recompiled(boot)
+                    self.assertTrue(ok)
+                    self.assertEqual(w.backend_compilations_delta, 1)
+                    results.append(w.compiler_artifact_digest_after)
+                observer.restore(*prior)
+                self.assertEqual(observer.regions, boot)
+        self.assertEqual(results[0], results[1])
 
     def test_dynamic_fx_layout_and_renaming(self):
         from vllm_ascend_hotswap.adapters.compiler import _analyze_fx_graph, validate_w8a8_fusions

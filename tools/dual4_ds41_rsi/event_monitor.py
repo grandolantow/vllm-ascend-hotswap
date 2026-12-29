@@ -110,13 +110,10 @@ def classify(event):
             or r.get("memory_leak")
             or (
                 event.get("operation") == "rollback"
-                and any(
-                    r.get(k, 0) > 0
-                    for k in (
-                        "max_rank_alloc_delta_mb",
-                        "max_rank_reserved_delta_mb",
-                        "fd_delta_from_boot",
-                    )
+                and (
+                    r.get("max_rank_alloc_delta_mb", 0) > 4.0
+                    or r.get("max_rank_reserved_delta_mb", 0) > 64.0
+                    or r.get("fd_delta_from_boot", 0) > 0
                 )
             )
         ):
@@ -240,13 +237,26 @@ def _evaluate(root, now):
     peak = last.get("max_consecutive_same_p1_repeats", 0)
     p1 = Counter(last.get("p1_counts", {}))
     previous, streak, fences = (last.get(key, {}) for key in ("previous", "streak", "fences"))
+    history = last.get("rollback_alloc_history", {})
+    growth = last.get("last_rollback_growth", {})
     for row in sorted(rows, key=lambda x: x["mono_ns"]):
-        issue = classify(row)
         slot = row["track_id"]
+        resources = row.get("resources") or {}
+        if row["operation"] == "rollback" and "max_rank_alloc_delta_mb" in resources:
+            # Four consecutive samples prove three growth steps. Keep samples
+            # across incremental evaluations, never mix rings or include applies.
+            samples = history.setdefault(slot, [])
+            samples.append(resources["max_rank_alloc_delta_mb"])
+            del samples[:-4]
+            if len(samples) == 4 and all(b - a > 0.5 for a, b in zip(samples, samples[1:])):
+                row["resources"] = {**resources, "memory_leak": True}
+                growth[slot] = dict(code="HSW_MEMORY_LEAK", seq=row["seq"], samples_mb=samples.copy())
+        issue = classify(row)
         if issue["code"] == "HSW_RECOVERY_FENCE_TRIP" or row["verdict"] == "RECOVERY_REQUIRED":
             fences.setdefault(slot, row["mono_ns"])
         if row["operation"] == "confirm_restart" and row["verdict"] in ("RECOVERED", "HOT_VERIFIED"):
             fences.pop(slot, None)
+            history.pop(slot, None)
         if issue["severity"] == "P0_SFS":
             p0 += 1
         elif issue["severity"] == "P1_INFRA":
@@ -272,6 +282,8 @@ def _evaluate(root, now):
     state = dict(
         events=last.get("events", 0) + len(rows),
         positions=positions,
+        rollback_alloc_history=history,
+        last_rollback_growth=growth,
         previous=previous,
         streak=streak,
         fences=fences,

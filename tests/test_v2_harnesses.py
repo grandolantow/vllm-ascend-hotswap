@@ -430,6 +430,50 @@ class Breaker(Temporary):
     def add(self, i=0, **fields):
         return emit(self.root / SLOTS[i], "apply", **fields)
 
+    def test_rollback_memory_thresholds_and_strict_resources(self):
+        for key, value, leak in (
+            ("max_rank_alloc_delta_mb", 4.0, False),
+            ("max_rank_alloc_delta_mb", 4.001, True),
+            ("max_rank_reserved_delta_mb", 64.0, False),
+            ("max_rank_reserved_delta_mb", 64.001, True),
+            ("max_resident_banks", 3, True),
+            ("fd_delta_from_boot", 1, True),
+            ("memory_leak", True, True),
+        ):
+            with self.subTest(key=key, value=value):
+                row = emit(self.root / SLOTS[0], "rollback", resources={key: value})
+                issue = row["issue_classification"]
+                self.assertEqual(issue["code"], "HSW_MEMORY_LEAK" if leak else None)
+                self.assertEqual(issue["counts_toward_breaker"], leak)
+
+    def test_warmup_offsets_and_rolling_leak_across_monitor_restarts(self):
+        def rollback(slot, allocation):
+            emit(
+                self.root / SLOTS[slot],
+                "rollback",
+                resources=dict(max_rank_alloc_delta_mb=allocation, max_rank_reserved_delta_mb=2.0),
+            )
+
+        for _ in range(7):
+            rollback(0, 0.033)
+            rollback(1, 1.09)
+        self.assertEqual(evaluate(self.root)["p1_counts"], {})
+        for allocation in (0.25, 0.75, 1.5, 2.25):
+            rollback(0, allocation)
+            rollback(1, 1.09)
+            self.add(resources=dict(max_rank_alloc_delta_mb=99))
+            self.assertFalse(evaluate(self.root)["p1_counts"])
+        rollback(0, 3.0)
+        state = evaluate(self.root)
+        self.assertEqual(sum(state["p1_counts"].values()), 1)
+        self.assertEqual(state["last_rollback_growth"][SLOTS[0]]["code"], "HSW_MEMORY_LEAK")
+        self.assertEqual(state["rollback_alloc_history"][SLOTS[0]], [0.75, 1.5, 2.25, 3.0])
+        self.assertEqual(state["rollback_alloc_history"][SLOTS[1]], [1.09] * 4)
+        self.assertEqual(evaluate(self.root)["p1_counts"], state["p1_counts"])
+        rollback(0, 3.0)
+        rollback(0, 3.75)
+        self.assertEqual(evaluate(self.root)["p1_counts"], state["p1_counts"])
+
     def test_immediate_p0_and_exit(self):
         self.add(code="HSW_SILENT_BYPASS")
         self.assertTrue(cli(MONITOR, "--out", self.root, "--once", rc=42)["breaker_tripped"])
@@ -770,6 +814,85 @@ class LiveFixes(Temporary):
         self.assertEqual(c.completion.call_count, 3)
         for call in c.completion.call_args_list:
             self.assertEqual((len(call.args[0]), call.args[1]), (64, 8))
+
+    def test_rebaseline_rpc_and_reclaim_before_every_rollback_sample(self):
+        from vllm_ascend_hotswap.cli import attach_control
+
+        obj = worker.RingWorker()
+        w = obj._hybridrsi = NS(
+            identity=NS(rank=0, dp_rank=0),
+            logical=NS(version="Base"),
+            _active_tx_id=None,
+            shadow=None,
+            plan=NS(rollback=False),
+            banks=NS(committed_banks={}),
+            assert_post_tx_clean=Mock(),
+        )
+        obj.vahs_delta = {}
+        events = []
+        npu = NS(empty_cache=lambda: events.append("empty_cache"))
+
+        def memory():
+            events.append("sample")
+            return dict(
+                allocated_mb=10 if len(events) == 1 else 11.09,
+                reserved_mb=12,
+                rss_kib=10,
+                maps_count=1,
+                fd_count=2,
+            )
+
+        async def call(method, *args):
+            if method == "orsi_drain_status":
+                return [dict(ok=True, running=0, waiting=0, unfinished=0, batch_queue=0)]
+            self.assertEqual(method, "collective_rpc")
+            name, _, params, kwargs = args
+            return [[getattr(obj, name)(*params, **kwargs)]]
+
+        async def payload():
+            return {"action": "rebaseline_memory"}
+
+        app = NS(
+            state=NS(engine_client=NS(engine_core=NS(call_utility_all_async=call))),
+            add_api_route=Mock(),
+            add_middleware=Mock(),
+        )
+        with (
+            patch.dict(sys.modules, torch=NS(npu=npu)),
+            patch.dict(
+                os.environ,
+                VAHS_CONTROL_TOKEN="test",
+                VAHS_CMD_DIR=str(self.root),
+                VAHS_ENGINE_GENERATION="g",
+            ),
+            patch.object(worker, "atomic") as write,
+            patch.object(worker, "hsb_memory", side_effect=memory),
+            patch.object(
+                worker.HybridRsiVllmExtension, "hybridrsi_control", return_value={"tx_id": "tx"}
+            ),
+        ):
+            obj.hybridrsi_control("install")
+            self.assertEqual(obj.vahs_boot["allocated_mb"], 10)
+            attach_control(app)
+            endpoint = app.add_api_route.call_args.args[1]
+            result = asyncio.run(
+                endpoint(NS(app=app, headers={"authorization": "Bearer test"}, json=payload))
+            )
+            self.assertTrue(result["ok"])
+            self.assertEqual(obj.vahs_boot["allocated_mb"], 11.09)
+            self.assertFalse(obj.hybridrsi_control("rebaseline_memory")["ok"])
+            self.assertEqual(events, ["sample", "empty_cache", "sample"])
+            for tier, version, rollback in ((1, "Base", False), (2, "parent", True), (3, "Base", True)):
+                events.clear()
+                w.plan = NS(effective_tier=tier, rollback=rollback)
+                w.logical.version = version
+                obj.hybridrsi_control("commit")
+                self.assertEqual(events, ["empty_cache", "sample"])
+                self.assertEqual(write.call_args.args[1]["alloc_delta_mb"], 0)
+            events.clear()
+            w.logical.version, w.plan.rollback = "candidate", False
+            obj.hybridrsi_control("commit")
+            self.assertEqual(events, ["sample"])
 
     def test_runtime_only(self):
         obj = worker.RingWorker()

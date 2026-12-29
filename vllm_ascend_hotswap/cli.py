@@ -186,6 +186,13 @@ def attach_control(app: Any) -> Any:
             raise RecoveryRequired("sleep state mismatch")
 
     async def dispatch(command, action, client, core):
+        if action == "rebaseline_memory":
+            # This changes telemetry baselines. Use the authenticated, drained path.
+            results = await collective(core, "hybridrsi_control", action)
+            statuses = list(map(strict_rpc_ok, results))
+            if not statuses or any(statuses) != all(statuses):
+                raise RecoveryRequired("partial memory rebaseline")
+            return {"ok": all(statuses), "results": results}
         if action in _COLLECTIVE_RPC_ACTIONS or (isinstance(action, str) and action.startswith("mk_")):
             command["run_dir"] = setting("CMD_DIR")
             command["generation"] = setting("ENGINE_GENERATION")

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Callable, Any
 import os
 import re
-from types import CodeType
+from types import CodeType, FunctionType
 import tempfile
 import marshal
 import hashlib
@@ -22,7 +22,15 @@ from collections import Counter, deque
 
 
 def _is_touch(target):
-    return str(target).replace("::", ".") in ("vahs_witness.touch", "vahs_witness.touch.default")
+    schema = getattr(target, "_schema", None)
+    if getattr(schema, "name", None) is not None:
+        return schema.name == "vahs_witness::touch" and schema.overload_name in ("", "default")
+    name = str(target).removeprefix("torch.ops.").replace("::", ".")
+    return name in (
+        "vahs_witness.touch",
+        "vahs_witness.touch.default",
+        "<OpOverload(op='vahs_witness.touch', overload='default')>",
+    )
 
 
 def _norm_consumers(items):
@@ -40,7 +48,7 @@ def _norm_consumers(items):
             target = str(user.target).lower()
             if getattr(user, "op", None) == "output" or target == "output" or "lm_head" in target:
                 ends.add("output")
-            elif _is_touch(target):
+            elif _is_touch(user.target):
                 # A clone is transparent only at the unfused output boundary.
                 if not user.users or not all(
                     getattr(n, "op", None) == "output"
@@ -70,10 +78,64 @@ def _rotary_path(node):
 def _analyze_fx_graph(gm):
     nodes = list(gm.graph.nodes)
     matches = Counter()
-    touches = {id(n): n.args[0] for n in nodes if _is_touch(n.target)}
+    touches = {
+        id(n): n.args[0]
+        for n in nodes
+        if getattr(n, "op", "call_function") == "call_function"
+        and _is_touch(n.target)
+        and len(n.args) == 1
+        and not getattr(n, "kwargs", {})
+    }
     nodes = [n for n in nodes if id(n) not in touches]
     # Topological operands preserve dataflow and constants without FX's unstable SSA names.
     positions = {id(n): i for i, n in enumerate(nodes)}
+    symbols = {}
+    objects = {}
+    functions = {}
+
+    def symbol(match):
+        name = match[0]
+        return symbols.setdefault(name, f"{name[0]}_{len(symbols)}")
+
+    def captured(value):
+        # Never format tensors or arbitrary device objects while observing FX.
+        # Unknown captures must retain their identity within this worker.
+        if type(value) in (int, float, bool, str, bytes, type(None)):
+            return repr(value)
+        return (type(value).__qualname__, id(value))
+
+    def literal(value, *, target=False):
+        # Dynamo allocates new symbol numbers on reset. Alpha-rename only
+        # symbolic expressions, never user strings, constants or attribute paths.
+        cls = type(value)
+        if cls.__name__ in ("SymInt", "SymFloat", "SymBool") or cls.__module__.startswith("sympy."):
+            return (cls.__name__, re.sub(r"\b[suf]\d+\b", symbol, str(value)))
+        if isinstance(value, FunctionType):
+            # Fresh Python function objects can have the same implementation.
+            # Keep code, captured values and defaults, not the function address.
+            if value not in functions:
+                functions[value] = (
+                    value.__module__,
+                    value.__qualname__,
+                    hashlib.sha256(marshal.dumps(value.__code__)).hexdigest(),
+                    tuple(captured(v) for v in value.__defaults__ or ()),
+                    {k: captured(v) for k, v in (value.__kwdefaults__ or {}).items()},
+                    tuple(captured(c.cell_contents) for c in value.__closure__ or ()),
+                    {
+                        k: captured(value.__globals__[k])
+                        for k in value.__code__.co_names
+                        if k in value.__globals__
+                    },
+                )
+            return functions[value]
+        text = str(value) if target else repr(value)
+        # Only canonicalize address-only metadata with no opaque state.
+        # Keep aliasing (two references to one object vs two distinct objects).
+        if cls is object:
+            return ("object", objects.setdefault(id(value), len(objects)))
+        if text.startswith("<built-in method ") and " of type object at " in text:
+            return re.sub(r" at 0x[0-9a-fA-F]+>$", ">", text)
+        return text
 
     def operand(x):
         if id(x) in touches:
@@ -84,13 +146,31 @@ def _analyze_fx_graph(gm):
             return (type(x).__name__, [operand(v) for v in x])
         if isinstance(x, dict):
             return {str(k): operand(v) for k, v in x.items()}
-        return repr(x)
+        return literal(x)
 
     lines = []
     for node in nodes:
         op = getattr(node, "op", "")
-        target = "placeholder" if op == "placeholder" else str(node.target)
-        lines.append((op, target, operand(node.args), operand(getattr(node, "kwargs", {}))))
+        target = str(node.target)
+        if op == "placeholder":
+            # Anchor symbolic operands to input order even when a later
+            # expression mentions the second dimension before the first.
+            meta = getattr(node, "meta", {})
+            example = meta.get("example_value", meta.get("val"))
+            key = "placeholder"
+            if type(example).__name__ in ("SymInt", "SymFloat", "SymBool"):
+                key = ("placeholder", literal(example))
+        elif op == "get_attr" and type(vars(gm).get(target)).__name__ in (
+            "SymInt",
+            "SymFloat",
+            "SymBool",
+        ):
+            # Only symbolic attributes can be renamed. Weight and module
+            # paths remain part of the IR even if their shapes are identical.
+            key = literal(vars(gm)[target])
+        else:
+            key = literal(node.target, target=True)
+        lines.append((op, key, operand(node.args), operand(getattr(node, "kwargs", {}))))
         if "add_rms_norm_bias" in target:
             group = "add_rmsnorm_quant"
         elif "npu_rms_norm" in target:

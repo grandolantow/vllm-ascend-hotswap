@@ -375,7 +375,7 @@ class WitnessGate:
                 and c.decode_python_calls == b.decode_python_calls
                 and c.code_fingerprint
                 and v.code_fingerprint == b.code_fingerprint == c.code_fingerprint
-                and not c.dynamo_graph_breaks_delta
+                and (plan.requires_compiler_invalidation or not c.dynamo_graph_breaks_delta)
             ):
                 raise WitnessRejectedError("clean identity, code or marker drift")
             for bucket in map(str, plan.affected_buckets):
@@ -396,17 +396,44 @@ class WitnessGate:
                 raise WitnessRejectedError("clean host policy bypass")
             if plan.requires_compiler_invalidation:
                 x, y = v.compiler_witness, c.compiler_witness
-                if (
-                    not y
-                    or y != b.compiler_witness
-                    or not y.production_compatible
-                    or y.aot_artifacts_loaded_delta
-                    or y.dynamo_graph_breaks_delta
-                    or y.compile_cache_hit
-                    or y.backend_compilations_delta < 1
-                    or y.compiler_artifact_digest_after != x.compiler_artifact_digest_after
-                ):
-                    raise CompiledOpBypassError("clean IR mismatch")
+                reasons = []
+                if not x:
+                    reasons.append("missing marked witness x")
+                if not y:
+                    reasons.append("missing clean witness y")
+                if y != b.compiler_witness:
+                    changed = [
+                        name
+                        for name, value in vars(y or b.compiler_witness).items()
+                        if getattr(b.compiler_witness, name, None) != getattr(y, name, None)
+                    ]
+                    reasons.append("b!=y " + ",".join(changed))
+                if c.dynamo_graph_breaks_delta:
+                    reasons.append(f"rank_breaks={c.dynamo_graph_breaks_delta}")
+                if y:
+                    if not y.production_compatible:
+                        reasons.append("production_compatible=False")
+                    if y.aot_artifacts_loaded_delta:
+                        reasons.append(f"aot={y.aot_artifacts_loaded_delta}")
+                    if y.dynamo_graph_breaks_delta:
+                        reasons.append(f"breaks={y.dynamo_graph_breaks_delta}")
+                    if y.compile_cache_hit:
+                        reasons.append("compile_cache_hit=True")
+                    if y.backend_compilations_delta < 1:
+                        reasons.append(f"compilations={y.backend_compilations_delta}")
+                    if x and (
+                        not y.compiler_artifact_digest_after
+                        or y.compiler_artifact_digest_after != x.compiler_artifact_digest_after
+                    ):
+                        reasons.append(
+                            f"digest_after x={x.compiler_artifact_digest_after} "
+                            f"y={y.compiler_artifact_digest_after} "
+                            f"compilations(x,y)=({x.backend_compilations_delta},{y.backend_compilations_delta})"
+                        )
+                if reasons:
+                    raise CompiledOpBypassError(
+                        f"clean IR mismatch: rank={rank} " + "; ".join(reasons), report=active
+                    )
             elif not all(
                 c.capture_hits.get(s, 0) > 0
                 for s in (*plan.affected_symbols, *plan.affected_slots)
