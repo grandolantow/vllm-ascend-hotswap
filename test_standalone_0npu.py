@@ -12,7 +12,6 @@ or FastAPI required) to verify the Dec-24 hardened hot-swap control plane:
 """
 
 import asyncio
-import json
 import os
 import pathlib
 import sys

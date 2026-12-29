@@ -10,8 +10,10 @@ Python 3.11+ 适用。核心事务、引用扫描、图生命周期和验收计�
 python3 -m unittest discover -s tests -v
 python3 test_standalone_0npu.py && python3 test_control_plane_0npu.py
 python3 va_ascendc_hotswap/test_0npu.py
-ruff check vllm_ascend_hotswap tests
+ruff check .
 ```
+
+更多无上下文一键可运行 Demo（涵盖 0-NPU 三态 2PC 零税演练与 950DT 真机 L1/L2/L3/AscendC `.so` 演练）见 [`examples/v2_demos/README.md`](examples/v2_demos/README.md)。
 
 `tests/test_v2.py` 中的 `Transactions` 用模拟设备执行真实控制器和 worker，覆盖默认捕图、无标记重捕、预热、撤销、DP 故障和 HTTP 控制路径。它无法证明设备性能或实际融合。用 `core.cold_verify.check_zero_tax` 分别核验每种工作负载的原生 A/A、未挂载、提交后和回滚后数据。三阶段都需要相同工作负载、256 个贪心 token、kernel 计数和 trace 摘要。W8A8 还需要 QT01 的 KL 和 mismatch 数据。
 

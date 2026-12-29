@@ -16,8 +16,8 @@ for _p in (str(REPO_ROOT), str(ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from native import TAGS, manifest
-from verify_3tier_hotswap import GOLDEN_PROMPTS, http_json, stop_proc, wait_ready
+from native import TAGS, manifest  # noqa: E402
+from verify_3tier_hotswap import GOLDEN_PROMPTS, http_json, stop_proc, wait_ready  # noqa: E402
 
 PORT = int(os.environ.get("VA_PORT", "31888"))
 MODEL = os.environ.get("MODEL_PATH", "/mnt/weight/Qwen2.5-7B-Instruct")
@@ -38,7 +38,7 @@ def decode_metrics():
     url = f"http://127.0.0.1:{PORT}/metrics"
     with build_opener(ProxyHandler({})).open(url, timeout=15) as response:
         lines = response.read().decode().splitlines()
-    return [sum(float(l.split()[-1]) for l in lines if l.startswith(
+    return [sum(float(line.split()[-1]) for line in lines if line.startswith(
         "vllm:inter_token_latency_seconds_" + suffix + "{")) for suffix in ("count", "sum")]
 
 
@@ -108,7 +108,8 @@ def live(report, build):
 
     def evaluate(label, variant=None, changed=False):
         if variant:
-            if head!="Base":rpc("revert")
+            if head != "Base":
+                rpc("revert")
             rpc("hot_code", variant=variant)
         elif label.startswith("revert"):
             rpc("revert")
@@ -165,8 +166,8 @@ def live(report, build):
         report["server_returncode"] = proc.poll()
         raw = log.read_bytes()
         if offset is not None:
-            report["weight_reload_lines"] = [l for l in raw[offset:].decode(errors="replace").splitlines()
-                if re.search("Loading model weights|Model loading took|Loading safetensors", l, re.I)]
+            report["weight_reload_lines"] = [line for line in raw[offset:].decode(errors="replace").splitlines()
+                if re.search("Loading model weights|Model loading took|Loading safetensors", line, re.I)]
             checks["no_reload"] = not report["weight_reload_lines"]
         checks["allocator"] = b"NPUCachingAllocator" not in raw
         checks["stopped"] = proc.poll() is not None

@@ -461,10 +461,12 @@ def uninstall_turbo_camem_shadow(camem_mod=None):
         from vllm_ascend.device_allocator import camem as camem_mod
     cls=camem_mod.CaMemAllocator
     if "_vahs_orig_methods" in vars(cls):
-        for k,v in cls._vahs_orig_methods.items():
-            if v is None:delattr(cls,k)
-            else:setattr(cls,k,v)
-        del cls._vahs_orig_methods,cls._orsi_turbo_shadow_installed
+        for k, v in cls._vahs_orig_methods.items():
+            if v is None:
+                delattr(cls, k)
+            else:
+                setattr(cls, k, v)
+        del cls._vahs_orig_methods, cls._orsi_turbo_shadow_installed
     invalidate_weight_shadows()
     _weight_digest=None
     _ALLOC_LIFETIME_IDS.clear()
@@ -478,16 +480,21 @@ def sync_weight_epoch(weight_content_digest):
 
 release_weight_shadows=invalidate_weight_shadows
 
-from contextlib import contextmanager
+from contextlib import contextmanager  # noqa: E402
+
 
 @contextmanager
 def scoped_nz2_wakeup_bypass():
     from vllm_ascend.worker.worker import NPUWorker
-    old=vars(NPUWorker).get("wake_up")
+
+    old = vars(NPUWorker).get("wake_up")
     try:
-        if not install_nz2_wakeup_bypass():raise RuntimeError("NZ2 bypass unavailable")
+        if not install_nz2_wakeup_bypass():
+            raise RuntimeError("NZ2 bypass unavailable")
         yield
     finally:
-        if old is not None:NPUWorker.wake_up=old
-        elif "wake_up" in vars(NPUWorker):del NPUWorker.wake_up
-        _STATS["nz2_bypass_active"]=False
+        if old is not None:
+            NPUWorker.wake_up = old
+        elif "wake_up" in vars(NPUWorker):
+            del NPUWorker.wake_up
+        _STATS["nz2_bypass_active"] = False

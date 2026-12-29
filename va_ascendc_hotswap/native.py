@@ -1,13 +1,14 @@
 """Private, immutable extension images for the Qwen2.5 7B BF16 spike."""
 import hashlib
-from vllm_ascend_hotswap.adapters.native import NativeArtifactVerifier
-from vllm_ascend_hotswap.core import NativeArtifactRef
-REGISTRY=NativeArtifactVerifier()
 import json
 import os
 from pathlib import Path
 import sys
 
+from vllm_ascend_hotswap.adapters.native import NativeArtifactVerifier
+from vllm_ascend_hotswap.core import NativeArtifactRef
+
+REGISTRY = NativeArtifactVerifier()
 TAGS = ("v1_exact", "v2_causal_scale", "v3_retiled_exact")
 PINNED = {}
 CALLS = {}
@@ -15,11 +16,13 @@ CALLS = {}
 
 def manifest(build):
     build = Path(build).resolve()
-    if (build/"manifest.json").is_file():
-        refs=json.loads((build/"manifest.json").read_text())
-        if tuple(r["name"] for r in refs)!=TAGS or len({r["sha256"] for r in refs})!=3:raise ValueError("invalid versions")
-        for ref in refs:REGISTRY.verify_static(NativeArtifactRef(**ref))
-        return {r["name"]:r for r in refs}
+    if (build / "manifest.json").is_file():
+        refs = json.loads((build / "manifest.json").read_text())
+        if tuple(r["name"] for r in refs) != TAGS or len({r["sha256"] for r in refs}) != 3:
+            raise ValueError("invalid versions")
+        for ref in refs:
+            REGISTRY.verify_static(NativeArtifactRef(**ref))
+        return {r["name"]: r for r in refs}
     versions = {}
     for line in (build / "manifest").read_text().splitlines():
         name, tile, blocks, half, start, end, sha, path = line.split()

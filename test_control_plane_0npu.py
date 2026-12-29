@@ -50,7 +50,7 @@ class _FakeWorker:
 
 class TestControlPlane0NPU(unittest.TestCase):
     def test_end_to_end_control_plane_and_hotswap(self) -> None:
-        import shutil, tempfile
+        import shutil
         tmp_cmd_dir = tempfile.mkdtemp(prefix="vllm_ascend_hotswap_ut_")
         self.addCleanup(shutil.rmtree, tmp_cmd_dir, True)
         os.environ["OPEN_RSI_SPIKE_ENABLE_SCHED_HOOK"] = "1"
@@ -119,7 +119,8 @@ class CustomOp:
 
         class _FakeCoreClient:
             async def call_utility_all_async(self, method, *args):
-                if method=="orsi_drain_status":return [ec_mod.EngineCore.orsi_drain_status(fake_ec)]
+                if method == "orsi_drain_status":
+                    return [ec_mod.EngineCore.orsi_drain_status(fake_ec)]
                 if method == "orsi_get_sched":
                     return [ec_mod.EngineCore.orsi_get_sched(fake_ec)]
                 if method == "orsi_hot_sched":
@@ -179,7 +180,7 @@ class CustomOp:
         self.assertTrue(resp["results"][0]["ok"])
 
         # 2) Verify hot_code + idempotent CustomOp.register_oot + unified _CALL_COUNTS + revert
-        from vllm.model_executor.custom_op import CustomOp, op_registry_oot
+        from vllm.model_executor.custom_op import op_registry_oot
 
         orig_src = (
             "from vllm.model_executor.custom_op import CustomOp\n"

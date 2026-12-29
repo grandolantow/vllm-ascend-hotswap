@@ -166,8 +166,10 @@ def install():
 def uninstall():
     sys.meta_path[:]=[f for f in sys.meta_path if not isinstance(f,_Guard)]
     cls=getattr(sys.modules.get(_TARGET),"DeviceCommunicatorBase",None)
-    if hasattr(cls,"_vahs_originals"):
-        for k,v in cls._vahs_originals.items():
-            if v is not None:setattr(cls,k,v)
-            elif k in vars(cls):delattr(cls,k)
-        del cls._vahs_originals,cls._orsi_npu_ag_patched
+    if hasattr(cls, "_vahs_originals"):
+        for k, v in cls._vahs_originals.items():
+            if v is not None:
+                setattr(cls, k, v)
+            elif k in vars(cls):
+                delattr(cls, k)
+        del cls._vahs_originals, cls._orsi_npu_ag_patched
