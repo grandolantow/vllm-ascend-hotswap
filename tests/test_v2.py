@@ -1534,6 +1534,26 @@ class Hardening(unittest.TestCase):
         self.assertNotEqual(digest1, digest2)
         self.assertEqual(copied[0][2:], (14, 2))
 
+    def test_compound_l2_l3_recompile_vote_accepted(self):
+        from vllm_ascend_hotswap.core.tx import HotSwapTransactionController
+
+        tx = HotSwapTransactionController.__new__(HotSwapTransactionController)
+        tx.env = NS(manifest_digest="target_v1")
+        plan = NS(
+            effective_tier=3,
+            requires_compiler_invalidation=True,
+            affected_buckets=(3, 6),
+        )
+        rows = [
+            NS(
+                strategy="recompile_and_recapture",
+                recaptured_buckets=(3, 6),
+                resident_banks={"Base": "active"},
+            )
+        ]
+        votes = tx._vote(rows, plan)
+        self.assertEqual(len(votes), 1)
+
     def test_backend_strip(self):
         class Backend:
             def __call__(self, gm):

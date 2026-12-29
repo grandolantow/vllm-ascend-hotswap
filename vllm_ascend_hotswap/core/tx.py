@@ -250,6 +250,8 @@ class HotSwapTransactionController:
         }
         if plan.effective_tier == 3 and self.env.manifest_digest in rows[0].resident_banks:
             valid[3].add("reuse")
+        if plan.effective_tier == 3 and plan.requires_compiler_invalidation:
+            valid[3].add("recompile_and_recapture")
         if (
             strategy not in valid[plan.effective_tier]
             or buckets != (() if strategy == "reuse" else plan.affected_buckets or ())
