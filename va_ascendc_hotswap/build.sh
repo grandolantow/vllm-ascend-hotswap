@@ -2,19 +2,37 @@
 set -eu
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 p=$(python3 -c 'import sysconfig;print(sysconfig.get_path("purelib"))')
-c="${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-}}"
-for root in /usr/local/Ascend/cann /usr/local/Ascend/cann-* /usr/local/Ascend/ascend-toolkit/latest; do
-    if [[ -z "$c" && -d "$root" ]]; then c="$root"; fi
+c=""
+for root in "${ASCEND_HOME_PATH:-}" "${ASCEND_TOOLKIT_HOME:-}" /usr/local/Ascend/cann /usr/local/Ascend/cann-* /usr/local/Ascend/ascend-toolkit/latest; do
+    [[ -n "$root" && -d "$root" ]] || continue
+    if [[ -x "$root/bin/bisheng" || ( -n "${BISHENG:-}" && -x "$BISHENG" && -d "$root/include" ) ]]; then
+        c="$root"
+        break
+    fi
 done
 if [ -z "$c" ]; then
     echo "ERROR: Set ASCEND_HOME_PATH or ASCEND_TOOLKIT_HOME (source CANN set_env.sh first)" >&2
     exit 1
 fi
-arch="${NPU_ARCH:-dav-3510}"
+export ASCEND_HOME_PATH="$c"
+arch="${VAHS_NPU_ARCH:-${NPU_ARCH:-dav-3510}}"
+export NPU_ARCH="$arch"
+includes=()
+for inc in "$c/asc/include" "$c/aarch64-linux/asc/include" "$c/include/ascendc" \
+    "$c/aarch64-linux/include/ascendc" "$c/include" "$c/aarch64-linux/include" \
+    "$c"/{,aarch64-linux/}include/ascendc/{basic_api,highlevel_api,impl} \
+    "$c"/{,aarch64-linux/}{asc/include/,include/ascendc/,include/,}ops_nn/ascendc \
+    "$c"/opp/built-in/op_impl/ai_core/tbe/{impl,impl/ops_nn}/ascendc; do
+    [[ ! -d "$inc" ]] || includes+=("-I$inc")
+done
 mkdir -p "$1"
 set -- "$(realpath "$1")"
 export PYTHONPATH="$SCRIPT_DIR/..${PYTHONPATH:+:$PYTHONPATH}"
-abi=$(python3 -c 'from vllm_ascend_hotswap.adapters.native import compute_runtime_abi_tag; print(compute_runtime_abi_tag())')
+abi_output=$(python3 -c 'from vllm_ascend_hotswap.adapters.native import compute_runtime_abi_tag; print(compute_runtime_abi_tag())')
+abi=$(grep -m1 '^vahs1-[^[:space:]]*$' <<< "$abi_output") || {
+    echo "ERROR: missing VAHS runtime ABI tag" >&2
+    exit 1
+}
 cxx=$(python3 -c 'import torch; print(int(torch._C._GLIBCXX_USE_CXX11_ABI))')
 tmp=$(mktemp -d "$1/.build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -29,8 +47,8 @@ tag="0x"+hashlib.sha256(spec.encode()+pathlib.Path(src,"swiglu.asc").read_bytes(
 note=dict(abi_version=1,abi_tag=abi,witness_capable=True,artifact_tag_u64=tag,init_symbol="PyInit_va_native",entry_symbol="run")
 pathlib.Path(d,"abi.h").write_text("#define VAHS_NOTE "+json.dumps(json.dumps(note))+"\n#define VAHS_TAG "+tag+"ULL\n")
 PYABI
-    bisheng -x asc --npu-arch="$arch" -O2 -fPIC -DTILE=$tile -DBLOCKS=$blocks -DHALF_SCALE=$scale \
-        -I"$c/asc/include" -I"$c/include" -c "$SCRIPT_DIR/swiglu.asc" -o "$d/k.o"
+    "${BISHENG:-$c/bin/bisheng}" -x asc --npu-arch="$arch" -O2 -fPIC -DTILE=$tile -DBLOCKS=$blocks -DHALF_SCALE=$scale \
+        "${includes[@]}" -c "$SCRIPT_DIR/swiglu.asc" -o "$d/k.o"
     g++ -I"$d" -DTILE="$tile" -D_GLIBCXX_USE_CXX11_ABI="$cxx" -std=c++17 -O1 -fPIC -fvisibility=hidden -shared "$SCRIPT_DIR/binding.cpp" "$d/k.o" \
         -I"$(python3 -c 'import sysconfig;print(sysconfig.get_path("include"))')" -I"$p/torch/include" -I"$p/torch/include/torch/csrc/api/include" \
         -I"$p/torch_npu/include" -I"$c/include" -L"$p/torch/lib" -L"$p/torch_npu/lib" -L"$c/lib64" \

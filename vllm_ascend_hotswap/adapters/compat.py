@@ -1,5 +1,6 @@
 """Legacy JSON RPC names for the v2 worker. Eager observation ends on commit/revert."""
 
+from vllm_ascend_hotswap.adapters.attach import setting
 import os
 import sys
 import inspect
@@ -99,10 +100,10 @@ class RSIWorkerExtension(HybridRsiVllmExtension):
 
     def orsi_control(self, serialized: str) -> Dict[str, Any]:
         command = json.loads(serialized)
-        root = os.environ.get("OPEN_RSI_V12_CMD_DIR", "")
+        root = setting("CMD_DIR", "")
         if not root or command.get("run_dir") != root:
             raise ValueError("Worker belongs to a different experiment generation")
-        generation = os.environ.get("OPEN_RSI_ENGINE_GENERATION", "")
+        generation = setting("ENGINE_GENERATION", "")
         if not generation or command.get("generation") != generation:
             raise ValueError("Worker process generation mismatch")
 

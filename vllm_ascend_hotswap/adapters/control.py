@@ -1,10 +1,13 @@
 """Hold ingress through the last streaming frame. EngineCore supplies the drain vote."""
 
 import asyncio
+import os
+import logging
 from time import monotonic_ns, time_ns
 from uuid import uuid4
 from ..core.types import (
     RecoveryRequired,
+    FencedError,
     ConsistencyError,
     PauseReceipt,
     RankReceipt,
@@ -15,6 +18,7 @@ from ..core.types import (
     digest,
 )
 from ..core.witness import parity
+from .runtime import SCHEDULER_KEYS
 from .vllm_ascend import to_wire, from_wire, assigned_devices
 
 
@@ -96,13 +100,33 @@ class AsyncVllmAscendHotSwapAdapter:
 
     def __init__(self, client, gate):
         self.client, self.core, self.gate = client, client.engine_core, gate
-        self.ranks = frozenset(range(len(assigned_devices())))
-        self.dp = 1
+        pc = getattr(getattr(client, "vllm_config", None), "parallel_config", None) or getattr(
+            client, "parallel_config", None
+        )
+        self.dp = getattr(pc, "data_parallel_size", 1)
+        count = self.dp * getattr(pc, "tensor_parallel_size", 1)
+        if os.getenv("ASCEND_RT_VISIBLE_DEVICES") or os.getenv("RSI_ALLOWED_CARDS"):
+            devices = assigned_devices()
+            if pc is None:
+                count = len(devices)
+        self.ranks = frozenset(range(count))
+        self.scheduler_tx = None
         self.prefix_cache = True  # require receipts until inspection proves otherwise
+
+    async def hotswap_control(self, op, *args, **kwargs):
+        return await collective(self.core, "hybridrsi_control", op, *to_wire(args), **to_wire(kwargs))
+
+    hybridrsi_control = hotswap_control
+
+    async def check_cleanliness(self):
+        return await self.hotswap_control("check_cleanliness")
+
+    async def rss_anatomy(self):
+        return await self.hotswap_control("rss_anatomy")
 
     async def rpc(self, op, *args, **kwargs):
         try:
-            rows = await collective(self.core, "hybridrsi_control", op, *to_wire(args), **kwargs)
+            rows = await self.hotswap_control(op, *args, **kwargs)
             if len(rows) != len(self.ranks):
                 raise RecoveryRequired("partial collective")
             if op in ("pause", "resume", "install", "discard_shadow"):
@@ -141,12 +165,62 @@ class AsyncVllmAscendHotSwapAdapter:
 
     async def resume(self, env):
         await self.rpc("resume", env)
-        rows = await self.core.call_utility_all_async("orsi_reclaim_host_memory")
-        if not rows or len(rows) != self.dp or not all(map(strict_rpc_ok, rows)):
-            raise RecoveryRequired("incomplete host reclaim")
+        try:
+            rows = await self.core.call_utility_all_async("orsi_reclaim_host_memory")
+            if not rows or len(rows) != self.dp or not all(map(strict_rpc_ok, rows)):
+                logging.getLogger(__name__).warning("incomplete optional host reclaim")
+        except Exception as exc:
+            logging.getLogger(__name__).warning("optional host reclaim unavailable: %s", exc)
+
+    async def _scheduler_transition(self, env, op, rows):
+        # The worker's config is a process-local copy. Mirror only unanimous
+        # readbacks on the scheduler that actually admits requests.
+        if op == "activate" and rows and all(r.post_apply_witness and not r.error for r in rows):
+            values = [
+                {
+                    k: v
+                    for k, v in (r.post_apply_witness.runtime_readback or {}).items()
+                    if k in SCHEDULER_KEYS
+                }
+                for r in rows
+            ]
+            if any(v != values[0] for v in values):
+                raise ConsistencyError("scheduler readback disagreement")
+            if not values[0]:
+                return
+            updates = values[0]
+            method, args = "orsi_hot_sched", (updates, any(v is None for v in updates.values()))
+        elif op in ("abort", "commit") and self.scheduler_tx == env.tx_id:
+            method, args = ("orsi_revert_sched", ()) if op == "abort" else ("orsi_commit_sched", (True,))
+        else:
+            return
+        try:
+            replies = await self.core.call_utility_all_async(method, *args)
+            if len(replies) != self.dp or {r["dp_rank"] for r in replies} != set(range(self.dp)):
+                raise RecoveryRequired("incomplete scheduler result")
+        except Exception as exc:
+            raise RecoveryRequired("uncertain scheduler delivery") from exc
+        if not all(map(strict_rpc_ok, replies)):
+            if op == "activate" and all(r.get("ok") is False for r in replies):
+                raise ConsistencyError("scheduler rejected updates")
+            raise RecoveryRequired("partial scheduler update")
+        if op == "activate":
+            self.scheduler_tx = env.tx_id
+            for reply in replies:
+                after = reply.get("after", {})
+                if any(
+                    after.get(k) != (v if v is not None else after.get("max_num_batched_tokens"))
+                    for k, v in updates.items()
+                ):
+                    raise ConsistencyError("scheduler did not apply requested limits")
+        else:
+            self.scheduler_tx = None
 
     async def transition(self, env, op, base, target=None, *, replace=False, preserve_prewarm=False):
+        if op in ("activate", "commit", "clean") and target != env.manifest_digest:
+            raise FencedError("wrong target")
         rows = await self.rpc(op, env, base, replace_workers=replace, preserve_prewarm=preserve_prewarm)
+        await self._scheduler_transition(env, op, rows)
         if op == "inspect":
             self.dp = rows[0].logical_state.dp_size
             self.prefix_cache = any(row.capabilities.prefix_cache for row in rows)

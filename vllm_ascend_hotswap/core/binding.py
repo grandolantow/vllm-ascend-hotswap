@@ -280,13 +280,16 @@ class EscapedReferenceError(ConsistencyError):
         )
 
 
-def scan_references(owner, key, instances=(), *, engine_modules=None, rebind_module_aliases=False):
+def scan_references(
+    owner, key, instances=(), *, engine_modules=None, rebind_module_aliases=False, deferred_checks=None
+):
     """Return locations only. Never retain a target in the inventory itself."""
+    instances = tuple(instances)
     old = vars(owner)[key]
     if isinstance(old, (functools.cached_property, functools._lru_cache_wrapper)):
         raise EscapedReferenceError("cached wrapper")
     if isinstance(old, (staticmethod, classmethod, property)):
-        if sys.getrefcount(old) != 3:
+        if deferred_checks is None and sys.getrefcount(old) != 3:
             raise EscapedReferenceError("descriptor")
         old = old.fget if isinstance(old, property) else old.__func__
     if not callable(old) or isinstance(old, type):
@@ -325,10 +328,35 @@ def scan_references(owner, key, instances=(), *, engine_modules=None, rebind_mod
             if value is old:
                 raise EscapedReferenceError("instance alias")
             if isinstance(value, types.MethodType) and value.__func__ is old:
-                if name != "_forward_method" or value.__self__ is not inst or sys.getrefcount(value) != 3:
+                if (
+                    name != "_forward_method"
+                    or value.__self__ is not inst
+                    or (deferred_checks is None and sys.getrefcount(value) != 3)
+                ):
                     raise EscapedReferenceError("escaped bound method")
                 forwards.append((inst, key))
     value = None
+    if deferred_checks is not None:
+        # Dynamo retains compiled functions until reset. Keep locations and IDs only.
+        expected = [(id(o), k) for o, k in (*aliases, *forwards)]
+        original_id = id(vars(owner)[key])
+
+        def recheck():
+            new_aliases, new_methods = scan_references(
+                owner,
+                key,
+                instances,
+                engine_modules=engine_modules,
+                rebind_module_aliases=rebind_module_aliases,
+            )
+            if (
+                id(vars(owner)[key]) != original_id
+                or [(id(o), k) for o, k in (*new_aliases, *new_methods)] != expected
+            ):
+                raise EscapedReferenceError("binding changed during compiler reset")
+
+        deferred_checks.append(recheck)
+        return aliases, forwards
     # B rejects visible immutable/indirect owners. C counts every direct
     # reference, including those hidden by gc.freeze or native registries.
     for attempt in range(2):
@@ -356,6 +384,7 @@ def stage_module_patch(
     engine_modules=None,
     allowed_deletions=(),
     rebind_module_aliases=False,
+    deferred_checks=None,
 ):
     changed, removed, startup = analyze_python_ast_diff(patch.original_source, patch.new_source)
     if removed - set(allowed_deletions) or startup:
@@ -377,6 +406,7 @@ def stage_module_patch(
                 key,
                 instances,
                 engine_modules=engine_modules,
+                deferred_checks=deferred_checks,
                 rebind_module_aliases=rebind_module_aliases,
             )
             alias_map[id(owner), key] = aliases
@@ -449,7 +479,7 @@ class HotBinder:
         self.journals = {}
         self.rollback_of = None
 
-    def inverse(self, version, counters=None):
+    def inverse(self, version, counters=None, *, deferred_checks=None):
         if version not in self.journals:
             _cold("missing binding journal")
         changes, methods, bound = self.journals[version]
@@ -457,7 +487,11 @@ class HotBinder:
         for owner, key, _ in changes:
             if key in vars(owner):
                 aliases, _ = scan_references(
-                    owner, key, [m for m, _ in methods], rebind_module_aliases=True
+                    owner,
+                    key,
+                    [m for m, _ in methods],
+                    rebind_module_aliases=True,
+                    deferred_checks=deferred_checks,
                 )
                 if any((id(o), k) not in locations for o, k in aliases):
                     raise EscapedReferenceError("new alias outside the rollback journal")

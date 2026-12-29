@@ -14,6 +14,8 @@ from vllm_ascend_hotswap.core import RecoveryRequired, ConsistencyError, strict_
 import asyncio
 import hmac
 import json
+from vllm_ascend_hotswap.adapters.attach import setting
+from vllm_ascend_hotswap.adapters.runtime import allow_nz2
 import os
 import sys
 from typing import Any
@@ -50,7 +52,7 @@ _COLLECTIVE_RPC_ACTIONS = frozenset(
 
 def attach_control(app: Any) -> Any:
     """Register the token-authenticated `/orsi/control` RPC route on a vLLM FastAPI app."""
-    token = os.environ.get("OPEN_RSI_CONTROL_TOKEN", "")
+    token = setting("CONTROL_TOKEN", "")
     if not token:
         raise RuntimeError("Resident control requires a generation-specific token")
 
@@ -58,9 +60,9 @@ def attach_control(app: Any) -> Any:
     # A process restart cannot silently reopen a durable pending transaction.
     import sqlite3
 
-    root = os.getenv("OPEN_RSI_V12_CMD_DIR")
+    root = setting("CMD_DIR")
     ledger = root and os.path.join(root, "vahs.sqlite")
-    if ledger and os.path.isfile(ledger):
+    if ledger and os.path.isfile(ledger) and os.path.getsize(ledger) > 0:
         with sqlite3.connect(ledger) as db:
             gate.failed = bool(db.execute("SELECT 1 FROM pending").fetchone())
         db.close()
@@ -85,6 +87,14 @@ def attach_control(app: Any) -> Any:
             if gate.sleeping and action not in ("wake_up", "is_sleeping"):
                 raise HTTPException(409, "sleeping")
             try:
+                if action in ("hotswap_control", "hybridrsi_control"):
+                    action = command.get("op")
+                    if action not in ("check_cleanliness", "rss_anatomy", "tx_inspect", "tx_status"):
+                        raise HTTPException(400, "use a transactional action for mutations")
+                    command["action"] = action
+                if action in ("check_cleanliness", "rss_anatomy"):
+                    results = await collective(core, "hotswap_control", action)
+                    return {"ok": all(map(strict_rpc_ok, results)), "results": results}
                 if action in ("hot_code", "revert") and (
                     action == "hot_code"
                     and command.get("recapture_decode_graph", True)
@@ -103,7 +113,7 @@ def attach_control(app: Any) -> Any:
                         )
                     command["action"] = action = "tx_apply" if action == "hot_code" else "tx_rollback"
                 if action.startswith("tx_"):
-                    path = os.path.join(os.environ["OPEN_RSI_V12_CMD_DIR"], "vahs.sqlite")
+                    path = os.path.join(setting("CMD_DIR"), "vahs.sqlite")
                     result = await transaction(app, gate, client, command, path)
                     if app.state.vahs.pending:
                         gate.failed = True
@@ -172,8 +182,8 @@ def attach_control(app: Any) -> Any:
 
     async def dispatch(command, action, client, core):
         if action in _COLLECTIVE_RPC_ACTIONS or (isinstance(action, str) and action.startswith("mk_")):
-            command["run_dir"] = os.environ["OPEN_RSI_V12_CMD_DIR"]
-            command["generation"] = os.environ["OPEN_RSI_ENGINE_GENERATION"]
+            command["run_dir"] = setting("CMD_DIR")
+            command["generation"] = setting("ENGINE_GENERATION")
             rpc_timeout = float(command.pop("rpc_timeout", 180.0))
             result = await asyncio.wait_for(
                 core.call_utility_all_async(
@@ -219,9 +229,7 @@ def attach_control(app: Any) -> Any:
         if action == "flush_cache":
             results = await asyncio.wait_for(
                 core.call_utility_all_async(
-                    "orsi_flush_cache"
-                    if os.environ.get("OPEN_RSI_SPIKE_ENABLE_SCHED_HOOK") == "1"
-                    else "reset_prefix_cache"
+                    "orsi_flush_cache" if setting("ENABLE_SCHED_HOOK") == "1" else "reset_prefix_cache"
                 ),
                 timeout=30.0,
             )
@@ -236,8 +244,8 @@ def attach_control(app: Any) -> Any:
             await client.stop_profile()
             detach = {
                 "action": "profile_detach",
-                "run_dir": os.environ["OPEN_RSI_V12_CMD_DIR"],
-                "generation": os.environ["OPEN_RSI_ENGINE_GENERATION"],
+                "run_dir": setting("CMD_DIR"),
+                "generation": setting("ENGINE_GENERATION"),
             }
             groups = await core.call_utility_all_async(
                 "collective_rpc", "orsi_control", 20, (json.dumps(detach),), {}
@@ -268,10 +276,17 @@ def attach_control(app: Any) -> Any:
             if tags is not None or not gate.sleeping:
                 raise HTTPException(409, "full wake required after sleep")
             gate.failed = True
-            results = await asyncio.wait_for(
-                core.call_utility_all_async("wake_up", tags),
-                timeout=240.0,
-            )
+            bypass = allow_nz2()
+            try:
+                if bypass and not all(map(strict_rpc_ok, await collective(core, "vahs_wake_begin"))):
+                    raise RecoveryRequired("NZ2 scope not installed")
+                results = await asyncio.wait_for(
+                    core.call_utility_all_async("wake_up", tags),
+                    timeout=240.0,
+                )
+            finally:
+                if bypass and not all(map(strict_rpc_ok, await collective(core, "vahs_wake_end"))):
+                    raise RecoveryRequired("NZ2 scope not restored")
             await verify_sleep_state(core, results, False)
             ok = all(map(strict_rpc_ok, await collective(core, "vahs_wake_verify")))
             if not ok:

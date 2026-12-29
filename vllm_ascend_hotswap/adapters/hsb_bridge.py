@@ -399,6 +399,10 @@ class HsbControlHost:
         return [dict(p, first_token=token) if p["request"]["prompt"][-1] == 71 else p for p in probes]
 
 
+def stable_memory(initial_mb, a, b, c):
+    return c <= b + 128 and c - initial_mb <= 256 and not (a < b < c and c - initial_mb > 8.0)
+
+
 def observe(data, view):
     """Independent hook checks raw rank snapshots, request IDs and rollback receipts."""
     stage, op = data["stage"], data["operation"]
@@ -534,7 +538,7 @@ def observe(data, view):
                 if not all(type(x) in (int, float) and math.isfinite(x) and x >= 0 for x in values):
                     return False
                 initial_mb, a, b, c = values
-                return c <= b + 128 and c - initial_mb <= 256 and not (b - a > 8.0 and c - b > 8.0)
+                return stable_memory(initial_mb, a, b, c)
 
             if (
                 workers

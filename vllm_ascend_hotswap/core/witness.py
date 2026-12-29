@@ -108,6 +108,16 @@ def execution_unit(
     )
 
 
+HOST_SLOTS = {"policy", "sampler", "logits_processor"}
+
+
+def required_replay_buckets(plan, probes):
+    targets = {key.partition("@")[2] for key in plan.affected_slots if key.startswith("attention@")}
+    if plan.recapture_clean_graph and len({p.batch_size for p in probes}) > 1:
+        targets.update(map(str, plan.affected_buckets))
+    return targets
+
+
 class WitnessGate:
     def __init__(self, expected_ranks=None):
         self.expected_ranks = expected_ranks
@@ -232,11 +242,10 @@ class WitnessGate:
                     or type(b.graph_replays) is not int
                     or c.graph_replays - b.graph_replays < max(2, plan.min_replays)
                     or c.decode_python_calls != b.decode_python_calls
+                    or any(not c.graph_map.get(str(n)) for n in plan.affected_buckets)
                     or any(
-                        not c.graph_map.get(str(n))
-                        or c.bucket_replays.get(str(n), 0) - b.bucket_replays.get(str(n), 0)
-                        < max(2, plan.min_replays)
-                        for n in plan.affected_buckets
+                        c.bucket_replays.get(n, 0) - b.bucket_replays.get(n, 0) < max(2, plan.min_replays)
+                        for n in required_replay_buckets(plan, active.probes)
                     )
                 ):
                     fallback.append(rank)
@@ -346,10 +355,18 @@ class WitnessGate:
                 if (
                     not c.graph_map.get(bucket)
                     or c.graph_map[bucket] in (a.graph_map.get(bucket), v.graph_map.get(bucket))
-                    or c.bucket_replays.get(bucket, 0) - b.bucket_replays.get(bucket, 0)
-                    < max(2, plan.min_replays)
+                    or (
+                        bucket in required_replay_buckets(plan, active.probes)
+                        and c.bucket_replays.get(bucket, 0) - b.bucket_replays.get(bucket, 0)
+                        < max(2, plan.min_replays)
+                    )
                 ):
                     raise WitnessRejectedError("clean bucket identity or replay failure")
+            if any(
+                c.infer_call_counts.get(k, 0) <= b.infer_call_counts.get(k, 0)
+                for k in HOST_SLOTS.intersection(plan.affected_slots)
+            ):
+                raise WitnessRejectedError("clean host policy bypass")
             if plan.requires_compiler_invalidation:
                 x, y = v.compiler_witness, c.compiler_witness
                 if (
@@ -364,7 +381,9 @@ class WitnessGate:
                 ):
                     raise CompiledOpBypassError("clean IR mismatch")
             elif not all(
-                c.capture_hits.get(s, 0) > 0 for s in (*plan.affected_symbols, *plan.affected_slots)
+                c.capture_hits.get(s, 0) > 0
+                for s in (*plan.affected_symbols, *plan.affected_slots)
+                if s not in HOST_SLOTS
             ):
                 raise WitnessRejectedError("clean capture bypass")
         return replace(

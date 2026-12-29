@@ -20,7 +20,7 @@ from uuid import uuid4
 from .native import NativeArtifactVerifier, native_binding, resolve_symbol, native_locations
 from .compiler import ScopedVllmBackendObserver
 from .worker import SerialAdapter, Worker
-from .runtime import SleepExtension
+from .runtime import SleepExtension, VllmRuntimeController, rss_anatomy, allow_nz2
 from ..core.binding import build_slot, stage_module_patch
 from ..core.graph_bank import graph_identity_map, reset_graph
 from ..core.types import (
@@ -45,6 +45,7 @@ from .hooks import HookStack, observe, assert_post_tx_clean
 from .runtime import TurboCaMemGenerationHook as TurboCaMemGenerationHook
 from .compiler import (
     NativeCompilerCacheHook,
+    validate_w8a8_fusions,
     CompilerInvalidationError,
     _compilation_mode,
     _restore_attributes,
@@ -450,10 +451,15 @@ class VllmWorker(Worker):
         self.runner, self.cfg = worker.model_runner, worker.vllm_config
         self.model, self.backend = self.runner.get_model(), acl_graph
         pc = self.cfg.parallel_config
-        manager = self.runner.cudagraph_manager
+        manager = getattr(self.runner, "cudagraph_manager", None)
         dp, tp, rank = rank_identity(pc, worker.rank, devices)
-        sizes = tuple(sorted({d.num_tokens for d in manager.graphs}))
-        if manager.cudagraph_mode.name != "FULL_DECODE_ONLY" or not sizes:
+        graph_mode = getattr(
+            manager, "cudagraph_mode", getattr(self.cfg.compilation_config, "cudagraph_mode", None)
+        )
+        mode_name = getattr(graph_mode, "name", str(graph_mode).split(".")[-1])
+        eager = bool(getattr(self.cfg.model_config, "enforce_eager", False)) or mode_name == "NONE"
+        sizes = () if eager else tuple(sorted({d.num_tokens for d in getattr(manager, "graphs", {})}))
+        if not eager and (mode_name != "FULL_DECODE_ONLY" or not sizes):
             raise ValueError("FULL_DECODE_ONLY graphs required")
         if baseline_mode not in ("adopt_stock", "marked_on_first_attach"):
             raise ValueError("invalid baseline mode")
@@ -464,18 +470,18 @@ class VllmWorker(Worker):
         self.native_verifier = native_verifier or NativeArtifactVerifier()
         mc = self.cfg.model_config
         mode = _compilation_mode(self.cfg.compilation_config.mode)
-        if compiler is None and mode != "0":
+        if not eager and compiler is None and mode != "0":
             compiler = NativeCompilerCacheHook(
                 self.runner, ScopedVllmBackendObserver(self.runner), ("AscendRMSNorm", "AscendSiluAndMul")
             )
         ops = tuple(compiler.ops) if compiler else ()
         caps = AdapterCapabilities(
             "vllm_ascend",
-            "FULL_DECODE_ONLY",
+            "NONE" if eager else "FULL_DECODE_ONLY",
             mode,
-            False,
+            eager,
             sizes,
-            True,
+            not eager,
             supports_compiler_invalidation=compiler is not None,
             compiled_lowered_ops=ops,
             max_banks=max_banks,
@@ -518,7 +524,9 @@ class VllmWorker(Worker):
             len(ptrs),
             weights,
         )
-        super().__init__(caps, ident, logical, range(len(devices)), torch.npu)
+        super().__init__(
+            caps, ident, logical, range(pc.data_parallel_size * pc.tensor_parallel_size), torch.npu
+        )
         self.hook = compiler
         self.runtime = getattr(worker, "hybridrsi_runtime", None)
         self.stats.capturing = torch.npu.is_current_stream_capturing
@@ -531,7 +539,8 @@ class VllmWorker(Worker):
         self.capture_hits = {}
         self.native_tag = None
         self.compiled_marker = None
-        self.boot_map = graph_identity_map(manager.graphs.items())
+        self._compiled_buffer = self._prior_buffer = self._deferred = None
+        self.boot_map = {} if eager else graph_identity_map(manager.graphs.items())
 
     def attention(self):
         return next(
@@ -549,7 +558,7 @@ class VllmWorker(Worker):
                 stream.synchronize()
 
     def attach_baseline_if_needed(self):
-        if self.attached:
+        if self.caps.enforce_eager or self.attached:
             return
         from vllm.platforms import current_platform
 
@@ -565,22 +574,64 @@ class VllmWorker(Worker):
         self.bank = adopt_base(self, pool, slot_digest({}))
         self.bank.aux = [row for row in managers(self.runner) if row[2] is not manager]
         if self.baseline_mode == "marked_on_first_attach":
-            borrowed = self.banks
+            borrowed, stock = self.banks, self.bank
             from ..core.graph_bank import GraphBankPool
 
             self.banks = GraphBankPool("Base", borrowed.max_banks, borrowed.device)
             self.banks.begin("boot", "Base")
             try:
                 self._capture("boot", "Base", self.caps.captured_buckets, {}, manager, self.bank.params)
-                self.banks.commit("boot", "Base")
-                self.bank = self.banks.committed_banks["Base"]
+                self.bank = self.banks.staged_banks["boot"]
                 self.bank.captured_digest = slot_digest({})
                 self._select()
+                self.banks.commit("boot", "Base")
             except BaseException:
-                self.banks.abort("boot")
-                self.banks = borrowed
+                failed, self.banks, self.bank = self.banks, borrowed, stock
+                self._select()
+                failed.abort("boot")
+                borrowed.release_bank(borrowed.committed_banks.pop("Base"))
+                self.bank = None
                 raise
+            self.boot_manager = self.bank.manager
+            self.boot_map = self.bank.graph_map
+            self.boot_pool = self.boot_manager.pool
+            self.boot_fields = []
+            # The complete replacement now owns all serving descriptors. Retire
+            # the previous manager only after the pointer flip has succeeded.
+            stock.borrowed = False
+            borrowed.release_bank(borrowed.committed_banks.pop("Base"))
         self.attached = True
+
+    def _hook_state(self):
+        # Store identities only: diagnostics must not pin methods or retired managers.
+        def field(obj, key):
+            return id(vars(obj).get(key, _MISSING)) if obj is not None else None
+
+        manager = getattr(self.runner, "cudagraph_manager", None)
+        try:
+            attn = self.attention()
+        except (StopIteration, AttributeError):
+            attn = None
+        envs = sys.modules.get("vllm.envs")
+        return {
+            "run_fullgraph_native": field(manager, "run_fullgraph"),
+            "self_attn_native": field(attn, "forward"),
+            "gc_utils_restored": tuple(
+                field(sys.modules.get(path), "freeze_gc_for_cudagraph_capture")
+                for path in ("vllm.utils.gc_utils", "vllm.v1.worker.gpu.model_runner")
+            ),
+            "vllm_envs_restored": tuple(
+                (os.getenv(key), field(envs, key))
+                for key in (
+                    "VLLM_CACHE_ROOT",
+                    "VLLM_USE_AOT_COMPILE",
+                    "VLLM_DISABLE_COMPILE_CACHE",
+                    "VLLM_USE_MEGA_AOT_ARTIFACT",
+                    "ASCEND_CACHE_PATH",
+                    "TORCHINDUCTOR_CACHE_DIR",
+                )
+            ),
+        }
 
     def assert_post_tx_clean(self):
         assert_post_tx_clean(worker=self)
@@ -634,7 +685,10 @@ class VllmWorker(Worker):
         row = super().snapshot(include_memory=include_memory)
         if not self.bank:
             row = replace(
-                row, graph_map=self.boot_map, bank_states={"Base": "active"}, active_bank_count=1
+                row,
+                graph_map=self.boot_map,
+                bank_states={"Base": "active"} if self.boot_map else {},
+                active_bank_count=int(bool(self.boot_map)),
             )
         row = replace(
             row,
@@ -730,6 +784,8 @@ class VllmWorker(Worker):
             setattr(obj, key, value)
         self.runner.cudagraph_manager = self.bank.manager
         self.backend._graph_params = self.bank.params
+        if isinstance(self.runtime, VllmRuntimeController):
+            self.runtime.bind_manager(self.bank.manager)
 
     def _capture(self, tx, version, sizes, slots, old, old_params):
         import torch
@@ -740,6 +796,11 @@ class VllmWorker(Worker):
         vars(shadow).pop("run_fullgraph", None)
         shadow.graphs = {}
         shadow._graphs_captured = False
+        if isinstance(self.runtime, VllmRuntimeController):
+            # Capture the complete inventory. Restrict dispatch only on activation.
+            shadow.capture_sizes = self.runtime.capture_sizes
+            if self.runtime.candidates is not None:
+                shadow._candidates = self.runtime.candidates
         shadow._capture_descs = {
             mode: [d for d in group if d.num_tokens in sizes]
             for mode, group in old._capture_descs.items()
@@ -829,7 +890,9 @@ class VllmWorker(Worker):
             )
             bank = self.banks.staged_banks[tx]
             bank.aux = aux
-            bank.native_tag = self.native_tag if native else None
+            bank.native_tag = (
+                int(str(self.native_meta[0].note["artifact_tag_u64"]), 0) if native else None
+            )
         except BaseException:
             torch.npu.synchronize()
             shared = {id(g) for _, _, m in managers(self.runner) for g in m.graphs.values()}
@@ -844,6 +907,23 @@ class VllmWorker(Worker):
             self.capture_window = False
             self.bucket_markers = self.capturing_slots = None
             self.native_verifier.buffers.clear()
+
+    def _detach_buffer(self):
+        if self._compiled_buffer is not None:
+            owner, marker = self._compiled_buffer
+            name = "_vahs_witness_buf"
+            if owner._buffers.get(name) is not marker:
+                raise RecoveryRequired("compiled witness buffer changed")
+            del owner._buffers[name]
+            owner._non_persistent_buffers_set.discard(name)
+            self._compiled_buffer = None
+
+    def _restore_buffer(self):
+        self._detach_buffer()
+        if self._prior_buffer is not None:
+            owner, marker = self._prior_buffer
+            owner.register_buffer("_vahs_witness_buf", marker, persistent=False)
+            self._compiled_buffer = self._prior_buffer
 
     def patch_target(self, stack, sizes):
         # No interpolation between norm and quant. Only one selected invocation
@@ -869,17 +949,27 @@ class VllmWorker(Worker):
         compiled = self.plan.requires_compiler_invalidation
         increment = compiled_increment() if compiled else None
 
-        def marked(*args, **kwargs):
-            result = fn(*args, **kwargs)
-            if selected is None or args[0] is selected:
-                if not self.clean:
-                    if compiled:
-                        increment(marker)
-                    else:
+        if compiled:
+            if selected is None or hasattr(selected, "_vahs_witness_buf"):
+                raise ConsistencyError("missing or occupied witness buffer owner")
+            name = "_vahs_witness_buf"
+            selected.register_buffer(name, marker, persistent=False)
+            # Compiled prefill bytecode reads this attribute after the method hook is gone.
+            self._compiled_buffer = (selected, marker)
+
+            def marked(*args, **kwargs):
+                if args[0] is selected:
+                    increment(args[0]._vahs_witness_buf)
+                return fn(*args, **kwargs)
+        else:
+
+            def marked(*args, **kwargs):
+                if selected is None or args[0] is selected:
+                    if not self.clean:
                         marker.add_(1)
-                if not compiled and self.stats.capturing():
-                    self.stats.capture_call_counts[symbol] += 1
-            return result
+                    if self.stats.capturing():
+                        self.stats.capture_call_counts[symbol] += 1
+                return fn(*args, **kwargs)
 
         stack.patch(owner, key, marked)
         for _, inst in instances:
@@ -903,8 +993,23 @@ class VllmWorker(Worker):
             return {next(iter(keys)): snapshot}
         return {}
 
+    def binding_instances(self):
+        spec = getattr(self.runner, "speculator", None)
+        draft = getattr(spec, "model", None)
+        return (
+            *self.model.modules(),
+            *getattr(draft, "modules", lambda: ())(),
+            self.raw_worker,
+            self.runner,
+            getattr(self.runner, "cudagraph_manager", None),
+            spec,
+        )
+
     def stage(self):
+        self._hook_baseline = self._hook_state()
         self.clean = False
+        self._prior_buffer = self._compiled_buffer
+        self._deferred = None
         self.saved_sampler = self.runner.sampler
         self.saved_slots = self.slots
         self.recompiled = False
@@ -917,7 +1022,9 @@ class VllmWorker(Worker):
         ):
             raise CompilerInvalidationError("missing committed compiler snapshot")
         if self.intent.launch_updates or self.intent.env_updates:
-            runtime = getattr(self, "runtime", None)
+            if self.runtime is None:
+                self.runtime = VllmRuntimeController(self.raw_worker, defer_dispatch=True)
+            runtime = self.runtime
             if not runtime or self.intent.env_updates or self.plan.effective_tier not in (1, 3):
                 raise ConsistencyError("unsupported live runtime change")
             self.runtime_before = copy.deepcopy(runtime.snapshot())
@@ -931,7 +1038,7 @@ class VllmWorker(Worker):
             )
             if self.runtime_expected is None:
                 raise ConsistencyError("missing committed runtime snapshot")
-            if not strict_rpc_ok(runtime.validate(self.intent.launch_updates, self.manifest["kind"])):
+            if not strict_rpc_ok(runtime.validate(self.runtime_expected, self.manifest["kind"])):
                 raise ConsistencyError("runtime exceeds boot envelope")
         if any(
             k not in {"policy", *(f"attention@{n}" for n in self.caps.captured_buckets)}
@@ -939,7 +1046,12 @@ class VllmWorker(Worker):
         ):
             raise ConsistencyError("unregistered slot")
         if self.prefix_cache and not (
-            self.engine_flush or callable(getattr(self.runtime, "flush_cache", None))
+            self.engine_flush
+            or callable(getattr(self.raw_worker, "flush_cache", None))
+            or (
+                not isinstance(self.runtime, VllmRuntimeController)
+                and callable(getattr(self.runtime, "flush_cache", None))
+            )
         ):
             raise ConsistencyError(
                 "prefix cache requires confirmed EngineCore flush", server_untouched=True
@@ -950,8 +1062,17 @@ class VllmWorker(Worker):
             raise ConsistencyError(
                 "one graph target per proof required", server_untouched=True, needs_cold_restart=True
             )
+        checks = [] if self.plan.requires_compiler_invalidation else None
+
+        def prepare_bindings(staged):
+            if checks:
+                # Saving old methods in the undo journal would itself perturb getrefcount.
+                self._deferred = (checks, staged)
+            else:
+                self.binder.prepare(self._active_tx_id, staged)
+
         if self.native_meta and not self.plan.rollback:
-            native_locations(self, self.native_meta[0])
+            native_locations(self, self.native_meta[0], deferred_checks=checks)
         self.next_slots = self.slots.copy()
         if self.manifest["kind"] == "rollback":
             self.next_slots = self._parent_slots()
@@ -968,22 +1089,19 @@ class VllmWorker(Worker):
         if self.plan.rollback and self.intent.base_version in self.binder.journals:
             staged = [
                 self.binder.inverse(
-                    self.intent.base_version, None if self.plan.recapture_decode_graph else self.stats
+                    self.intent.base_version,
+                    None if self.plan.recapture_decode_graph else self.stats,
+                    deferred_checks=checks,
                 )
             ]
-            self.binder.prepare(self._active_tx_id, staged)
+            prepare_bindings(staged)
             return
         staged = [
             stage_module_patch(
                 sys.modules[m.module_name],
                 m,
-                instances=(
-                    *self.model.modules(),
-                    self.raw_worker,
-                    self.runner,
-                    self.runner.cudagraph_manager,
-                    getattr(self.runner, "speculator", None),
-                ),
+                instances=self.binding_instances(),
+                deferred_checks=checks,
                 rebind_module_aliases=True,
                 allowed_deletions=tuple(
                     k.removeprefix(m.module_name + ".")
@@ -994,12 +1112,18 @@ class VllmWorker(Worker):
             )
             for m in self.intent.modules
         ]
-        self.binder.prepare(self._active_tx_id, staged)
+        prepare_bindings(staged)
 
     def _parent_slots(self):
         return {k: build_slot(v) for k, v in self.manifest["restore"].get("slots", {}).items()}
 
-    def build(self):
+    def _activate_bindings(self):
+        if getattr(self, "_deferred", None) is not None:
+            checks, staged = self._deferred
+            for recheck in checks:
+                recheck()
+            self.binder.prepare(self._active_tx_id, staged)
+            self._deferred = None
         if getattr(self, "native_meta", ()) and not self.plan.rollback:
             self.binder.staged = [native_binding(self, self.native_meta[0])]
             item = self.binder.staged[0]
@@ -1009,30 +1133,36 @@ class VllmWorker(Worker):
                 [(inst, inst._forward_method) for inst, _ in item.instances],
             )
         self.binder.activate(self._active_tx_id)
+
+    def build(self):
+        if getattr(self, "_deferred", None) is None:
+            VllmWorker._activate_bindings(self)
         if self.runtime_before is not None:
-            if not strict_rpc_ok(
-                self.runtime.reconfigure(self.intent.launch_updates, self.manifest["kind"])
-            ):
+            if not strict_rpc_ok(self.runtime.reconfigure(self.runtime_expected, self.manifest["kind"])):
                 raise ConsistencyError("runtime update failed")
         VllmWorker.materialize_graph(self)
 
     def materialize_graph(self):
         with HookStack() as stack:
-            if (
-                self.plan.requires_compiler_invalidation
-                and isinstance(self, VllmWorker)
-                and self.buckets
-                and self.plan.affected_symbols
-                and not self.native_meta
-                and not self.clean
-            ):
-                import torch
 
-                self.compiled_marker = torch.zeros(1, device="npu", dtype=torch.int64)
-                stack.callback(setattr, self, "compiled_marker", None)
-                stack.callback(setattr, self, "bucket_markers", None)
-                self.bucket_markers = dict.fromkeys(self.buckets, self.compiled_marker)
-                self.patch_target(stack, self.buckets)
+            def after_reset():
+                if getattr(self, "_deferred", None) is not None:
+                    self._activate_bindings()
+                if (
+                    isinstance(self, VllmWorker)
+                    and self.buckets
+                    and self.plan.affected_symbols
+                    and not self.native_meta
+                    and not self.clean
+                ):
+                    import torch
+
+                    self.compiled_marker = torch.zeros(1, device="npu", dtype=torch.int64)
+                    stack.callback(setattr, self, "compiled_marker", None)
+                    stack.callback(setattr, self, "bucket_markers", None)
+                    self.bucket_markers = dict.fromkeys(self.buckets, self.compiled_marker)
+                    self.patch_target(stack, self.buckets)
+
             if self.plan.requires_compiler_invalidation:
                 before = (
                     self.hook.fingerprint_regions()
@@ -1040,13 +1170,22 @@ class VllmWorker(Worker):
                     else self.before_regions
                 )
                 self.before_regions = before
+                if isinstance(self, VllmWorker):
+                    self._detach_buffer()
                 self.recompiled = True
                 if hasattr(self.hook, "close_policy"):
                     stack.callback(self.hook.close_policy)
                 self.hook.invalidate_regions(
                     [self.target, *[m.new_source for m in self.intent.modules]],
                     self.plan.affected_symbols,
+                    **(
+                        {"clean": getattr(self, "clean", False), "after_reset": after_reset}
+                        if isinstance(self.hook, NativeCompilerCacheHook)
+                        else ({"after_reset": after_reset} if isinstance(self, VllmWorker) else {})
+                    ),
                 )
+                if getattr(self, "_deferred", None) is not None:
+                    raise ConsistencyError("compiler skipped post-reset reference checks")
             if self.buckets:
                 self.capture_profile_ms = {}
                 self.banks.begin(self._active_tx_id, self.target)
@@ -1070,12 +1209,7 @@ class VllmWorker(Worker):
                     any("AscendRMSNorm" in name for name in self.plan.affected_symbols)
                     and "w8a8" in str(self.cfg.model_config.model).lower()
                 ):
-                    counts = self.compiler.fx_fusion_pass_matches
-                    if any(
-                        counts.get(name, 0) != 128
-                        for name in ("fusible_add_rmsnorm_quant_edges", "fusible_qknorm_rope_edges")
-                    ):
-                        raise ConsistencyError("unproved W8A8 fusion boundary")
+                    validate_w8a8_fusions(self.compiler.fx_fusion_pass_matches)
 
             if self.buckets:
                 self.banks.staged_banks[self._active_tx_id].captured_digest = slot_digest(self.next_slots)
@@ -1087,6 +1221,7 @@ class VllmWorker(Worker):
         self._select()
         if self.recompiled:
             self.hook.restore()
+        self._detach_buffer()
         self.banks.abort(self._active_tx_id)
         self.clean = True
         self.materialize_graph()
@@ -1119,6 +1254,7 @@ class VllmWorker(Worker):
             raise RecoveryRequired("runtime restoration failed")
         if self.recompiled:
             self.hook.restore()
+            self._restore_buffer()
         self.slots = self.saved_slots
         self.runner.sampler = self.saved_sampler
         if self.plan.recapture_decode_graph:
@@ -1127,10 +1263,17 @@ class VllmWorker(Worker):
     def flush(self):
         # EngineCore owns cache invalidation for the HTTP transport.
         self.banks.device.synchronize()
-        if getattr(self, "runtime", None) is not None and not strict_rpc_ok(self.runtime.flush_cache()):
+        if (
+            getattr(self, "runtime", None) is not None
+            and not (self.engine_flush and isinstance(self.runtime, VllmRuntimeController))
+            and not strict_rpc_ok(self.runtime.flush_cache())
+        ):
             raise ConsistencyError("prefix/recurrent/draft cache flush failed")
 
     def finish(self, commit):
+        if getattr(self, "_deferred", None) is not None:
+            self.binder.rollback_of = None
+        self._deferred = self._prior_buffer = None
         self.saved_slots = self.next_slots = None
         if commit and self.recompiled and isinstance(self.hook, NativeCompilerCacheHook):
             self.hook.commit(self.target, self.intent.base_version if self.plan.rollback else None)
@@ -1191,7 +1334,33 @@ def _unpack_plan(data):
 class HybridRsiVllmExtension(SleepExtension):
     """vLLM worker_extension_cls mixin. No CUDA/NPU initialization on import."""
 
+    def check_cleanliness(self):
+        worker = getattr(self, "_hybridrsi", None)
+        flags = dict.fromkeys(
+            ("run_fullgraph_native", "self_attn_native", "gc_utils_restored", "vllm_envs_restored"), True
+        )
+        if worker:
+            worker.assert_post_tx_clean()
+            worker._check_serving_graphs()
+            baseline = getattr(worker, "_hook_baseline", None)
+            if baseline:
+                flags = {key: value == baseline[key] for key, value in worker._hook_state().items()}
+        clean = all(flags.values())
+        return {
+            "ok": clean,
+            "clean": clean,
+            "all_restored": clean,
+            **flags,
+            "installed": worker is not None,
+            "rank": getattr(self, "rank", None),
+        }
+
+    def rss_anatomy(self):
+        return dict(rss_anatomy(), rank=getattr(self, "rank", None))
+
     def hybridrsi_control(self, op, *args, **kwargs):
+        if op in ("check_cleanliness", "rss_anatomy"):
+            return getattr(self, op)()
         assigned_devices()
         import torch
 
@@ -1222,7 +1391,9 @@ class HybridRsiVllmExtension(SleepExtension):
                 row, dispatch, artifacts = worker.evidence_snapshot(**kwargs)
                 return to_wire((row, dispatch, artifacts))
             if op == "inject_once":
-                if os.getenv("HYBRIDRSI_ALLOW_FAULT_INJECT") != "1" or args[0] not in (
+                if os.getenv(
+                    "VAHS_ALLOW_FAULT_INJECT", os.getenv("HYBRIDRSI_ALLOW_FAULT_INJECT")
+                ) != "1" or args[0] not in (
                     "prepare",
                     "activate",
                 ):
@@ -1241,10 +1412,13 @@ class HybridRsiVllmExtension(SleepExtension):
             result = worker.command(env, op, *params, **kwargs)
             return to_wire(result)
 
-    orsi_control = rsi_graph = hybridrsi_control
+    hotswap_control = orsi_control = rsi_graph = hybridrsi_control
 
     def hsb_memory(self):
         return hsb_memory()
+
+
+VllmAscendWorkerExtension = V2HotSwapWorkerExtension = HybridRsiVllmExtension
 
 
 class VllmAscendHotSwapAdapter(SerialAdapter):
@@ -1287,22 +1461,54 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
             raise RecoveryRequired("incomplete collective")
         return rows
 
+    def hotswap_control(self, op, *args, **kwargs):
+        return self._collect(self.route, op, *args, **kwargs)
+
+    hybridrsi_control = hotswap_control
+
+    def check_cleanliness(self):
+        return self.hotswap_control("check_cleanliness")
+
+    def rss_anatomy(self):
+        return self.hotswap_control("rss_anatomy")
+
     def utility(self, method, *args, **kwargs):
         self._acks(self._collect(method, *args, **kwargs))
 
     def flush_cache(self):
         self.utility("orsi_flush_cache")
 
+    def _sleep_transition(self, op, expected, **kw):
+        native = getattr(self.llm, op, None)
+        rows = (
+            [native(**kw)]
+            if callable(native) and callable(getattr(self.llm, "is_sleeping", None))
+            else self._collect(op, **kw)
+        )
+        if any(r is not None and not strict_rpc_ok(r) for r in rows):
+            raise RecoveryRequired("sleep/wake failed")
+        readback = getattr(self.llm, "is_sleeping", None)
+        states = [readback()] if callable(readback) else self._collect("is_sleeping")
+        if any(state is not expected for state in states):
+            raise RecoveryRequired("sleep state mismatch")
+
     def sleep(self, **kw):
         with self.admission:
             self.utility("vahs_sleep_preflight", kw.get("level", 1))
             self.paused = True
             self.utility("vahs_suspend")
-            self.utility("sleep", **kw)
+            self._sleep_transition("sleep", True, **kw)
 
     def wake_up(self, **kw):
         with self.admission:
-            self.utility("wake_up", **kw)
+            bypass = allow_nz2()
+            try:
+                if bypass:
+                    self.utility("vahs_wake_begin")
+                self._sleep_transition("wake_up", False, **kw)
+            finally:
+                if bypass:
+                    self.utility("vahs_wake_end")
             self.utility("vahs_wake_verify")
             self.paused = False
 
@@ -1318,7 +1524,7 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
 
     def inject_once(self, op, rank):
         if (
-            os.getenv("HYBRIDRSI_ALLOW_FAULT_INJECT") != "1"
+            os.getenv("VAHS_ALLOW_FAULT_INJECT", os.getenv("HYBRIDRSI_ALLOW_FAULT_INJECT")) != "1"
             or op not in ("prepare", "activate")
             or rank not in self.ranks
         ):

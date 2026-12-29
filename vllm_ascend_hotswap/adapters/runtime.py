@@ -36,14 +36,23 @@ class TurboCaMemGenerationHook:
         self.backend.retire(generation)
 
 
-def preflight_l3_sleep_check(weight_nz_mode, formats=(), *, level=1, tags=None):
-    if (
-        level != 1
-        or (tags is None or "weights" in tags)
-        and (weight_nz_mode != 0 or any(fmt != 2 for fmt in formats))
-    ):
-        raise ConsistencyError("L3_SLEEP_REQUIRES_WEIGHT_NZ_MODE_0", server_untouched=True)
-    return True
+def allow_nz2():
+    return os.getenv("VAHS_TURBO_ALLOW_NZ2", os.getenv("OPEN_RSI_TURBO_ALLOW_NZ2", "0")) == "1"
+
+
+def preflight_l3_sleep_check(
+    weight_nz_mode, formats=(), *, level=1, tags=None, enable_sleep_mode=True, rl_config_enabled=False
+):
+    if not enable_sleep_mode or type(level) is not int or level not in (1, 2):
+        raise ConsistencyError("L3 sleep disabled or invalid level", server_untouched=True)
+    if level == 1 and tags is not None and "weights" not in tags:
+        return True
+    formats = set(formats)
+    if formats <= {2} and (weight_nz_mode == 0 or (level == 1 and rl_config_enabled is True)):
+        return True
+    if weight_nz_mode == 2 and not rl_config_enabled and allow_nz2() and formats <= {2, 29}:
+        return True
+    raise ConsistencyError("L3_SLEEP_REQUIRES_WEIGHT_NZ_MODE_0", server_untouched=True)
 
 
 def can_share_cross_process_ipc(weights):
@@ -81,11 +90,19 @@ def sleep_preflight(worker, level):
     import torch_npu
 
     model = worker.model_runner.get_model()
+    cfg = get_ascend_config()
+    mc = getattr(getattr(worker, "vllm_config", None), "model_config", None) or getattr(
+        worker, "model_config", None
+    )
+    rl = getattr(getattr(cfg, "rl_config", None), "enabled", False)
     preflight_l3_sleep_check(
-        get_ascend_config().weight_nz_mode,
+        cfg.weight_nz_mode,
         (torch_npu.get_npu_format(p) for p in model.parameters()),
         level=level,
+        enable_sleep_mode=getattr(mc, "enable_sleep_mode", False),
+        rl_config_enabled=rl,
     )
+    worker._vahs_nz2 = cfg.weight_nz_mode == 2 and not rl and allow_nz2()
     worker._vahs_weights = tuple(capture_weight_descriptors(model))
     return True
 
@@ -110,10 +127,7 @@ class SleepExtension:
         worker = getattr(self, "_hybridrsi", None)
         if worker:
             worker.drain()
-            if (
-                os.getenv("VAHS_TURBO_SLEEP_SHADOW") == "1"
-                or os.getenv("OPEN_RSI_TURBO_SLEEP_SHADOW") == "1"
-            ):
+            if os.getenv("VAHS_TURBO_SLEEP_SHADOW", os.getenv("OPEN_RSI_TURBO_SLEEP_SHADOW")) == "1":
                 import turbo_camem
 
                 turbo_camem.sync_weight_epoch(worker.logical.weight_content_digest)
@@ -123,12 +137,227 @@ class SleepExtension:
             worker.bank = None
         return True
 
+    def vahs_wake_begin(self):
+        if getattr(self, "_vahs_nz2", False):
+            from turbo_camem import scoped_nz2_wakeup_bypass
+
+            if getattr(self, "_vahs_scope", None):
+                raise RecoveryRequired("wake already in progress")
+            scope = scoped_nz2_wakeup_bypass()
+            scope.__enter__()
+            self._vahs_scope = scope
+        return True
+
+    def vahs_wake_end(self):
+        scope = getattr(self, "_vahs_scope", None)
+        if scope:
+            self._vahs_scope = None
+            scope.__exit__(None, None, None)
+        return True
+
     def vahs_wake_verify(self):
         verify_wakeup(self)
         worker = getattr(self, "_hybridrsi", None)
+        runner = self.model_runner
+        manager = getattr(runner, "cudagraph_manager", None)
+        cfg = self.vllm_config
+        if (
+            manager is not None
+            and not manager.graphs
+            and not getattr(cfg.model_config, "enforce_eager", False)
+            and getattr(getattr(manager, "cudagraph_mode", None), "name", None) != "NONE"
+        ):
+            from vllm.config import set_current_vllm_config
+            from vllm.platforms import current_platform
+            from vllm_ascend.compilation import acl_graph
+            from .vllm_ascend import _capture_pool, preserve_boot_freeze_gc, _pool_attributes
+            import torch
+
+            pool = current_platform.graph_pool_handle()
+            manager.pool = pool
+            manager._graphs_captured = False
+            with (
+                set_current_vllm_config(cfg),
+                _capture_pool(current_platform, acl_graph, pool),
+                preserve_boot_freeze_gc(torch.npu),
+            ):
+                acl_graph._graph_params = None
+                acl_graph.set_graph_params(manager.capture_sizes)
+                runner.capture_model()
+                torch.npu.synchronize()
+            if not manager.graphs or (
+                worker and set(worker.caps.captured_buckets) != {d.num_tokens for d in manager.graphs}
+            ):
+                raise RecoveryRequired("incomplete wake capture")
+            for owner, attr in _pool_attributes(current_platform, acl_graph):
+                setattr(owner, attr, pool)
         if worker:
+            worker.boot_map = graph_identity_map(manager.graphs.items()) if manager else {}
             worker.banks.suspended_for_sleep = False
-            if not worker.runner.cudagraph_manager.graphs:
-                worker.runner.capture_model()
-            worker.boot_map = graph_identity_map(worker.runner.cudagraph_manager.graphs.items())
         return True
+
+
+def rss_anatomy():
+    """Take a process-local Linux snapshot only on an explicit diagnostic RPC."""
+    import ctypes
+    import gc
+    from pathlib import Path
+
+    proc = Path("/proc/self")
+
+    def lines(name):
+        try:
+            return (proc / name).read_text().splitlines()
+        except OSError:
+            return []
+
+    smaps = {}
+    for line in (*lines("smaps_rollup"), *lines("status")):
+        key, sep, rest = line.partition(":")
+        if sep and rest.endswith(" kB") and rest.strip().split()[0].isdigit():
+            smaps[key] = int(rest.split()[0])
+
+    class MallInfo(ctypes.Structure):
+        _fields_ = [
+            (n, ctypes.c_size_t)
+            for n in "arena ordblks smblks hblks hblkhd usmblks fsmblks uordblks fordblks keepcost".split()
+        ]
+
+    info = {}
+    try:
+        read = ctypes.CDLL(None).mallinfo2
+        read.restype = MallInfo
+        data = read()
+        info = {k: getattr(data, k) for k, _ in MallInfo._fields_}
+    except (AttributeError, OSError):
+        pass
+    try:
+        fds = len(list((proc / "fd").iterdir()))
+    except OSError:
+        fds = None
+    return dict(
+        ok=True,
+        pid=os.getpid(),
+        smaps_rollup=smaps,
+        mallinfo2=info,
+        maps_count=len(lines("maps")),
+        fd_count=fds,
+        gc_objects_count=len(gc.get_objects()),
+    )
+
+
+SCHEDULER_KEYS = ("max_num_seqs", "max_num_batched_tokens", "max_num_scheduled_tokens")
+
+
+class VllmRuntimeController:
+    """Worker-local dispatch and capacity bounds. EngineCore mirrors scheduler keys."""
+
+    def __init__(self, worker, *, defer_dispatch=False):
+        self.defer_dispatch = defer_dispatch
+        self.worker = worker
+        self.runner = worker.model_runner
+        cfg = worker.vllm_config
+        self.sc = getattr(cfg, "scheduler_config", getattr(worker, "scheduler_config", None))
+        self.boot_limits = {k: getattr(self.sc, k, None) for k in SCHEDULER_KEYS}
+        manager = getattr(self.runner, "cudagraph_manager", None)
+        self.boot_sizes = sorted({d.num_tokens for d in getattr(manager, "graphs", {})})
+        self.active = list(self.boot_sizes)
+        self.capture_sizes = getattr(manager, "capture_sizes", self.boot_sizes)
+        self.candidates = getattr(manager, "_candidates", None)
+        self.scheduler = getattr(worker, "scheduler", None)
+
+    def snapshot(self):
+        values = {k: getattr(self.sc, k) for k in SCHEDULER_KEYS if hasattr(self.sc, k)}
+        values["cuda_graph_bs"] = list(self.active)
+        return values
+
+    def validate(self, updates, kind="apply"):
+        if not updates or not updates.keys() <= {*SCHEDULER_KEYS, "cuda_graph_bs"}:
+            return False
+        for key, value in updates.items():
+            if key == "cuda_graph_bs":
+                if (
+                    not isinstance(value, (list, tuple))
+                    or not value
+                    or any(type(b) is not int or b not in self.boot_sizes for b in value)
+                    or len(set(value)) != len(value)
+                ):
+                    return False
+            else:
+                if (
+                    kind == "rollback"
+                    and key == "max_num_scheduled_tokens"
+                    and value is None
+                    and self.boot_limits[key] is None
+                ):
+                    continue
+                ceiling = self.boot_limits[key]
+                if key == "max_num_scheduled_tokens" and ceiling is None:
+                    ceiling = self.boot_limits["max_num_batched_tokens"]
+                if type(value) is not int or type(ceiling) is not int or not 0 < value <= ceiling:
+                    return False
+        values = self.snapshot() | updates
+        limit = values.get("max_num_scheduled_tokens")
+        return limit is None or limit <= values["max_num_batched_tokens"]
+
+    def bind_manager(self, manager):
+        if not self.boot_sizes or manager is None:
+            return
+        if self.candidates is not None:
+            manager._candidates = (
+                self.candidates
+                if self.active == self.boot_sizes
+                else {
+                    k: [d for d in descs if d.num_tokens in self.active]
+                    for k, descs in self.candidates.items()
+                    if any(d.num_tokens in self.active for d in descs)
+                }
+            )
+        elif self.active == self.boot_sizes:
+            manager.capture_sizes = self.capture_sizes
+        else:
+            manager.capture_sizes = list(self.active)
+
+    def _write(self, updates):
+        for key, value in updates.items():
+            if key == "cuda_graph_bs":
+                self.active = list(value)
+                if not self.defer_dispatch:
+                    self.bind_manager(getattr(self.runner, "cudagraph_manager", None))
+                continue
+            setattr(self.sc, key, value)
+            cached = {
+                "max_num_seqs": "max_num_running_reqs",
+                "max_num_scheduled_tokens": "max_num_scheduled_tokens",
+            }.get(key)
+            if cached and hasattr(self.scheduler, cached):
+                setattr(
+                    self.scheduler, cached, value if value is not None else self.sc.max_num_batched_tokens
+                )
+            if (
+                key == "max_num_seqs"
+                and hasattr(self.scheduler, "max_num_active_reqs")
+                and getattr(self.sc, "max_num_active_seqs", None) is None
+            ):
+                self.scheduler.max_num_active_reqs = value
+            if (
+                key == "max_num_batched_tokens"
+                and getattr(self.sc, "max_num_scheduled_tokens", None) is None
+                and hasattr(self.scheduler, "max_num_scheduled_tokens")
+            ):
+                self.scheduler.max_num_scheduled_tokens = value
+        return True
+
+    def reconfigure(self, updates, kind="apply"):
+        if not self.validate(updates, kind):
+            return False
+        return self._write(updates)
+
+    def restore(self, snapshot):
+        return self._write(snapshot)
+
+    def flush_cache(self):
+        fn = getattr(self.worker, "flush_cache", None)
+        if callable(fn):
+            return fn()
+        return not self.worker.vllm_config.cache_config.enable_prefix_caching

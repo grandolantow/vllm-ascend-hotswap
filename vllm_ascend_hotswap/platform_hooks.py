@@ -9,6 +9,7 @@ Improvements over baseline spike hook:
 """
 
 import importlib.abc
+from vllm_ascend_hotswap.adapters.attach import setting
 import os
 import sys
 import time
@@ -55,7 +56,7 @@ def _patch_engine_core_module(mod: Any) -> None:
             "ok": True,
             "pid": os.getpid(),
             "sitecustomize_file": os.path.abspath(__file__),
-            "fix_dynamic_sd_candidates_env": os.environ.get("OPEN_RSI_FIX_DYNAMIC_SD_CANDIDATES", "0"),
+            "fix_dynamic_sd_candidates_env": setting("FIX_DYNAMIC_SD_CANDIDATES", "0"),
             "max_num_seqs": getattr(sc, "max_num_seqs", None),
             "max_num_batched_tokens": getattr(sc, "max_num_batched_tokens", None),
             "max_num_running_reqs": getattr(sched, "max_num_running_reqs", None),
@@ -68,7 +69,7 @@ def _patch_engine_core_module(mod: Any) -> None:
             **getattr(self, "_hsb_stats", dict(c4_ok=0, c8_err=0, peak_running=0)),
         }
 
-    def orsi_hot_sched(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+    def orsi_hot_sched(self, updates: Dict[str, Any], restore_defaults=False) -> Dict[str, Any]:
         t0 = time.monotonic()
         sched = getattr(self, "scheduler", None)
         if sched is None:
@@ -86,7 +87,7 @@ def _patch_engine_core_module(mod: Any) -> None:
         upd_dict = dict(updates or {})
         if "hsb_c8_fault_limit" in upd_dict:
             if (
-                os.getenv("OPEN_RSI_ALLOW_FAULT_INJECT") != "1"
+                setting("ALLOW_FAULT_INJECT") != "1"
                 or upd_dict != {"hsb_c8_fault_limit": 4}
                 or sched.running
                 or sched.waiting
@@ -139,6 +140,9 @@ def _patch_engine_core_module(mod: Any) -> None:
 
         # Phase 1: Validate ALL keys atomically before mutating any state.
         for key, val in upd_dict.items():
+            if key == "max_num_scheduled_tokens" and val is None and restore_defaults:
+                parsed[key] = None
+                continue
             if key == "dynamic_sd_lookup":
                 boot_k = int(limits.get("num_speculative_tokens", 0) or 0)
                 if boot_k <= 0:
@@ -244,7 +248,7 @@ def _patch_engine_core_module(mod: Any) -> None:
             }
 
         def _spec_drain_error(target_lut: Any) -> Any:
-            if os.environ.get("OPEN_RSI_ALLOW_UNSAFE_MIDFLIGHT_MTP") == "1":
+            if setting("ALLOW_UNSAFE_MIDFLIGHT_MTP") == "1":
                 return None
             cur_lut = getattr(sched, "dynamic_sd_lookup", None)
             if cur_lut == target_lut:
@@ -338,7 +342,7 @@ def _patch_engine_core_module(mod: Any) -> None:
                 if hasattr(sc, "max_num_scheduled_tokens"):
                     sc.max_num_scheduled_tokens = iv
                 if hasattr(sched, "max_num_scheduled_tokens"):
-                    sched.max_num_scheduled_tokens = iv
+                    sched.max_num_scheduled_tokens = iv if iv is not None else eff_batched
                 applied[key] = iv
             elif key == "num_speculative_tokens":
                 max_bs = int(limits.get("max_num_seqs", getattr(sc, "max_num_seqs", 16)) or 16)
@@ -378,7 +382,7 @@ def _patch_engine_core_module(mod: Any) -> None:
             prev_stack.pop()
             return {"ok": True, "pid": os.getpid(), "reverted": {}}
         # Enforce the SAME quiescence drain guard on revert_sched when restoring dynamic_sd_lookup!
-        if os.environ.get("OPEN_RSI_ALLOW_UNSAFE_MIDFLIGHT_MTP") != "1":
+        if setting("ALLOW_UNSAFE_MIDFLIGHT_MTP") != "1":
             snap_lut = (snap.get("sched") or {}).get("dynamic_sd_lookup", "__ABSENT__")
             if getattr(sched, "dynamic_sd_lookup", "__ABSENT__") != snap_lut:
                 running_n = len(getattr(sched, "running", ()) or ())
@@ -406,8 +410,13 @@ def _patch_engine_core_module(mod: Any) -> None:
                 delattr(sched, attr)
         return {"ok": True, "pid": os.getpid(), "reverted": snap, "after": orsi_get_sched(self)}
 
-    def orsi_commit_sched(self) -> Dict[str, Any]:
+    def orsi_commit_sched(self, latest_only=False) -> Dict[str, Any]:
         prev_stack = getattr(self, "_orsi_sched_history", None)
+        if latest_only:
+            if not prev_stack:
+                return {"ok": False, "error": "scheduler transaction missing"}
+            prev_stack.pop()
+            return {"ok": True, "committed_snapshots": 1}
         cleared = len(prev_stack) if isinstance(prev_stack, list) else 0
         setattr(self, "_orsi_sched_history", [])
         return {"ok": True, "pid": os.getpid(), "committed_snapshots": cleared}
@@ -505,7 +514,7 @@ def _patch_cudagraph_utils_module(mod: Any) -> None:
     Rebuilding `_candidates` per `(uniform_token_count, num_ubatches)` eliminates every eager hole
     with zero extra captured graphs, zero extra HBM, and zero extra boot latency.
     """
-    if os.environ.get("OPEN_RSI_FIX_DYNAMIC_SD_CANDIDATES", "0") == "0":
+    if setting("FIX_DYNAMIC_SD_CANDIDATES", "0") == "0":
         return
     cls = getattr(mod, "CudaGraphManager", None)
     cg_mode_cls = getattr(mod, "CUDAGraphMode", None)
@@ -597,17 +606,22 @@ class _EngineCoreFinder(importlib.abc.MetaPathFinder):
 
 def install():
     flags = {
-        _patch_engine_core_module: ("OPEN_RSI_SPIKE_ENABLE_SCHED_HOOK", "VAHS_ENABLE_SCHED_HOOK"),
-        _patch_camem_module: ("OPEN_RSI_TURBO_SLEEP_SHADOW", "VAHS_TURBO_SLEEP_SHADOW"),
+        _patch_engine_core_module: ("VAHS_ENABLE_SCHED_HOOK", "OPEN_RSI_SPIKE_ENABLE_SCHED_HOOK"),
+        _patch_camem_module: ("VAHS_TURBO_SLEEP_SHADOW", "OPEN_RSI_TURBO_SLEEP_SHADOW"),
         _patch_base_device_comm_module: (
             "VAHS_ENABLE_CANN_ALLGATHER_GUARD",
             "VLLM_HOTSWAP_CANN_ALLGATHER_GUARD",
         ),
-        _patch_cudagraph_utils_module: ("OPEN_RSI_FIX_DYNAMIC_SD_CANDIDATES",),
+        _patch_cudagraph_utils_module: (
+            "VAHS_FIX_DYNAMIC_SD_CANDIDATES",
+            "OPEN_RSI_FIX_DYNAMIC_SD_CANDIDATES",
+        ),
     }
     finder = _EngineCoreFinder()
     finder.TARGETS = {
-        n: fn for n, fn in finder.TARGETS.items() if any(os.getenv(f) == "1" for f in flags[fn])
+        n: fn
+        for n, fn in finder.TARGETS.items()
+        if next((os.environ[f] for f in flags[fn] if f in os.environ), "0") == "1"
     }
     if not finder.TARGETS:
         return

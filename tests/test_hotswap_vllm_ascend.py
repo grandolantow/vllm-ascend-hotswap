@@ -69,6 +69,28 @@ class NativeInvalidation(unittest.TestCase):
         self.runner.get_model.return_value = model
         return self.hook.invalidate_regions(["language_model"], ["forward"])
 
+    def test_rechecks_after_both_resets_before_dummy(self):
+        root = Wrapper()
+        self.runner.get_model.return_value = root
+        order = []
+        self.reset.side_effect = lambda sub: order.append("wrapper")
+        self.torch._dynamo.reset.side_effect = lambda: order.append("dynamo")
+        self.runner._dummy_run.side_effect = lambda _: order.append("dummy")
+        self.hook.invalidate_regions(["same"], ["forward"], after_reset=lambda: order.append("scan"))
+        self.assertEqual(order, ["wrapper", "dynamo", "scan", "dummy"])
+        self.hook.restore()
+
+    def test_verify_and_clean_cache_namespaces(self):
+        root = Wrapper()
+        self.runner.get_model.return_value = root
+        paths = []
+        for clean in (False, True, False):
+            self.hook.invalidate_regions(["same"], ["forward"], clean=clean)
+            paths.append((self.config.cache_dir, os.environ["ASCEND_CACHE_PATH"]))
+            self.hook.restore()
+        self.assertEqual(len(set(paths)), 3)
+        self.assertEqual(len({p[1] for p in paths}), 3)
+
     def test_qwen_nested_wrappers_cannot_reload_unchanged_disk_source(self):
         outer = SimpleNamespace(language_model=SimpleNamespace(model=Wrapper()), visual=Wrapper())
         decoder = outer.language_model.model

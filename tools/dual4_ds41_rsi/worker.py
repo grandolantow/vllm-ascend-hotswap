@@ -1,0 +1,85 @@
+"""Capture transaction-window deltas without wrapping inference methods."""
+
+from pathlib import Path
+
+from tools.v2_950dt_verify.common import atomic
+from vllm_ascend_hotswap.adapters.vllm_ascend import HybridRsiVllmExtension, hsb_memory
+
+
+class RingWorker(HybridRsiVllmExtension):
+    def _vahs_memory(self):
+        mem = hsb_memory()
+        return dict(
+            **mem,
+            maps=mem["maps_count"],
+            fds=mem["fd_count"],
+            **{
+                key + "_delta": mem[key] - self.vahs_boot[key]
+                for key in ("rss_kib", "maps_count", "fd_count")
+            },
+            alloc_delta_mb=mem["allocated_mb"] - self.vahs_boot["allocated_mb"],
+            res_delta_mb=mem["reserved_mb"] - self.vahs_boot["reserved_mb"],
+        )
+
+    def rss_anatomy(self):
+        return dict(
+            super().rss_anatomy(),
+            telemetry=dict(rank=self._hybridrsi.identity.rank, **self._vahs_memory()),
+        )
+
+    def hybridrsi_control(self, op, *args, **kwargs):
+        row = super().hybridrsi_control(op, *args, **kwargs)
+        if op in ("check_cleanliness", "rss_anatomy"):
+            return row
+        w = self._hybridrsi
+        rank = w.identity.rank
+        if op == "install":
+            self.vahs_boot = hsb_memory()
+            atomic(Path(f"worker_{rank}.json"), dict(rank=rank, **self.vahs_boot))
+        elif op == "activate" and not row.get("error"):
+            self.vahs_post = row.get("post_apply_witness")
+        elif op == "post_apply":
+            self.vahs_post = row
+        elif op == "active":
+            before = self.vahs_post
+            counts = row["device_markers"]
+            key = row["version"]
+            runtime_only = w.plan.effective_tier == 3 and not w.intent.slots and not w.intent.modules
+            if runtime_only:
+                hits = None
+            elif not w.plan.recapture_decode_graph:
+                hits = sum(
+                    v - before["infer_call_counts"].get(k, 0) for k, v in row["infer_call_counts"].items()
+                )
+            elif row["markerless"]:
+                hits = self.vahs_delta["infer_hits"] if w.plan.recapture_clean_graph else None
+            else:
+                hits = counts.get(key, 0) - before["device_markers"].get(key, 0)
+            candidate = w.intent.base_version
+            self.vahs_delta = dict(
+                runtime_readback_ok=bool(row.get("runtime_readback")) if runtime_only else None,
+                candidate_hits=counts.get(candidate, 0) - before["device_markers"].get(candidate, 0)
+                if w.plan.rollback
+                else 0,
+                infer_hits=hits,
+                replays_delta=row["graph_replays"] - before["graph_replays"],
+                decode_py_calls=row["decode_python_calls"] - before["decode_python_calls"],
+                graph_map_preserved=row["graph_map"] == before["graph_map"],
+                pid_preserved=row["incarnation"] == before["incarnation"],
+            )
+        elif op in ("commit", "abort"):
+            w.assert_post_tx_clean()
+            atomic(
+                Path(f"worker_{rank}.json"),
+                dict(
+                    rank=rank,
+                    dp_rank=w.identity.dp_rank,
+                    version=w.logical.version,
+                    tx_id=row["tx_id"],
+                    all_restored=True,
+                    banks=len(w.banks.committed_banks),
+                    **self._vahs_memory(),
+                    **(self.vahs_delta if op == "commit" else {}),
+                ),
+            )
+        return row

@@ -13,16 +13,49 @@ from time import monotonic_ns
 from pathlib import Path
 from typing import Callable, Any
 import os
+import re
+from types import CodeType
 import tempfile
 import marshal
 import hashlib
-from collections import Counter
+from collections import Counter, deque
+
+
+def _norm_consumers(items):
+    """Follow only layout changes. An unknown branch invalidates the entire norm."""
+    todo = deque((item, 0) for item in items)
+    seen, ends = set(), set()
+    while todo:
+        item, depth = todo.popleft()
+        if id(item) in seen:
+            continue
+        if depth > 8 or len(seen) >= 64 or not item.users:
+            return set()
+        seen.add(id(item))
+        for user in item.users:
+            target = str(user.target).lower()
+            if getattr(user, "op", None) == "output" or target == "output" or "lm_head" in target:
+                ends.add("output")
+            elif "rotary" in target or "rope" in target:
+                ends.add("rotary")
+            elif re.search(r"(?:^|[. '])(?:npu_)?quantize(?:$|[. '])", target):
+                ends.add("quantize")
+            elif re.search(
+                r"(?:^|[. '])(view|_unsafe_view|reshape|transpose|contiguous)(?:$|[. '])", target
+            ):
+                todo.append((user, depth + 1))
+            else:
+                return set()
+    return ends
+
+
+def _rotary_path(node):
+    return _norm_consumers([node]) == {"rotary"}
 
 
 def _analyze_fx_graph(gm):
     nodes = list(gm.graph.nodes)
     matches = Counter()
-    lines = []
     omit = set()
     for node in nodes:
         if "vahs_witness" in str(node.target):
@@ -30,25 +63,80 @@ def _analyze_fx_graph(gm):
             for arg in node.args:
                 if getattr(arg, "op", "") in ("placeholder", "get_attr") and len(arg.users) == 1:
                     omit.add(id(arg))
+    nodes = [n for n in nodes if id(n) not in omit]
+    # Topological operands preserve dataflow and constants without FX's unstable SSA names.
+    positions = {id(n): i for i, n in enumerate(nodes)}
+
+    def operand(x):
+        if id(x) in positions:
+            return ("node", positions[id(x)])
+        if isinstance(x, (list, tuple)):
+            return (type(x).__name__, [operand(v) for v in x])
+        if isinstance(x, dict):
+            return {str(k): operand(v) for k, v in x.items()}
+        return repr(x)
+
+    lines = []
     for node in nodes:
-        if id(node) in omit:
+        op = getattr(node, "op", "")
+        target = "placeholder" if op == "placeholder" else str(node.target)
+        lines.append((op, target, operand(node.args), operand(getattr(node, "kwargs", {}))))
+        if "add_rms_norm_bias" in target:
+            group = "add_rmsnorm_quant"
+        elif "npu_rms_norm" in target:
+            group = "qknorm_rope"
+        else:
             continue
-        target = str(node.target)
-        if "vahs_witness" in target:
-            continue
-        lines.append(node.format_node())
-        if "rms_norm" not in target:
-            continue
-        for item in node.users:
-            if "getitem" not in str(item.target) or item.args[1] != 0:
-                continue
-            for consumer in item.users:
-                kind = str(consumer.target)
-                if "add_rms_norm_bias" in target and "quantize" in kind:
-                    matches["fusible_add_rmsnorm_quant_edges"] += 1
-                if "npu_rms_norm" in target and ("rope" in kind or "rotary" in kind):
-                    matches["fusible_qknorm_rope_edges"] += 1
+        items = [
+            item
+            for item in node.users
+            if "getitem" in str(item.target) and len(item.args) >= 2 and item.args[1] == 0
+        ]
+        ends = _norm_consumers(items)
+        add = group == "add_rmsnorm_quant"
+        if ends == ({"quantize"} if add else {"rotary"}):
+            matches[group + "_norms"] += 1
+            matches["fusible_" + group + "_edges"] += 1
+        elif ends == {"output"} or (not add and ends == {"quantize"}):
+            matches[group + "_boundaries"] += 1
+        else:
+            matches["unclassified_norms"] += 1
     return digest(lines), matches
+
+
+def validate_w8a8_fusions(counts):
+    if (
+        counts.get("unclassified_norms", 0)
+        or counts.get("add_rmsnorm_quant_boundaries", 0) > 1
+        or counts.get("qknorm_rope_boundaries", 0) > 2
+    ):
+        raise ConsistencyError("unclassified or excess W8A8 norm boundaries")
+    for group in ("add_rmsnorm_quant", "qknorm_rope"):
+        total = counts.get(group + "_norms", 0)
+        if total <= 0 or total != counts.get("fusible_" + group + "_edges", 0):
+            raise ConsistencyError("unproved W8A8 fusion boundary: " + group)
+
+
+def _boot_region(module, i):
+    parts = []
+    for name in ("_compiled_callable", "_compiled_bytecode", "compiled_codes", "aot_compiled_fn"):
+        item = getattr(module, name, None)
+        for obj in item if isinstance(item, (list, tuple)) else (item,):
+            if obj is None:
+                continue
+            code = obj if isinstance(obj, (CodeType, bytes)) else getattr(obj, "__code__", None)
+            if code is None:
+                code = getattr(getattr(obj, "__call__", None), "__code__", None)
+            if isinstance(code, (CodeType, bytes)):
+                parts.append((name, hashlib.sha256(marshal.dumps(code)).hexdigest()))
+    path = getattr(module, "_aot_compilation_path", None)
+    if isinstance(path, (str, os.PathLike)) and path:
+        try:
+            with Path(path).open("rb") as f:
+                parts.append(("aot", hashlib.file_digest(f, "sha256").hexdigest()))
+        except OSError:
+            parts.append(("path", str(path)))
+    return digest(parts or ("boot", i, id(module)))
 
 
 class ScopedVllmBackendObserver:
@@ -78,10 +166,22 @@ class ScopedVllmBackendObserver:
     def __call__(self):
         regions = self.regions.copy()
         if not regions:
-            for i, module in enumerate(self.runner.get_model().modules()):
-                code = getattr(getattr(module, "_compiled_callable", None), "__code__", None)
-                if code:
-                    regions[str(i)] = hashlib.sha256(marshal.dumps(code)).hexdigest()
+            model = self.runner.get_model()
+            for i, module in enumerate(chain((model,), model.modules())):
+                if i == 0 or (
+                    module is not model
+                    and any(
+                        hasattr(module, k)
+                        for k in (
+                            "_compiled_callable",
+                            "_compiled_bytecode",
+                            "compiled_codes",
+                            "aot_compiled_fn",
+                            "_aot_compilation_path",
+                        )
+                    )
+                ):
+                    regions[str(i)] = _boot_region(module, i)
         return dict(regions=regions, compilations=len(self.regions), fusion_matches=dict(self.matches))
 
 
@@ -163,7 +263,7 @@ class NativeCompilerCacheHook:
     def detect_lowered_ops(self, symbols):
         return [op for op in self.ops if any(op in s for s in symbols)]
 
-    def invalidate_regions(self, affected_modules, affected_symbols):
+    def invalidate_regions(self, affected_modules, affected_symbols, *, clean=False, after_reset=None):
         import torch
         from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper, reset_compile_wrapper
         from vllm.config import set_current_vllm_config
@@ -204,7 +304,9 @@ class NativeCompilerCacheHook:
         self.saved = [(m, {k: vars(m).get(k, _MISSING) for k in keys}) for m in targets]
         self.prior_dir = vars(self.config).get("cache_dir", _MISSING)
         self.prior_local_dir = vars(self.config).get("local_cache_dir", _MISSING)
-        cache_dir = str(self.root / digest([affected_modules, affected_symbols, self.mode]))
+        cache_dir = str(
+            self.root / digest([affected_modules, affected_symbols, self.mode, self.epoch + 1, clean])
+        )
         local_dir = str(Path(cache_dir) / f"worker_{os.getpid()}")
         inductor_dir = str(Path(local_dir) / "inductor")
         overrides = {
@@ -250,6 +352,8 @@ class NativeCompilerCacheHook:
                     m.was_aot_compile_fn_loaded_from_disk = False
                     m._aot_compilation_path = m._aot_cache_dir = None
                 torch._dynamo.reset()
+                if after_reset is not None:
+                    after_reset()
                 self.counters = torch._dynamo.utils.counters
                 self.before = self._counts()
                 self.aot_loaded_before = self._loaded()

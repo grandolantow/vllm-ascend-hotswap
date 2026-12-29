@@ -57,8 +57,12 @@ _STATS: Dict[str, Any] = {
 }
 
 
+def _setting(name,default):
+    return os.getenv("VAHS_TURBO_"+name,os.getenv("OPEN_RSI_TURBO_"+name,default))
+
+
 def _enabled(name):
-    return os.getenv("OPEN_RSI_TURBO_" + name, "0") == "1"
+    return _setting(name,"0")=="1"
 
 
 def _ms(start):
@@ -98,7 +102,7 @@ def install_nz2_wakeup_bypass():
     @wraps(original)
     def wake_up(self, tags=None):
         cfg = get_config()
-        enabled = getattr(getattr(cfg, "rl_config", None), "enabled", None)
+        enabled = getattr(getattr(cfg, "rl_config", None), "enabled", False)
         active = _enabled("ALLOW_NZ2") and cfg.weight_nz_mode == 2 and enabled is False
         _STATS["nz2_bypass_active"] = active
         if not active:
@@ -123,7 +127,7 @@ def install_nz2_wakeup_bypass():
 
 
 def _max_shadow_bytes() -> int:
-    raw = os.environ.get("OPEN_RSI_TURBO_MAX_SHADOW_GB", "192").strip()
+    raw = _setting("MAX_SHADOW_GB","192").strip()
     try:
         gb = float(raw)
     except ValueError:
@@ -225,7 +229,7 @@ def install_turbo_camem_shadow(camem_mod: Any = None) -> bool:
         sync_start = time.perf_counter()
         torch.npu.synchronize()
         _STATS["last_sleep_sync_ms"] = _ms(sync_start)
-        budget = float(os.getenv("OPEN_RSI_TURBO_RESIDENT_GB", "0"))
+        budget = float(_setting("RESIDENT_GB","0"))
         if budget < 0 and budget != -1:
             raise ValueError("OPEN_RSI_TURBO_RESIDENT_GB must be -1 or nonnegative")
         remaining = float("inf") if budget == -1 else int(budget * 2**30)
@@ -452,6 +456,7 @@ def install_turbo_camem_shadow(camem_mod: Any = None) -> bool:
     return True
 
 def uninstall_turbo_camem_shadow(camem_mod=None):
+    global _weight_digest
     if camem_mod is None:
         from vllm_ascend.device_allocator import camem as camem_mod
     cls=camem_mod.CaMemAllocator
@@ -460,7 +465,9 @@ def uninstall_turbo_camem_shadow(camem_mod=None):
             if v is None:delattr(cls,k)
             else:setattr(cls,k,v)
         del cls._vahs_orig_methods,cls._orsi_turbo_shadow_installed
-        invalidate_weight_shadows()
+    invalidate_weight_shadows()
+    _weight_digest=None
+    _ALLOC_LIFETIME_IDS.clear()
 
 _weight_digest=None
 def sync_weight_epoch(weight_content_digest):

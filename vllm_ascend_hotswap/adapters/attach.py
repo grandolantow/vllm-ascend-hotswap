@@ -1,10 +1,21 @@
 """Stock state is borrowed, never reset by bank retirement."""
 
+import os
 from ..core.types import ConsistencyError, RecoveryRequired
 
 
+def setting(name, default=None):
+    keys = {
+        "CMD_DIR": ("VAHS_V12_CMD_DIR", "OPEN_RSI_V12_CMD_DIR"),
+        "ENABLE_SCHED_HOOK": ("OPEN_RSI_SPIKE_ENABLE_SCHED_HOOK",),
+    }
+    for key in ("VAHS_" + name, *keys.get(name, ("OPEN_RSI_" + name,))):
+        if key in os.environ:
+            return os.environ[key]
+    return default
+
+
 def assigned_devices(devices=None):
-    import os
 
     def parse(value):
         if isinstance(value, str):
@@ -20,10 +31,13 @@ def assigned_devices(devices=None):
             raise ValueError("invalid device list")
         return ids
 
-    ids = parse(os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "") if devices is None else devices)
-    if "VAHS_ALLOWED_DEVICES" in os.environ and not set(ids) <= set(
-        parse(os.environ["VAHS_ALLOWED_DEVICES"])
-    ):
+    ids = parse(
+        (os.getenv("ASCEND_RT_VISIBLE_DEVICES", os.getenv("RSI_ALLOWED_CARDS", "")))
+        if devices is None
+        else devices
+    )
+    allow = os.getenv("VAHS_ALLOWED_DEVICES", "").strip() or os.getenv("RSI_ALLOWED_CARDS", "").strip()
+    if allow and not set(ids) <= set(parse(allow)):
         raise ValueError("device outside lease")
     return ids
 
@@ -32,7 +46,7 @@ def rank_identity(pc, rank, devices):
     tp, dp = pc.tensor_parallel_size, pc.data_parallel_size
     d = getattr(pc, "data_parallel_rank", 0)
     if (
-        tp * dp != len(devices)
+        len(devices) not in (tp, tp * dp)
         or not 0 <= d < dp
         or getattr(pc, "pipeline_parallel_size", 1) != 1
         or not 0 <= rank < tp * dp

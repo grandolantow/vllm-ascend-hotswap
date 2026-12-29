@@ -405,7 +405,10 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(self.w.runtime.flush_cache.call_count, 2)
 
     async def test_native_apply_and_rollback(self):
-        from test_native import image, publish
+        if __package__:
+            from .test_native import image, publish
+        else:
+            from test_native import image, publish
         from tempfile import TemporaryDirectory
         from vllm_ascend_hotswap.adapters.native import NativeArtifactVerifier
 
@@ -424,13 +427,14 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
 
         class Buffer(Scalar):
             def __getitem__(self, i):
-                return self if not i else NS(item=lambda: 1)
+                return self if not i else NS(item=lambda: self.tag)
 
         self.torch.zeros.side_effect = Buffer
 
         def run(x, marker):
             if marker:
                 marker.add_(1)
+                marker.tag = int(self.w.native_meta[0].note["artifact_tag_u64"], 0)
             return x * 2
 
         def capture(*a, **kw):
@@ -450,10 +454,20 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(receipt.witness.device_execution_verified)
             self.assertEqual(receipt.witness.ranks[0].device_markers[ref.target_symbol], 3)
             self.assertEqual(layer._forward_method(3), 6)
+            load.assert_called_once()
+            ref2 = publish(Path(root).resolve(), image(artifact_tag="0x2"))
+            await self.tx.apply(
+                PatchIntent(receipt.version, state_compatibility=SAME, native_artifacts=(ref2,))
+            )
+            self.assertEqual(self.w.bank.native_tag, 2)
+            self.assertNotIn(receipt.version, self.w.banks.committed_banks)
+            await self.tx.rollback()
+            self.assertEqual(self.w.bank.native_tag, 1)
+            self.assertEqual(self.w.bank.version, receipt.version)
             await self.tx.rollback()
             self.assertEqual(layer._forward_method(3), 3)
             self.assertEqual(id(layer._forward_method), original)
-            load.assert_called_once()
+            self.assertEqual(load.call_count, 2)
             self.clean()
 
     async def test_l1_rollback_journal_and_no_attachment(self):
@@ -570,6 +584,360 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             await self.tx.apply(replace(self.intent, recapture_clean_graph=True))
         self.clean()
 
+    async def test_marked_abort_arms_replacement_and_retires_stock(self):
+        self.w = self.worker(baseline_mode="marked_on_first_attach")
+        self.link.workers = [self.w]
+        old = self.boot.graphs[DESC]
+        self.w.fault = "prepare"
+        with self.assertRaisesRegex(ConsistencyError, "injected"):
+            await self.tx.apply(self.intent)
+        self.assertFalse(self.tx.pending)
+        self.assertTrue(old.retired)
+        self.assertFalse(self.boot.graphs)
+        self.assertIsNone(self.boot.pool)
+        self.assertIs(self.w.boot_manager, self.runner.cudagraph_manager)
+        self.assertEqual(self.w.boot_map, self.w.bank.graph_map)
+        self.assertEqual(len(self.w.banks.pools), 1)
+        self.assertEqual(len(self.captures), 1)
+        self.clean()
+        await self.tx.apply(self.intent)
+        await self.tx.rollback()
+        self.assertIs(self.runner.cudagraph_manager.graphs[DESC], self.captures[0])
+
+    async def test_plan_b_policy_requires_live_host_hit(self):
+        self.w.native_sampler = self.runner.sampler = self.sampler = lambda x: x
+        intent = replace(
+            self.intent,
+            slots={**self.intent.slots, "policy": "def build(deps):return lambda f,x:f(x)"},
+            recapture_clean_graph=True,
+        )
+        probe = self.link.probe
+        skip_clean = True
+
+        def check(*args):
+            if not (self.w.clean and skip_clean):
+                self.runner.sampler(1)
+            return probe(*args)
+
+        self.link.probe = check
+        with self.assertRaisesRegex(WitnessRejectedError, "host policy"):
+            await self.tx.apply(intent)
+        self.clean()
+        skip_clean = False
+        result = await self.tx.apply(intent)
+        self.assertTrue(result.witness.clean_graph_verified)
+        await self.tx.rollback()
+        self.clean()
+
+    async def test_multi_bucket_batch_one_and_targeted_negative(self):
+        second = replace(DESC, num_tokens=2)
+        self.boot.graphs[second] = Graph()
+        self.boot.capture_sizes.append(2)
+        self.boot._capture_descs["FULL"].append(second)
+        self.w = self.worker()
+        self.link.workers = [self.w]
+
+        def capture(runner, *args, **kwargs):
+            self.assertEqual(set(runner.cudagraph_manager.capture_sizes), {1, 2})
+            self.assertEqual(set(self.boot._candidates), {(1, 0), (2, 0)})
+            for d in runner.cudagraph_manager._capture_descs["FULL"]:
+                self.w.stats.capture_call_counts["attention@" + str(d.num_tokens)] += 1
+                runner.cudagraph_manager.graphs[d] = Graph(self.w.bucket_markers.get(d.num_tokens))
+            return {}
+
+        with patch.object(va, "_capture_model", capture):
+            intent = replace(self.intent, slots={}, launch_updates={"cuda_graph_bs": [1]})
+            self.boot._candidates = {(1, 0): [DESC], (2, 0): [second]}
+            self.assertIsNone(self.w.runtime)
+            result = await self.tx.apply(intent)
+            self.assertTrue(result.witness.ok)
+            self.assertEqual(set(result.witness.ranks[0].graph_map), {"1", "2"})
+            self.assertNotIn((2, 0), self.runner.cudagraph_manager._candidates)
+            await self.tx.rollback()
+            self.assertIn((2, 0), self.runner.cudagraph_manager._candidates)
+            with self.assertRaises(WitnessRejectedError):
+                await self.tx.apply(replace(self.intent, slots={"attention@2": SLOT}))
+            self.clean()
+
+    async def test_batch_one_general_l2_and_multi_probe_clean_gate(self):
+        mod = ModuleType("vllm_ascend.test_op")
+        src = "def op(x): return x"
+        exec(src, vars(mod))
+        second = replace(DESC, num_tokens=2)
+        self.boot.graphs[second] = Graph()
+        self.boot.capture_sizes.append(2)
+        self.boot._capture_descs["FULL"].append(second)
+        self.w = self.worker()
+        self.link.workers = [self.w]
+        intent = replace(
+            self.intent, slots={}, modules=(ModulePatch(mod.__name__, "ops/example.py", src, src + "+1"),)
+        )
+
+        def capture(runner, *args, **kwargs):
+            for d in runner.cudagraph_manager._capture_descs["FULL"]:
+                self.assertEqual(mod.op(1), 2)
+                graph = Graph(self.w.bucket_markers.get(d.num_tokens))
+                runner.cudagraph_manager.graphs[d] = graph
+                self.captures.append(graph)
+            return {}
+
+        with patch.dict(sys.modules, {mod.__name__: mod}), patch.object(va, "_capture_model", capture):
+            for clean in (False, True):
+                result = await self.tx.apply(replace(intent, recapture_clean_graph=clean))
+                self.assertTrue(result.witness.ok)
+                self.assertEqual(result.witness.clean_graph_verified, clean)
+                self.assertNotIn("2", result.witness.ranks[0].bucket_replays)
+                await self.tx.rollback()
+                self.clean()
+            probe = self.link.probe
+
+            def multi(*args):
+                rows = probe(*args)
+                return [*rows, replace(rows[0], probe_id="batch2", batch_size=2)]
+
+            self.link.probe = multi
+            with self.assertRaisesRegex(WitnessRejectedError, "GRAPH_DISCONTINUITY"):
+                await self.tx.apply(replace(intent, recapture_clean_graph=True))
+            self.clean()
+
+    async def test_runtime_scheduler_limits_apply_reject_and_rollback(self):
+        self.cfg.scheduler_config = NS(
+            max_num_seqs=8, max_num_batched_tokens=128, max_num_scheduled_tokens=100
+        )
+        self.w.raw_worker.scheduler = NS(max_num_running_reqs=8, max_num_scheduled_tokens=100)
+        for invalid in (
+            {"max_num_seqs": 9},
+            {"max_num_batched_tokens": 80},
+            {"cuda_graph_bs": []},
+            {"cuda_graph_bs": [99]},
+        ):
+            with self.assertRaises(ConsistencyError):
+                await self.tx.apply(replace(self.intent, slots={}, launch_updates=invalid))
+        self.assertFalse(self.captures)
+        await self.tx.apply(replace(self.intent, slots={}, launch_updates={"max_num_seqs": 4}))
+        self.assertEqual(self.cfg.scheduler_config.max_num_seqs, 4)
+        self.assertEqual(self.w.raw_worker.scheduler.max_num_running_reqs, 4)
+        await self.tx.rollback()
+        self.assertEqual(self.cfg.scheduler_config.max_num_seqs, 8)
+        self.assertEqual(self.w.raw_worker.scheduler.max_num_running_reqs, 8)
+        self.assertFalse(self.captures)
+
+    async def test_eager_none_and_one_card_per_dp_process(self):
+        self.cfg.model_config.enforce_eager = True
+        self.pc.data_parallel_rank = 3
+        self.pc.data_parallel_size = 4
+        self.runner.cudagraph_manager = None
+        worker = self.worker()
+        self.assertTrue(worker.caps.enforce_eager)
+        self.assertEqual(worker.identity.rank, 3)
+        self.assertEqual(worker.identity.device_uuid.split(":")[-1], "2")
+        from vllm_ascend_hotswap.core.protocol import CommandFence
+
+        self.assertEqual(worker.fence.participants, CommandFence(range(4)).participants)
+        self.assertEqual(worker.snapshot().graph_map, {})
+        self.pc.data_parallel_rank = 0
+        self.pc.data_parallel_size = 1
+        self.cfg.model_config.enforce_eager = False
+        self.cfg.compilation_config.cudagraph_mode = NS(name="NONE")
+        self.w = self.worker()
+        self.link.workers = [self.w]
+        self.assertTrue(self.w.caps.enforce_eager)
+        self.w.native_sampler = self.sampler = self.runner.sampler = lambda n: n
+
+        def probe(*args):
+            self.runner.sampler(1)
+            return [ProbeOutcome("eager", 1, ((1,),), "x", "x", True, 0)]
+
+        self.link.probe = probe
+        await self.tx.apply(
+            replace(self.intent, slots={"policy": "def build(deps): return lambda f,x:f(x)"})
+        )
+        await self.tx.rollback()
+        self.assertFalse(self.w.attached)
+        self.assertFalse(self.captures)
+
+    async def test_cleanliness_receipt_after_commit_and_rollback(self):
+        ext = va.HybridRsiVllmExtension()
+        ext._hybridrsi = self.w
+        await self.tx.apply(self.intent)
+        keys = (
+            "ok",
+            "clean",
+            "all_restored",
+            "run_fullgraph_native",
+            "self_attn_native",
+            "gc_utils_restored",
+            "vllm_envs_restored",
+        )
+        self.assertTrue(all(ext.check_cleanliness()[key] for key in keys))
+        with patch.dict(os.environ, VLLM_CACHE_ROOT="/leaked"):
+            row = ext.check_cleanliness()
+            self.assertFalse(row["all_restored"] or row["vllm_envs_restored"])
+        with patch.object(self.attn, "forward", lambda: None):
+            self.assertFalse(ext.check_cleanliness()["self_attn_native"])
+        await self.tx.rollback()
+        self.assertTrue(all(ext.check_cleanliness()[key] for key in keys))
+
+    async def test_compiled_buffer_before_norm_and_undo_on_error(self):
+        events = []
+
+        class Norm:
+            def __init__(self):
+                self._buffers = {}
+                self._non_persistent_buffers_set = set()
+
+            def register_buffer(self, k, v, persistent):
+                self._buffers[k] = v
+                if not persistent:
+                    self._non_persistent_buffers_set.add(k)
+
+            def __getattr__(self, key):
+                if key in self._buffers:
+                    return self._buffers[key]
+                raise AttributeError(key)
+
+            def forward_oot(self, x):
+                events.append("norm")
+                raise RuntimeError("failure")
+
+        layer = Norm()
+        original = Norm.forward_oot
+        layer._forward_method = layer.forward_oot
+        self.model.named_modules = lambda: [("model.norm", layer)]
+        self.w.plan = NS(affected_symbols=("m.Norm.forward_oot",), requires_compiler_invalidation=True)
+        self.w.bucket_markers = {1: Scalar()}
+        with (
+            patch.object(va, "resolve_symbol", return_value=(Norm, "forward_oot")),
+            patch.object(va, "compiled_increment", return_value=lambda b: events.append("increment")),
+            self.assertRaisesRegex(RuntimeError, "failure"),
+            HookStack() as stack,
+        ):
+            self.w.patch_target(stack, (1,))
+            self.assertIn("_vahs_witness_buf", layer._non_persistent_buffers_set)
+            self.assertNotIn("marker", Norm.forward_oot.__code__.co_freevars)
+            layer._forward_method(1)
+        self.assertIs(Norm.forward_oot, original)
+        self.assertEqual(events, ["increment", "norm"])
+        old = layer._vahs_witness_buf
+        self.assertIs(old, self.w.bucket_markers[1])
+        self.w.recompiled = True
+        self.w.runtime_before = None
+        self.w.hook = Mock()
+        self.w.finish(True)
+        self.assertIs(layer._vahs_witness_buf, old)
+        self.w._prior_buffer = self.w._compiled_buffer
+        self.w._detach_buffer()
+        self.w.bucket_markers = {1: Scalar()}
+        with (
+            patch.object(va, "resolve_symbol", return_value=(Norm, "forward_oot")),
+            patch.object(va, "compiled_increment", return_value=lambda b: None),
+            HookStack() as stack,
+        ):
+            self.w.patch_target(stack, (1,))
+        self.assertIsNot(layer._vahs_witness_buf, old)
+        self.w.runtime_before = None
+        self.w.saved_slots = {}
+        self.w.saved_sampler = self.sampler
+        self.w.recompiled = True
+        self.w.hook = Mock()
+        self.w.plan.recapture_decode_graph = False
+        self.w.restore()
+        self.assertIs(layer._vahs_witness_buf, old)
+        self.w._prior_buffer = None
+        self.w.old = (None, None, None)
+        self.w._active_tx_id = "tx"
+        self.w.target = "test"
+
+        def clean_recompile():
+            self.assertFalse(hasattr(layer, "_vahs_witness_buf"))
+            self.assertTrue(self.w.clean)
+
+        with (
+            patch.object(self.w, "materialize_graph", side_effect=clean_recompile) as rebuild,
+            patch.object(self.w.banks, "select", return_value=None),
+            patch.object(self.w, "install"),
+        ):
+            self.w.recapture_clean()
+            rebuild.assert_called_once()
+        self.assertFalse(layer._buffers or layer._non_persistent_buffers_set)
+
+    async def test_dynamo_reset_then_strict_scan_and_draft_rebind(self):
+        mod = ModuleType("vllm.test_norm")
+        src = "class Norm:\n    def forward_oot(self): return 1"
+        exec(src, vars(mod))
+        draft = mod.Norm()
+        draft._forward_method = draft.forward_oot
+        self.runner.speculator.model = NS(modules=lambda: [draft])
+        held = [mod.Norm.forward_oot]
+        self.w.plan = NS(
+            rollback=False,
+            requires_compiler_invalidation=True,
+            recapture_decode_graph=True,
+            affected_symbols=("vllm.test_norm.Norm.forward_oot",),
+            recapture_clean_graph=False,
+            deleted_members=(),
+        )
+        self.w.intent = replace(
+            self.intent,
+            slots={},
+            modules=(ModulePatch(mod.__name__, "norm.py", src, src.replace("1", "2")),),
+        )
+        self.w.manifest = {"kind": "apply"}
+        self.w._active_tx_id = "x"
+        self.w.native_meta = ()
+        self.torch._dynamo = NS(reset=Mock())
+        with patch.dict(sys.modules, {mod.__name__: mod}):
+            self.w.stage()
+            self.torch._dynamo.reset.assert_not_called()
+            self.assertEqual(draft._forward_method(), 1)
+            self.w.buckets = ()
+            self.w.target = "candidate"
+            self.w.hook = Mock()
+            self.w.hook.verify_recompiled.return_value = (True, NS(aot_artifacts_loaded_delta=0))
+
+            def invalidate(*args, after_reset):
+                self.torch._dynamo.reset()
+                after_reset()
+
+            self.w.hook.invalidate_regions.side_effect = invalidate
+            with self.assertRaises(EscapedReferenceError):
+                self.w.build()
+            self.assertEqual(draft._forward_method(), 1)
+            self.torch._dynamo.reset.side_effect = held.clear
+            self.w.build()
+            self.assertEqual(draft._forward_method(), 2)
+            self.w.binder.finish("x", False)
+            self.assertEqual(draft._forward_method(), 1)
+
+    async def test_wake_recaptures_in_config_pool_and_gc_scope(self):
+        from vllm_ascend_hotswap.adapters.runtime import SleepExtension
+
+        worker = SleepExtension()
+        worker._hybridrsi = self.w
+        worker.model_runner = self.runner
+        worker.vllm_config = self.cfg
+        worker._vahs_weights = ()
+        self.boot.graphs.clear()
+        self.w.banks.suspended_for_sleep = True
+
+        def capture():
+            self.assertFalse(gc.isenabled())
+            self.assertIs(self.boot.pool, Platform._global_graph_pool)
+            self.assertIn("sfa_params", vars(self.backend._graph_params))
+            self.boot.graphs[DESC] = Graph()
+
+        self.runner.capture_model = capture
+        config = Mock(side_effect=lambda cfg: nullcontext())
+        with (
+            patch.object(sys.modules["vllm.config"], "set_current_vllm_config", config),
+            patch.dict(sys.modules, torch_npu=NS()),
+        ):
+            self.assertTrue(worker.vahs_wake_verify())
+        config.assert_called_once_with(self.cfg)
+        self.freeze.assert_called_once()
+        self.assertFalse(self.w.banks.suspended_for_sleep)
+        self.assertEqual(self.w.boot_map, {"1": id(self.boot.graphs[DESC])})
+
 
 class Hardening(unittest.TestCase):
     def test_default_startup_is_dormant(self):
@@ -611,7 +979,13 @@ class Hardening(unittest.TestCase):
         gm = NS(graph=NS(nodes=nodes))
         before, matches = _analyze_fx_graph(gm)
         self.assertEqual(
-            matches, {"fusible_add_rmsnorm_quant_edges": 128, "fusible_qknorm_rope_edges": 128}
+            matches,
+            {
+                "fusible_add_rmsnorm_quant_edges": 128,
+                "fusible_qknorm_rope_edges": 128,
+                "add_rmsnorm_quant_norms": 128,
+                "qknorm_rope_norms": 128,
+            },
         )
         mul = node("mul", nodes[1])
         nodes[1].users = [mul]
@@ -811,3 +1185,353 @@ class Drain(unittest.IsolatedAsyncioTestCase):
         adapter.dp = 4
         with self.assertRaises(RecoveryRequired):
             await adapter.flush_cache()
+
+
+class AuditInterfaces(unittest.IsolatedAsyncioTestCase):
+    def test_public_exports_are_lazy(self):
+        import subprocess
+
+        code = """
+import sys
+import vllm_ascend_hotswap as v
+assert "vllm_ascend_hotswap.adapters.vllm_ascend" not in sys.modules
+from vllm_ascend_hotswap import adapters as a
+assert v.VllmAscendWorkerExtension is v.HybridRsiVllmExtension is v.V2HotSwapWorkerExtension
+assert v.EscapedReferenceError and v.NativeArtifactVerifier and callable(v.reverse_intent) and callable(v.cold_verify)
+for name in ('VllmAscendHotSwapAdapter','AsyncVllmAscendHotSwapAdapter','VllmWorker','NativeCompilerCacheHook','ScopedVllmBackendObserver','TurboCaMemGenerationHook','VllmRuntimeController','preflight_l3_sleep_check','capture_weight_descriptors','can_share_cross_process_ipc','compute_runtime_abi_tag','hsb_bridge'):
+    assert getattr(a,name)
+assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
+"""
+        subprocess.run([sys.executable, "-S", "-c", code], check=True)
+
+    def test_empty_allowlist_and_legacy_assignment(self):
+        with patch.dict(
+            os.environ, {"ASCEND_RT_VISIBLE_DEVICES": "4", "VAHS_ALLOWED_DEVICES": ""}, clear=True
+        ):
+            self.assertEqual(assigned_devices(), (4,))
+            os.environ["RSI_ALLOWED_CARDS"] = "3,4"
+            del os.environ["ASCEND_RT_VISIBLE_DEVICES"]
+            self.assertEqual(assigned_devices(), (3, 4))
+            with self.assertRaises(ValueError):
+                assigned_devices("2")
+
+    def test_hsb_gb11_monotonic_only(self):
+        from vllm_ascend_hotswap.adapters.hsb_bridge import stable_memory
+
+        self.assertFalse(stable_memory(100, 103, 106, 109))
+        self.assertTrue(stable_memory(100, 103, 106, 108))
+        self.assertTrue(stable_memory(100, 103, 117, 109))
+        self.assertFalse(stable_memory(100, 103, 117, 400))
+
+    async def test_http_empty_ledger_env_aliases_and_diagnostics(self):
+        import tempfile
+        from vllm_ascend_hotswap.cli import attach_control
+
+        extension = va.HybridRsiVllmExtension()
+        self.assertIs(extension.hotswap_control.__func__, extension.hybridrsi_control.__func__)
+
+        async def call(method, *args):
+            name, timeout, params, kwargs = args
+            return [[getattr(extension, name)(*params, **kwargs)]]
+
+        core = NS(call_utility_all_async=call)
+        client = NS(engine_core=core)
+        app = NS(state=NS(engine_client=client), add_api_route=Mock(), add_middleware=Mock())
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(
+                os.environ,
+                VAHS_CONTROL_TOKEN="v2",
+                OPEN_RSI_CONTROL_TOKEN="old",
+                VAHS_CMD_DIR=tmp,
+                VAHS_ENGINE_GENERATION="g",
+            ),
+        ):
+            Path(tmp, "vahs.sqlite").touch()
+            attach_control(app)
+            endpoint = app.add_api_route.call_args.args[1]
+
+            async def payload():
+                return body
+
+            for body in (
+                dict(action="check_cleanliness"),
+                dict(action="hotswap_control", op="rss_anatomy"),
+                dict(action="rss_anatomy"),
+            ):
+                result = await endpoint(NS(app=app, headers={"authorization": "Bearer v2"}, json=payload))
+                self.assertTrue(result["ok"])
+            self.assertTrue(
+                {"smaps_rollup", "mallinfo2", "gc_objects_count", "fd_count", "maps_count"}
+                <= result["results"][0].keys()
+            )
+            sync = va.VllmAscendHotSwapAdapter(
+                NS(
+                    collective_rpc=lambda method, args, kwargs, timeout: [
+                        getattr(extension, method)(*args, **kwargs)
+                    ]
+                ),
+                [0],
+                generate=None,
+            )
+            self.assertTrue(sync.check_cleanliness()[0]["clean"])
+            self.assertGreater(sync.rss_anatomy()[0]["gc_objects_count"], 0)
+            link = AsyncVllmAscendHotSwapAdapter(client, Admission())
+            self.assertTrue((await link.check_cleanliness())[0]["clean"])
+            self.assertEqual((await link.rss_anatomy())[0]["pid"], os.getpid())
+            from vllm_ascend_hotswap.adapters.attach import setting
+
+            self.assertEqual(setting("ENGINE_GENERATION"), "g")
+
+    async def test_api_without_card_env_wire_kwargs_and_optional_reclaim(self):
+        from vllm_ascend_hotswap.core import FencedError
+
+        calls = []
+
+        async def call(method, *args):
+            calls.append((method, args))
+            if method == "orsi_reclaim_host_memory":
+                raise AttributeError(method)
+            return [[True] for _ in range(4)]
+
+        with patch.dict(os.environ, {}, clear=True):
+            pc = NS(data_parallel_size=4, tensor_parallel_size=1)
+            link = AsyncVllmAscendHotSwapAdapter(
+                NS(engine_core=NS(call_utility_all_async=call), vllm_config=NS(parallel_config=pc)),
+                Admission(),
+            )
+        self.assertEqual(link.ranks, frozenset(range(4)))
+        await link.rpc("install", meta=DESC)
+        self.assertIsInstance(calls[-1][1][-1]["meta"], dict)
+        with self.assertLogs(level="WARNING"):
+            await link.resume("env")
+        with self.assertRaises(FencedError):
+            await link.transition(NS(manifest_digest="a"), "activate", "Base", "b")
+        self.assertEqual(len(calls), 3)
+
+    async def test_engine_scheduler_mirrors_commit_and_reverts_on_abort(self):
+        from vllm_ascend_hotswap.platform_hooks import _patch_engine_core_module
+
+        class Engine:
+            pass
+
+        _patch_engine_core_module(NS(EngineCore=Engine))
+        core = Engine()
+        cfg = NS(max_num_seqs=16, max_num_batched_tokens=128, max_num_scheduled_tokens=None)
+        core.scheduler = NS(scheduler_config=cfg, max_num_running_reqs=16, max_num_scheduled_tokens=128)
+
+        async def call(method, *args):
+            return [getattr(core, method)(*args)]
+
+        core.call_utility_all_async = call
+        link = AsyncVllmAscendHotSwapAdapter(NS(engine_core=core), Admission())
+        env = NS(tx_id="id")
+        rows = [NS(error=None, post_apply_witness=NS(runtime_readback={"max_num_seqs": 8}))]
+        await link._scheduler_transition(env, "activate", rows)
+        self.assertEqual(core.scheduler.max_num_running_reqs, 8)
+        await link._scheduler_transition(env, "abort", [])
+        self.assertEqual(core.scheduler.max_num_running_reqs, 16)
+        await link._scheduler_transition(env, "activate", rows)
+        await link._scheduler_transition(env, "commit", [])
+        self.assertEqual(cfg.max_num_seqs, 8)
+        self.assertEqual(core._orsi_sched_history, [])
+        rows[0].post_apply_witness.runtime_readback = {"max_num_scheduled_tokens": 64}
+        await link._scheduler_transition(env, "activate", rows)
+        await link._scheduler_transition(env, "commit", [])
+        rows[0].post_apply_witness.runtime_readback = {"max_num_scheduled_tokens": None}
+        await link._scheduler_transition(env, "activate", rows)
+        await link._scheduler_transition(env, "commit", [])
+        self.assertIsNone(cfg.max_num_scheduled_tokens)
+        self.assertEqual(core.scheduler.max_num_scheduled_tokens, 128)
+
+    def test_none_sleep_wake_and_negative_readback(self):
+        state = False
+        bad = False
+
+        def collect(op, **kw):
+            nonlocal state
+            if op in ("sleep", "wake_up"):
+                state = op == "sleep"
+                return [None]
+            if op == "is_sleeping":
+                return [not state if bad else state]
+            return [True]
+
+        link = va.VllmAscendHotSwapAdapter(NS(collective_rpc=collect), [0], generate=None)
+        link.sleep(level=2)
+        self.assertTrue(link.paused)
+        link.wake_up()
+        self.assertFalse(link.paused)
+        bad = True
+        with self.assertRaises(RecoveryRequired):
+            link.sleep()
+        self.assertTrue(link.paused)
+
+    def test_sleep_mode_rl_and_level_two(self):
+        from vllm_ascend_hotswap.adapters.runtime import SleepExtension
+
+        worker = SleepExtension()
+        model = NS(parameters=lambda: [], named_parameters=lambda: [])
+        worker.model_runner = NS(get_model=lambda: model)
+        worker.model_config = NS(enable_sleep_mode=False)
+        cfg = NS(weight_nz_mode=0, rl_config=NS(enabled=False))
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "torch": NS(),
+                    "torch_npu": NS(),
+                    "vllm_ascend.ascend_config": NS(get_ascend_config=lambda: cfg),
+                },
+            ),
+            patch.dict(os.environ, VAHS_TURBO_ALLOW_NZ2="0"),
+        ):
+            self.assertTrue(worker.vahs_sleep_preflight(1)["server_untouched"])
+            worker.model_config.enable_sleep_mode = True
+            self.assertIs(worker.vahs_sleep_preflight(2), True)
+            cfg.weight_nz_mode = 2
+            self.assertFalse(worker.vahs_sleep_preflight(1)["ok"])
+            cfg.rl_config.enabled = True
+            self.assertIs(worker.vahs_sleep_preflight(1), True)
+            self.assertFalse(worker.vahs_sleep_preflight(2)["ok"])
+            cfg.rl_config.enabled = False
+            os.environ["VAHS_TURBO_ALLOW_NZ2"] = "1"
+            self.assertIs(worker.vahs_sleep_preflight(2), True)
+            self.assertTrue(worker._vahs_nz2)
+
+    def test_turbo_scoped_nz2_and_uninstall(self):
+        import turbo_camem as turbo
+        from vllm_ascend_hotswap.adapters.runtime import SleepExtension
+
+        mod = ModuleType("vllm_ascend.worker.worker")
+        mod.get_ascend_config = lambda: NS(weight_nz_mode=2, rl_config=NS(enabled=False))
+        exec(
+            "class NPUWorker:\n def wake_up(self,tags=None):return get_ascend_config().weight_nz_mode,get_ascend_config().weight_nz_mode",
+            vars(mod),
+        )
+        old = mod.NPUWorker.wake_up
+        extension = SleepExtension()
+        extension._vahs_nz2 = True
+        with (
+            patch.dict(
+                os.environ,
+                VAHS_TURBO_ALLOW_NZ2="1",
+                VAHS_TURBO_MAX_SHADOW_GB="3",
+                OPEN_RSI_TURBO_MAX_SHADOW_GB="5",
+            ),
+            patch.dict(sys.modules, {mod.__name__: mod, "vllm_ascend.worker": NS(worker=mod)}),
+        ):
+            self.assertEqual(turbo._max_shadow_bytes(), 3 << 30)
+            try:
+                extension.vahs_wake_begin()
+                self.assertEqual(mod.NPUWorker().wake_up(), (0, 2))
+            finally:
+                extension.vahs_wake_end()
+            self.assertIs(mod.NPUWorker.wake_up, old)
+            turbo._weight_digest = "test"
+            turbo._ALLOC_LIFETIME_IDS[1, 2] = 1
+            turbo.uninstall_turbo_camem_shadow(NS(CaMemAllocator=type("C", (), {})))
+            self.assertIsNone(turbo._weight_digest)
+            self.assertFalse(turbo._ALLOC_LIFETIME_IDS)
+
+    def test_dynamic_fx_layout_and_renaming(self):
+        from vllm_ascend_hotswap.adapters.compiler import _analyze_fx_graph, validate_w8a8_fusions
+
+        def graph(prefix, shape="transpose", with_witness=False):
+            nodes = []
+
+            def add(op, target, *args):
+                node = NS(op=op, target=target, name=prefix + str(len(nodes)), users=[], args=args)
+                nodes.append(node)
+                if args:
+                    args[0].users.append(node)
+                return node
+
+            x = add("placeholder", prefix + "data")
+            if with_witness:
+                buf = add("placeholder", "witness_buf")
+                add("call_function", "vahs_witness.inc.default", buf)
+            for norm, end in [("add_rms_norm_bias", "quantize"), ("npu_rms_norm", "rotary")]:
+                n = add("call_function", norm, x)
+                view = add("call_function", "getitem", n, 0)
+                if end == "rotary":
+                    for op in ("view", "reshape", shape, "contiguous"):
+                        view = add("call_method", op, view)
+                add("call_function", end, view)
+            return NS(graph=NS(nodes=nodes))
+
+        first, matches = _analyze_fx_graph(graph("a", with_witness=True))
+        self.assertEqual(_analyze_fx_graph(graph("b"))[0], first)
+        validate_w8a8_fusions(matches)
+        for op in ("mul", "opaque", "add"):
+            fingerprint, broken = _analyze_fx_graph(graph("a", op))
+            self.assertNotEqual(first, fingerprint)
+            with self.assertRaises(ConsistencyError):
+                validate_w8a8_fusions(broken)
+        with self.assertRaises(ConsistencyError):
+            validate_w8a8_fusions({})
+
+    def test_qwen32_w8a8_boundary_budget_and_broken_edges(self):
+        from vllm_ascend_hotswap.adapters.compiler import _analyze_fx_graph, validate_w8a8_fusions
+
+        nodes = []
+
+        def norm(target, *path):
+            n = NS(target=target, args=(), users=[])
+            view = NS(target="getitem", args=(n, 0), users=[])
+            n.users = [view]
+            nodes.extend([n, view])
+            last = view
+            for op in path:
+                child = NS(target=op, args=(last,), users=[])
+                last.users = [child]
+                nodes.append(child)
+                last = child
+            return view
+
+        add = "add_rms_norm_bias"
+        qk = "npu_rms_norm"
+        quant = [norm(add, "npu_quantize.default") for _ in range(127)]
+        norm(add, "output")
+        rotary = [norm(qk, "view", "aten._unsafe_view.default", "npu_rotary_mul") for _ in range(128)]
+        norm(qk, "quantize")
+
+        def counts():
+            return _analyze_fx_graph(NS(graph=NS(nodes=nodes)))[1]
+
+        result = counts()
+        self.assertEqual((result["add_rmsnorm_quant_norms"], result["qknorm_rope_norms"]), (127, 128))
+        validate_w8a8_fusions(result)
+        for view in (quant[0], rotary[0]):
+            saved = view.users
+            view.users = [NS(target="mul", users=saved)]
+            with self.assertRaises(ConsistencyError):
+                validate_w8a8_fusions(counts())
+            view.users = saved
+        norm(qk, "output")
+        validate_w8a8_fusions(counts())
+        norm(qk, "quantize")
+        with self.assertRaises(ConsistencyError):
+            validate_w8a8_fusions(counts())
+        norm(add, "lm_head")
+        self.assertEqual(counts()["add_rmsnorm_quant_boundaries"], 2)
+
+    def test_observer_opaque_and_boot_fallbacks(self):
+        class Optimized:
+            def __call__(self):
+                return 1
+
+        for obj in (
+            NS(_compiled_callable=Optimized()),
+            NS(_compiled_bytecode=b"abc"),
+            NS(compiled_codes=[Optimized.__call__.__code__]),
+            NS(aot_compiled_fn=Optimized()),
+            NS(_aot_compilation_path=__file__),
+            NS(_compiled_callable=object()),
+        ):
+            obj.modules = lambda: []
+            observer = ScopedVllmBackendObserver(NS(get_model=lambda: obj))
+            first = observer()
+            self.assertTrue(first["regions"])
+            self.assertEqual(first, observer())
+            self.assertEqual(first["compilations"], 0)

@@ -1,6 +1,7 @@
 """Two-stage admission of trusted, content-addressed AscendC images."""
 
 import hashlib
+from glob import glob
 import importlib.util
 import json
 import os
@@ -30,6 +31,7 @@ def compute_runtime_abi_tag():
             os.getenv("ASCEND_TOOLKIT_HOME"),
             "/usr/local/Ascend/cann",
             "/usr/local/Ascend/ascend-toolkit/latest",
+            *sorted(glob("/usr/local/Ascend/cann-*"), reverse=True),
         ):
             if not root:
                 continue
@@ -44,13 +46,15 @@ def compute_runtime_abi_tag():
                 ):
                     cann = match.group(1)
                     break
+            if not cann and (match := re.search(r"cann-(\d+\.\d+)", Path(root).resolve().name)):
+                cann = match.group(1)
             if cann:
                 break
     if not cann:
         raise ConsistencyError(
             "cannot identify CANN version, set VAHS_CANN_VERSION", server_untouched=True
         )
-    arch = os.getenv("NPU_ARCH", "dav-3510").replace("-", "")
+    arch = os.getenv("VAHS_NPU_ARCH", os.getenv("NPU_ARCH", "dav-3510")).replace("-", "")
     return f"vahs1-{sys.platform}-{platform.machine()}-py{sys.version_info.major}{sys.version_info.minor}-pt{mm(torch.__version__)}-cxx11abi{int(torch._C._GLIBCXX_USE_CXX11_ABI)}-npu{mm(torch_npu.__version__)}-cann{mm(cann)}-{arch}"
 
 
@@ -100,17 +104,20 @@ def inspect_elf(data, tag):
     for pos, info, other, idx, _, _ in struct.iter_unpack("<IBBHQQ", section(symbols)):
         name = string(strings, pos)
         require("TORCH_LIBRARY" not in name and "_ZN5torch7Library" not in name, "static registration")
-        if idx and info >> 4 in (1, 2) and other & 3 in (0, 3):
+        if idx not in (0, 0xFFF1) and info >> 4 in (1, 2) and other & 3 in (0, 3):
             exports.add(name)
     require(exports == {"PyInit_va_native", "vahs_abi_info"}, "unexpected or missing exports")
     for i, h in enumerate(headers):
         if h[1] == 6:
             for kind, value in struct.iter_unpack("<qQ", section(i)):
+                if kind == 0:
+                    break
                 require(kind != 14, "SONAME")
                 if kind == 1:
                     lib = string(section(h[6]), value)
                     require(
-                        re.fullmatch(
+                        lib in {"ld-linux-aarch64.so.1", "libc10_npu.so"}
+                        or re.fullmatch(
                             r"lib(torch\w*|c10|ascend\w*|runtime|profapi|mmpa|c_sec|stdc\+\+|gcc_s|m|c|dl|pthread|rt|gomp|python[0-9.]+)\.so[.0-9]*",
                             lib,
                         ),
@@ -210,18 +217,19 @@ class NativeArtifactVerifier:
                 name = f"_vahs_native_{ref.sha256[:16]}.va_native"
                 spec = importlib.util.spec_from_file_location(name, ref.path)
                 mod = importlib.util.module_from_spec(spec)
-                self.pinned[ref.sha256] = mod
                 spec.loader.exec_module(mod)
                 require(
                     identity(os.stat(ref.path, follow_symlinks=False)) == meta.identity,
                     "path changed during load",
                 )
-        mod = self.pinned[ref.sha256]
+        else:
+            mod = self.pinned[ref.sha256]
         info = mod.abi_info()
         require(
             (json.loads(info) if isinstance(info, str) else info) == meta.note and callable(mod.run),
             "loaded ABI mismatch",
         )
+        self.pinned[ref.sha256] = mod
         return mod
 
     def callable(self, meta, compiled):
@@ -256,11 +264,15 @@ def resolve_symbol(symbol):
     raise ConsistencyError("unknown target", server_untouched=True)
 
 
-def native_locations(worker, meta):
+def native_locations(worker, meta, *, deferred_checks=None):
     symbol = meta.ref.target_symbol
     owner, key = resolve_symbol(symbol)
-    instances = list(worker.model.modules())
-    aliases, methods = scan_references(owner, key, instances)
+    instances = (
+        worker.binding_instances()
+        if hasattr(worker, "binding_instances")
+        else list(worker.model.modules())
+    )
+    aliases, methods = scan_references(owner, key, instances, deferred_checks=deferred_checks)
     require(
         isinstance(owner, type) and key == "forward_oot" and methods and not aliases,
         "expected live SwiGLU forward_oot",

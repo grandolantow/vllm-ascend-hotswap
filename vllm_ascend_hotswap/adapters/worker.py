@@ -164,7 +164,11 @@ class Worker:
                 self.native_verifier.verify_static(r) for r in intent.native_artifacts
             )
         if not shadow and plan.recapture_decode_graph and hasattr(self, "attach_baseline_if_needed"):
-            self.attach_baseline_if_needed()
+            if getattr(self, "baseline_mode", None) == "marked_on_first_attach":
+                if not self.attached:
+                    raise FencedError("marked Base requires pre-arm bootstrap")
+            else:
+                self.attach_baseline_if_needed()
         self.old = self.logical, self.identity, self.bank, self.compiler
         self.plan, self.intent, self.manifest = plan, intent, manifest
         self.target, self._active_tx_id = env.manifest_digest, env.tx_id
@@ -232,6 +236,11 @@ class Worker:
             return vote
         if op == "pause":
             self.drain()
+            if getattr(self, "baseline_mode", None) == "marked_on_first_attach" and not self.attached:
+                try:
+                    self.attach_baseline_if_needed()
+                except Exception as exc:
+                    raise RecoveryRequired("marked Base bootstrap failed") from exc
             return True
         if op == "resume":
             if self.shadow and self.shadow[0].tx_id == env.tx_id:
