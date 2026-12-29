@@ -10,7 +10,7 @@ import weakref
 from collections import Counter
 from contextlib import ExitStack
 
-from .tiering import analyze_python_ast_diff
+from .tiering import _definitions, analyze_python_ast_diff
 from .types import ConsistencyError, digest
 
 
@@ -258,10 +258,21 @@ def _release_source(filename):
         linecache.cache.pop(filename, None)
 
 
-def _guard_registrations(stack):
+def _guard_registrations(stack, live_ns=None):
     # Re-execution is isolated. The registry must keep the original class identities.
     def register(cls, name=None, *args, **kwargs):
-        return name if callable(name) else lambda subcls: subcls
+        explicit = name if isinstance(name, str) else None
+
+        def decorate(subcls):
+            stamped = explicit
+            old = (live_ns or {}).get(subcls.__name__)
+            if stamped is None and isinstance(old, type):
+                stamped = vars(old).get("name")
+            if isinstance(stamped, str) and "name" not in vars(subcls):
+                subcls.name = stamped
+            return subcls
+
+        return decorate(name) if isinstance(name, type) else decorate
 
     registry = sys.modules.get("vllm.model_executor.custom_op")
     for name in ("CustomOp", "PluggableLayer"):
@@ -428,15 +439,19 @@ def stage_module_patch(
     _source_users[filename] += 1
     try:
         with ExitStack() as guards:
-            _guard_registrations(guards)
+            _guard_registrations(guards, live)
             exec(compile(patch.new_source, filename, "exec", dont_inherit=True), ns)
     finally:
         _release_source(filename)
     memo, cells, edits = {}, {}, deletions
 
+    orig_defs = _definitions(patch.original_source)
+
     def classes(old, new, prefix):
         memo[id(new)] = old
         missing = vars(old).keys() - vars(new).keys() - _METADATA
+        if "name" in missing and isinstance(vars(old)["name"], str) and prefix + "name" not in orig_defs:
+            missing.remove("name")
         if any(prefix + key not in removed for key in missing):
             _cold(f"deleted class member: {missing}")
         for key, val in vars(new).items():

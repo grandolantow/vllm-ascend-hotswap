@@ -10,6 +10,7 @@ from uuid import uuid4
 from .graph_bank import _malloc_trim
 from .tiering import plan_patch, reverse_intent
 from .types import (
+    to_wire,
     TxEnvelope,
     PhaseTimings,
     TxReceipt,
@@ -547,7 +548,11 @@ class HotSwapTransactionController:
                 if not decided and arm is not None and not isinstance(exc, uncertain):
                     try:
                         with self.db:
-                            self._event("decide_abort", str(exc))
+                            report = getattr(exc, "report", None)
+                            self._event(
+                                "decide_abort",
+                                {"error": str(exc), "probes": to_wire(report.probes) if report else []},
+                            )
                         restored = await self._call(self.adapter.transition, "abort", base)
                         self._rows(restored, "abort", base)
                         self._compare(restored)

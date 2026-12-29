@@ -356,6 +356,44 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         await self.tx.rollback()
         self.clean()
 
+    async def test_parity_failure_records_probe_evidence(self):
+        import json
+
+        original = self.link.probe
+        for clean in (False, True):
+
+            def probe(stage, probes):
+                rows = original(stage, probes)
+                if stage == "active" and self.w.clean == clean:
+                    return [
+                        replace(rows[0], probe_id="broken", expected_digest="a" * 64, nonfinite_count=1)
+                    ]
+                return rows
+
+            self.link.probe = probe
+            with self.assertRaises(WitnessRejectedError) as caught:
+                await self.tx.apply(replace(self.intent, recapture_clean_graph=clean))
+            message = str(caught.exception)
+            for part in (
+                "broken",
+                "batch_size",
+                "token_ids",
+                digest(((1,),))[:12],
+                "a" * 12,
+                "nonfinite_count",
+            ):
+                self.assertIn(part, message)
+            self.assertNotIn("a" * 13, message)
+            event = json.loads(
+                self.tx.db.execute(
+                    "SELECT detail FROM events WHERE phase='decide_abort' ORDER BY seq DESC LIMIT 1"
+                ).fetchone()[0]
+            )
+            self.assertEqual(event["error"], message)
+            self.assertEqual(event["probes"][0]["expected_digest"], "a" * 64)
+            self.assertEqual(event["probes"][0]["token_ids"], [[1]])
+            self.assertFalse(self.tx.pending)
+
     async def test_clean_output_drift_aborts(self):
         self.link.fail_clean = True
         with self.assertRaisesRegex(WitnessRejectedError, "clean probe"):
@@ -1188,6 +1226,92 @@ class Drain(unittest.IsolatedAsyncioTestCase):
 
 
 class AuditInterfaces(unittest.IsolatedAsyncioTestCase):
+    def test_already_built_fastapi_stack(self):
+        import subprocess
+
+        python = Path(__file__).resolve().parents[1] / ".venv/bin/python"
+        code = """
+from fastapi import FastAPI
+from vllm_ascend_hotswap.cli import attach_control, AdmissionMiddleware
+app = FastAPI()
+app.middleware_stack = original = app.build_middleware_stack()
+assert attach_control(app) is app
+assert app.middleware_stack is not original
+layer = app.middleware_stack
+while not isinstance(layer, AdmissionMiddleware):
+    layer = layer.app
+assert layer.gate.open.is_set()
+assert any(r.path == '/orsi/control' for r in app.routes)
+"""
+        subprocess.run(
+            [str(python) if python.exists() else sys.executable, "-c", code],
+            env={**os.environ, "VAHS_CONTROL_TOKEN": "test", "VAHS_CMD_DIR": ""},
+            check=True,
+        )
+
+    def test_full_decode_only_tables_and_live_snapshot(self):
+        from vllm_ascend_hotswap.adapters.runtime import VllmRuntimeController
+
+        key = (1, 0, 0)
+        one, two, four = descs = [NS(num_tokens=n * 2, num_reqs=n) for n in (1, 2, 4)]
+        manager = NS(
+            _decode_descs={key: [one, one, two, four, four]},
+            _candidates={},
+            _capture_descs={"FULL": descs},
+            capture_sizes=[1, 2, 4],
+        )
+        controller = VllmRuntimeController(
+            NS(model_runner=NS(cudagraph_manager=manager), vllm_config=NS())
+        )
+        boot = controller.snapshot()
+        self.assertIsNone(controller.candidates)
+        self.assertEqual(len(controller.decode_descs[key]), 3)
+        self.assertTrue(controller.reconfigure({"cuda_graph_bs": [1, 2]}))
+        table = manager._decode_descs[key]
+        self.assertEqual(table, [one, one, two])
+        self.assertIsNone(table[4] if 4 < len(table) else None)
+        self.assertEqual(manager.capture_sizes, [1, 2])
+        self.assertEqual(manager._capture_descs["FULL"], [one, two])
+        table.pop()
+        self.assertEqual(controller.snapshot()["cuda_graph_bs"], [1])
+        shadow = NS(capture_sizes=[])
+        controller.bind_manager(shadow, boot=True)
+        self.assertEqual(shadow._capture_descs["FULL"], descs)
+        controller.restore(boot)
+        self.assertEqual(manager._decode_descs[key], [one, one, two, four, four])
+        self.assertEqual(controller.snapshot(), boot)
+
+    def test_telemetry_retry_and_atomic_failure(self):
+        import subprocess
+        from vllm_ascend_hotswap.adapters import hsb_bridge as bridge
+
+        def query(cards, mode):
+            return ({105: {"5": 19}}, ["5"]) if mode == "proc" else ({}, [])
+
+        timeout = subprocess.TimeoutExpired("npu-smi", 10)
+        with (
+            patch.dict(os.environ, {"ASCEND_RT_VISIBLE_DEVICES": "4,5"}, clear=True),
+            patch.dict(sys.modules, {"hsb": NS(observer=NS(_query=query))}),
+            patch.object(bridge.time, "sleep") as sleep,
+            patch.object(bridge.subprocess, "check_output") as run,
+        ):
+            for sample in (
+                "NPU ID: 4\nChip ID: 0\nProcess ID: 104\nProcess id in container: 7\nProcess Memory Usage (MiB): 42",
+                "| 4 0 | 104 | worker | 42 MiB | 7 |",
+            ):
+                run.side_effect = [timeout, sample]
+                result, raw = bridge.scoped_npu([4, 5])
+                self.assertEqual(result[("container", 7)], {"4.0": 42})
+                self.assertEqual(result[105], {"5": 19})
+                self.assertEqual(raw, ["5", sample])
+                for call in run.call_args_list:
+                    self.assertEqual(call.args[0], ["npu-smi", "info", "-t", "proc-mem", "-i", "4"])
+                    self.assertEqual(call.kwargs["timeout"], 10)
+            sleep.reset_mock()
+            run.side_effect = timeout
+            self.assertEqual(bridge.scoped_npu([4, 5]), ({}, []))
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [0.3, 0.5, 0.8, 1.0])
+
     def test_public_exports_are_lazy(self):
         import subprocess
 

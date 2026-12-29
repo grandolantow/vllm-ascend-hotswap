@@ -34,8 +34,6 @@ def source(norm):
     original = inspect.getsource(cls)
     method = inspect.getsource(cls.forward_oot)
     require(op in method and original.count(method) == 1, "unexpected operator implementation")
-    if "name" in vars(cls):
-        original += f"\n    name = {cls.name!r}\n"
     changed = method.replace(op, change)
     return (
         cls,
@@ -181,13 +179,21 @@ def probe(worker, op, value=None):
         return dict(rank=rank, all_restored=True, attached=w.attached, dangling_details=dirty)
     if op == "runtime":
         manager = runner.cudagraph_manager
-        candidates = getattr(manager, "_candidates", None)
-        sizes = (
-            {d.num_tokens for ds in candidates.values() for d in ds}
-            if candidates is not None
-            else manager.capture_sizes
-        )
-        return {"cuda_graph_bs": sorted(sizes)}
+        decode_descs = getattr(manager, "_decode_descs", None)
+        if decode_descs:
+            sizes = sorted(
+                {
+                    d.num_reqs
+                    for table in decode_descs.values()
+                    for d in table
+                    if getattr(d, "num_reqs", None) is not None
+                }
+            )
+        elif candidates := getattr(manager, "_candidates", None):
+            sizes = sorted({d.num_tokens for ds in candidates.values() for d in ds})
+        else:
+            sizes = list(getattr(manager, "capture_sizes", []))
+        return {"cuda_graph_bs": sizes}
     if op == "escape":
         import gc
         from vllm_ascend.ops import activation

@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager, nullcontext
 import gc
-from dataclasses import fields, is_dataclass, replace
+from dataclasses import is_dataclass, replace
 from enum import Enum
 import json
 from types import UnionType
@@ -24,6 +24,7 @@ from .runtime import SleepExtension, VllmRuntimeController, rss_anatomy, allow_n
 from ..core.binding import build_slot, stage_module_patch
 from ..core.graph_bank import graph_identity_map, reset_graph
 from ..core.types import (
+    to_wire,
     AdapterCapabilities,
     CompiledOpBypassError,
     ConsistencyError,
@@ -798,12 +799,10 @@ class VllmWorker(Worker):
         shadow._graphs_captured = False
         if isinstance(self.runtime, VllmRuntimeController):
             # Capture the complete inventory. Restrict dispatch only on activation.
-            shadow.capture_sizes = self.runtime.capture_sizes
-            if self.runtime.candidates is not None:
-                shadow._candidates = self.runtime.candidates
+            self.runtime.bind_manager(shadow, boot=True)
         shadow._capture_descs = {
             mode: [d for d in group if d.num_tokens in sizes]
-            for mode, group in old._capture_descs.items()
+            for mode, group in shadow._capture_descs.items()
             if any(d.num_tokens in sizes for d in group)
         }
         shadow.pool = current_platform.graph_pool_handle()
@@ -1283,23 +1282,6 @@ class VllmWorker(Worker):
             else:
                 self.runtime_history[self.target] = self._runtime_values(self.runtime_before)
         self.saved_sampler = None
-
-
-def to_wire(value):
-    """Only msgpack primitives cross the default V1 executor boundary."""
-    if isinstance(value, Enum):
-        return to_wire(value.value)
-    if is_dataclass(value):
-        return {f.name: to_wire(getattr(value, f.name)) for f in fields(value)}
-    if isinstance(value, dict):
-        return {str(k): to_wire(v) for k, v in value.items()}
-    if isinstance(value, frozenset):
-        value = sorted(value)
-    if isinstance(value, (tuple, list)):
-        return [to_wire(v) for v in value]
-    if value is None or type(value) in (str, int, bool, float):
-        return value
-    raise TypeError(f"unsupported RPC value {type(value).__name__}")
 
 
 def from_wire(data, cls):

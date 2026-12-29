@@ -8,7 +8,10 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import socket
+import subprocess
+import time
 import socketserver
 import sys
 
@@ -717,6 +720,54 @@ def _card_usage(usage, card, pid, host_pid):
     return readings
 
 
+def _retry_proc_mem(cards):
+    """Mirror HSB's key/value and tabular proc-mem formats without altering its shared timeout."""
+    usage, raw = {}, []
+    for card in cards:
+        try:
+            text = subprocess.check_output(
+                ["npu-smi", "info", "-t", "proc-mem", "-i", card],
+                timeout=10,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if not text.strip() or "does not support input parameter" in text:
+            continue
+        raw.append(text)
+        device, chip, pid, container = card, None, None, None
+        for line in text.splitlines():
+            if match := re.search(r"NPU\s+ID\s*:\s*(\d+)", line, re.I):
+                device, chip, pid, container = match[1], None, None, None
+            if match := re.search(r"Chip\s+ID\s*:\s*(\d+)", line, re.I):
+                chip = match[1]
+            if match := re.search(r"Process\s+id\s+in\s+container\s*:\s*(\d+)", line, re.I):
+                container = match[1]
+            elif match := re.search(r"(?:Process\s*ID|PID)\s*:\s*(\d+)", line, re.I):
+                pid = match[1]
+            memory = re.search(
+                r"Process\s+Memory(?:\s+Usage)?\s*(?:\(\s*Mi?B\s*\))?\s*:\s*(\d+)", line, re.I
+            )
+            row = re.search(
+                r"\|\s*(\d+)(?:\s+(\d+))?\s*\|\s*(\d+)\s*\|[^|]*\|\s*(\d+)\s*(?:Mi?B)?\s*\|(?:\s*(\d+|NA)\s*\|)?",
+                line,
+                re.I,
+            )
+            if row:
+                dev, sub, owner, mb, alias = row.groups()
+            elif memory and pid is not None:
+                dev, sub, owner, mb, alias = device, chip, pid, memory[1], container
+                pid = container = None
+            else:
+                continue
+            key = dev if sub is None else f"{dev}.{sub}"
+            usage.setdefault(int(owner), {})[key] = int(mb)
+            if alias and alias.isdecimal():
+                usage.setdefault(("container", int(alias)), {})[key] = int(mb)
+    return usage, raw
+
+
 def scoped_npu(devices, *, card_to_pid=None, host_pids=None):
     """Restrict both probes to assigned cards. No worker RPCs from the poller."""
     ids = assigned_devices(",".join(map(str, devices)))
@@ -726,9 +777,13 @@ def scoped_npu(devices, *, card_to_pid=None, host_pids=None):
 
     pending = list(map(str, ids))
     result, raw = {}, []
-    for mode in ("proc", "chip"):
-        usage, lines = observer._query(pending, mode)
-        raw.extend(lines)
+    # The normal proc/chip sweep is attempt one. Retry only uncovered devices.
+    for delay in (None, 0, 0.3, 0.5, 0.8, 1.0):
+        if delay:
+            time.sleep(delay)
+            usage, lines = _retry_proc_mem(pending)
+        else:
+            usage, lines = observer._query(pending, "proc" if delay is None else "chip")
         missing = []
         for card in pending:
             pid = card_to_pid[card] if card_to_pid is not None else None
@@ -737,10 +792,12 @@ def scoped_npu(devices, *, card_to_pid=None, host_pids=None):
                 missing.append(card)
             for owner, table in readings.items():
                 result.setdefault(owner, {}).update(table)
+        if len(missing) < len(pending):
+            raw.extend(lines)
         if not missing:
-            break
+            return result, raw
         pending = missing
-    return result, raw
+    return {}, []
 
 
 def run_bench(out, tasks):

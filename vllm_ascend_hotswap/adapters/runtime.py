@@ -1,5 +1,6 @@
 from ..core.protocol import WeightTensorDescriptor
 from ..core.types import ConsistencyError, RecoveryRequired
+from copy import deepcopy
 import hashlib
 import os
 from ..core.graph_bank import graph_identity_map
@@ -249,6 +250,25 @@ def rss_anatomy():
 SCHEDULER_KEYS = ("max_num_seqs", "max_num_batched_tokens", "max_num_scheduled_tokens")
 
 
+def _dispatch_size(desc):
+    reqs = getattr(desc, "num_reqs", None)
+    return desc.num_tokens if reqs is None else reqs
+
+
+def _bucket_size(desc):
+    # Legacy graph keys use zero for an unspecified request count.
+    return _dispatch_size(desc) or desc.num_tokens
+
+
+def _live_sizes(manager):
+    for attr in ("_decode_descs", "_candidates"):
+        groups = getattr(manager, attr, None)
+        if groups:
+            size = _dispatch_size if attr == "_decode_descs" else _bucket_size
+            return sorted({size(d) for group in groups.values() for d in group})
+    return list(getattr(manager, "capture_sizes", ()))
+
+
 class VllmRuntimeController:
     """Worker-local dispatch and capacity bounds. EngineCore mirrors scheduler keys."""
 
@@ -260,15 +280,22 @@ class VllmRuntimeController:
         self.sc = getattr(cfg, "scheduler_config", getattr(worker, "scheduler_config", None))
         self.boot_limits = {k: getattr(self.sc, k, None) for k in SCHEDULER_KEYS}
         manager = getattr(self.runner, "cudagraph_manager", None)
-        self.boot_sizes = sorted({d.num_tokens for d in getattr(manager, "graphs", {})})
+        self.boot_sizes = _live_sizes(manager) or sorted(
+            {d.num_tokens for d in getattr(manager, "graphs", {})}
+        )
         self.active = list(self.boot_sizes)
-        self.capture_sizes = getattr(manager, "capture_sizes", self.boot_sizes)
-        self.candidates = getattr(manager, "_candidates", None)
+        self.capture_sizes = list(getattr(manager, "capture_sizes", self.boot_sizes))
+        self.candidates = deepcopy(getattr(manager, "_candidates", None) or None)
+        self.capture_descs = deepcopy(getattr(manager, "_capture_descs", None))
+        self.decode_descs = {}
+        for key, table in (getattr(manager, "_decode_descs", None) or {}).items():
+            unique = {_dispatch_size(d): d for d in table}
+            self.decode_descs[key] = deepcopy([unique[n] for n in sorted(unique)])
         self.scheduler = getattr(worker, "scheduler", None)
 
     def snapshot(self):
         values = {k: getattr(self.sc, k) for k in SCHEDULER_KEYS if hasattr(self.sc, k)}
-        values["cuda_graph_bs"] = list(self.active)
+        values["cuda_graph_bs"] = _live_sizes(getattr(self.runner, "cudagraph_manager", None))
         return values
 
     def validate(self, updates, kind="apply"):
@@ -300,23 +327,32 @@ class VllmRuntimeController:
         limit = values.get("max_num_scheduled_tokens")
         return limit is None or limit <= values["max_num_batched_tokens"]
 
-    def bind_manager(self, manager):
+    def bind_manager(self, manager, *, boot=False):
         if not self.boot_sizes or manager is None:
             return
-        if self.candidates is not None:
-            manager._candidates = (
-                self.candidates
-                if self.active == self.boot_sizes
-                else {
-                    k: [d for d in descs if d.num_tokens in self.active]
-                    for k, descs in self.candidates.items()
-                    if any(d.num_tokens in self.active for d in descs)
-                }
-            )
-        elif self.active == self.boot_sizes:
-            manager.capture_sizes = self.capture_sizes
-        else:
-            manager.capture_sizes = list(self.active)
+        active = self.boot_sizes if boot else self.active
+        allowed = set(active)
+        if self.decode_descs:
+            manager._decode_descs = {}
+            for key, descs in self.decode_descs.items():
+                table = manager._decode_descs[key] = []
+                for desc in descs:
+                    size = _dispatch_size(desc)
+                    if size in allowed:
+                        table.extend([desc] * (size + 1 - len(table)))
+        for attr, groups in (("_candidates", self.candidates), ("_capture_descs", self.capture_descs)):
+            if groups:
+                setattr(
+                    manager,
+                    attr,
+                    {
+                        key: selected
+                        for key, group in groups.items()
+                        if (selected := [d for d in group if boot or _bucket_size(d) in allowed])
+                    },
+                )
+        if hasattr(manager, "capture_sizes"):
+            manager.capture_sizes = list(self.capture_sizes if boot else active)
 
     def _write(self, updates):
         for key, value in updates.items():

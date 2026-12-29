@@ -59,6 +59,21 @@ def parity(probes):
     )
 
 
+def _failed_probes(probes):
+    return [
+        dict(
+            probe_id=p.probe_id,
+            batch_size=p.batch_size,
+            token_ids=p.token_ids,
+            output_digest=(p.output_digest or "")[:12],
+            expected_digest=(p.expected_digest or "")[:12],
+            nonfinite_count=p.nonfinite_count,
+        )
+        for p in probes
+        if not parity((p,))
+    ]
+
+
 def execution_unit(
     before,
     after,
@@ -275,7 +290,7 @@ class WitnessGate:
             errors.append("GRAPH_DISCONTINUITY")
         accurate = parity(active.probes)
         if not accurate:
-            errors.append("candidate parity missing or failed")
+            errors.append(f"candidate parity missing or failed: {_failed_probes(active.probes)}")
         compiled = plan.requires_compiler_invalidation
         verdict = (
             Verdict.RECOMPILED_VERIFIED
@@ -328,7 +343,9 @@ class WitnessGate:
             and outputs(active) == outputs(verified)
             and all(p.mean_kl in (None, 0) and p.p99_abs_logprob_diff in (None, 0) for p in active.probes)
         ):
-            raise WitnessRejectedError("clean probe or transaction drift")
+            raise WitnessRejectedError(
+                f"clean probe or transaction drift: {_failed_probes(active.probes)}", report=active
+            )
         for rank, v in first.items():
             a, b, c = roots[rank], before[rank], last[rank]
             if not (

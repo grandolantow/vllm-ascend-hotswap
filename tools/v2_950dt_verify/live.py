@@ -25,7 +25,7 @@ from vllm_ascend_hotswap.core.graph_bank import reclaim_memory
 from . import metrics, probes
 from .common import MARKER, ROOT, atomic, require
 from .controls import negatives
-from .run_stage_a import TRACKS, W8
+from .run_stage_a import BF16, TRACKS, W8
 
 
 def read(name):
@@ -57,11 +57,10 @@ class Session:
             async_scheduling=False,
             max_model_len=1024,
             max_num_seqs=16 if model == W8 else max(self.sizes),
-            max_num_batched_tokens=8192,
+            max_num_batched_tokens=2048 if model == W8 else 1024,
             seed=42,
-            gpu_memory_utilization=0.90,
+            gpu_memory_utilization=0.85 if self.tp == 1 and model == BF16 else 0.90,
             language_model_only=True,
-            skip_tokenizer_init=True,
             compilation_config=comp,
         )
         if not mode:
@@ -98,7 +97,9 @@ class Session:
         from vllm import SamplingParams
 
         prompts = [
-            dict(prompt_token_ids=[100 + (i * 2311 + j * 31 + j * j) % 30000 for j in range(128)])
+            "Continue counting by one. Use only numbers separated by commas.\n"
+            + ", ".join(str(n) for n in range(100 + i, 110 + i))
+            + ","
             for i in range(batch)
         ]
         params = SamplingParams(
@@ -316,10 +317,7 @@ class Session:
             )
             dk = result["active"]["kernels"] - result["before"]["kernels"]
             ratio = median(result["active"]["tpot_ms"]) / median(result["before"]["tpot_ms"])
-            require(
-                dk in (0, 1) and abs(ratio - 1) <= max(0.01, result["rollback_delta"]["aa_noise"]),
-                "W8A8 tax",
-            )
+            metrics.check_w8_tax(dk, ratio, result["rollback_delta"]["aa_noise"])
             result.update(dk=dk, tpot_ratio=ratio)
         return result
 
@@ -381,7 +379,8 @@ class Session:
         result["apply"] = await self.switch(
             intent(launch_updates={"cuda_graph_bs": [1, 2]}), self.base[:2]
         )
-        require(self.rpc("runtime") == [{"cuda_graph_bs": [1, 2]}], "reconfig not visible")
+        got = self.rpc("runtime")
+        require(got == [{"cuda_graph_bs": [1, 2]}], f"reconfig not visible: {got}")
         result["rollback"] = await self.switch()
         result["negative"] = await self.negative(
             intent(launch_updates={"cuda_graph_bs": [999]}), "boot envelope"

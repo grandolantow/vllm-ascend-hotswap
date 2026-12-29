@@ -1,6 +1,6 @@
 """Immutable wire types shared by coordinators, workers and observers."""
 
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, fields, is_dataclass
 from enum import Enum, IntEnum
 import hashlib
 import json
@@ -478,6 +478,23 @@ class FencedError(HotSwapError): ...
 
 
 class RecoveryRequired(HotSwapError): ...
+
+
+def to_wire(value):
+    """Only msgpack primitives cross the default V1 executor boundary."""
+    if isinstance(value, Enum):
+        return to_wire(value.value)
+    if is_dataclass(value):
+        return {f.name: to_wire(getattr(value, f.name)) for f in fields(value)}
+    if isinstance(value, dict):
+        return {str(k): to_wire(v) for k, v in value.items()}
+    if isinstance(value, frozenset):
+        value = sorted(value)
+    if isinstance(value, (tuple, list)):
+        return [to_wire(v) for v in value]
+    if value is None or type(value) in (str, int, bool, float):
+        return value
+    raise TypeError(f"unsupported RPC value {type(value).__name__}")
 
 
 def canonical(value):

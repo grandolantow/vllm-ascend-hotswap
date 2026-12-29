@@ -112,6 +112,8 @@ def docker(name, cards, work, env, command, *, stage_b=False, image=IMAGE, model
         ASCEND_RT_VISIBLE_DEVICES=visible,
         VAHS_ALLOWED_DEVICES=visible,
         RSI_ALLOWED_CARDS=visible,
+        HCCL_DETERMINISTIC="true",
+        LCCL_DETERMINISTIC="1",
         HF_HUB_OFFLINE=1,
         TRANSFORMERS_OFFLINE=1,
         PYTHONDONTWRITEBYTECODE=1,
@@ -140,6 +142,7 @@ def docker(name, cards, work, env, command, *, stage_b=False, image=IMAGE, model
         f"vahs.owner={name}",
         "--runtime=runc",
         "--init",
+        "--privileged",
         "--cap-add=SYS_NICE",
         "--cap-add=IPC_LOCK",
         "--security-opt",
@@ -158,7 +161,7 @@ def docker(name, cards, work, env, command, *, stage_b=False, image=IMAGE, model
         args += ["-e", "OPEN_RSI_CONTROL_TOKEN", "-e", "VAHS_CONTROL_TOKEN"]
     args += [
         "--device=/dev/" + dev
-        for dev in ["davinci_manager", "devmm_svm", "hisi_hdc", *(f"davinci{c}" for c in cards)]
+        for dev in ["davinci_manager", "hisi_hdc", *(f"davinci{c}" for c in cards)]
     ]
     mounts = [f"{ROOT}:{SUITE}:ro", f"{work}:/work", f"{work}/cache:/cache"]
     if not stage_b:

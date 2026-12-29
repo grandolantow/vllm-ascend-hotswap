@@ -52,7 +52,7 @@ class Launchers(Temporary):
         for k in ("VAHS_ALLOWED_DEVICES", "ASCEND_RT_VISIBLE_DEVICES", "ASCEND_VISIBLE_DEVICES"):
             self.assertIn(f"{k}={visible}", cmd)
         self.assertIn("--ipc=private", cmd)
-        self.assertNotIn("--privileged", cmd)
+        self.assertIn("--privileged", cmd)
         for flag in (
             "--cap-add=SYS_NICE",
             "--cap-add=IPC_LOCK",
@@ -446,6 +446,9 @@ class Metrics(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 metrics.convergence(bad)
         for row in rows[10:]:
+            row["tpot_ms"] = 0.96
+        metrics.convergence(rows)
+        for row in rows[10:]:
             row["tpot_ms"] = 1.02
         with self.assertRaises(RuntimeError):
             metrics.convergence(rows)
@@ -731,3 +734,150 @@ class LiveFixes(Temporary):
 
 class StopIterationProbe(Exception):
     """Stop the simulated transaction at its first positive switch."""
+
+
+class WaveA1(Temporary):
+    def test_tpot_bounds(self):
+        base = dict(tpot_ms=[1.00026, 1, 1.00026, 1, 1], kernels=20, tokens=[1] * 256)
+        for ratio in (0.95, 0.9893, 1.01):
+            metrics.compare(base, dict(base, tpot_ms=[ratio] * 5))
+        for ratio in (0.9499, 1.0101):
+            with self.assertRaises(RuntimeError):
+                metrics.compare(base, dict(base, tpot_ms=[ratio] * 5))
+        self.assertTrue(metrics.tpot_ok(1.02, 0.02))
+        self.assertFalse(metrics.tpot_ok(0.94, 0.08))
+
+    def test_w8_profiler_jitter(self):
+        for delta in (-0.5, -0.0625, 1.25, 1.5):
+            metrics.check_w8_tax(delta, 0.9893, 0.00026)
+        for delta, ratio in ((-0.51, 1), (1.51, 1), (76, 1), (0, 0.94), (1, 1.02)):
+            with self.assertRaises(RuntimeError):
+                metrics.check_w8_tax(delta, ratio, 0.00026)
+
+    def test_launch_budgets(self):
+        llm = Mock()
+        with patch.dict(sys.modules, vllm=NS(LLM=llm)):
+            for track, arm, budget, util in (
+                ("t3_ascendc_so", "native", 1024, 0.85),
+                ("t2_w8a8_rmsnorm", "norm", 2048, 0.90),
+                ("t6_tp2_27b_rss15", "soak", 1024, 0.90),
+            ):
+                live.Session(track, arm)
+                kw = llm.call_args.kwargs
+                self.assertEqual(kw["max_num_batched_tokens"], budget)
+                self.assertEqual(kw["gpu_memory_utilization"], util)
+                self.assertNotIn("skip_tokenizer_init", kw)
+
+    def test_structured_prompts_and_collectives(self):
+        cmd = run_stage_a.plan("t6_tp2_27b_rss15", self.root)["docker"]
+        for flag in ("HCCL_DETERMINISTIC=true", "LCCL_DETERMINISTIC=1"):
+            self.assertIn(flag, cmd)
+        llm = Mock()
+        llm.generate.return_value = [
+            NS(outputs=[NS(token_ids=[1] * 4, finish_reason="length")]) for _ in range(16)
+        ]
+        with patch.dict(sys.modules, vllm=NS(SamplingParams=NS)):
+            for _ in range(2):
+                live.Session.outputs(NS(llm=llm), batch=16)
+        prompts, params = llm.generate.call_args.args
+        self.assertEqual(prompts, llm.generate.call_args_list[0].args[0])
+        self.assertEqual(len(set(prompts)), 16)
+        for i, prompt in enumerate(prompts):
+            self.assertTrue(64 <= len(prompt) <= 128)
+            self.assertEqual(list(map(int, re.findall(r"\d+", prompt))), list(range(100 + i, 110 + i)))
+        self.assertEqual((params.temperature, params.ignore_eos, params.detokenize), (0, True, False))
+        self.assertIs(llm.generate.call_args.kwargs["use_tqdm"], False)
+
+    def test_runtime_descriptor_precedence(self):
+        m = NS(
+            _decode_descs={
+                (1, 0, 0): [NS(num_reqs=2), NS(num_reqs=None), NS()],
+                (1, 1, 0): [NS(num_reqs=1), NS(num_reqs=2)],
+            },
+            _candidates={},
+            capture_sizes=[4, 8],
+        )
+        raw = NS(rank=0, model_runner=NS(cudagraph_manager=m, get_model=Mock()))
+
+        def read():
+            with patch.dict(sys.modules, torch=NS()):
+                return probes.probe(raw, "runtime")["cuda_graph_bs"]
+
+        self.assertEqual(read(), [1, 2])
+        m._candidates = {1: [NS(num_tokens=3)]}
+        self.assertEqual(read(), [1, 2])
+        m._decode_descs = {}
+        self.assertEqual(read(), [3])
+        m._candidates = {}
+        self.assertEqual(read(), [4, 8])
+        del m.capture_sizes
+        self.assertEqual(read(), [])
+
+    def test_runtime_error_reports_actual(self):
+        s = NS(rpc=Mock(return_value=[{"cuda_graph_bs": [4]}]), switch=AsyncMock(), base=[])
+        with self.assertRaisesRegex(RuntimeError, r"reconfig not visible: .*cuda_graph_bs.*4"):
+            asyncio.run(live.Session.runtime(s))
+
+    def test_source_unchanged_by_registry(self):
+        import inspect
+
+        class Norm:
+            def forward_oot(self):
+                return self.variance_epsilon
+
+        Norm.name = "registered"
+        with patch.dict(sys.modules, {"vllm_ascend.ops.layernorm": NS(AscendRMSNorm=Norm)}):
+            _, _, edit = probes.source(True)
+        self.assertEqual(edit.original_source, inspect.getsource(Norm))
+        self.assertNotIn("registered", edit.new_source)
+        self.assertIn("1e-2", edit.new_source)
+
+    def test_hsb_full_then_four_repeats(self):
+        from vllm_ascend_hotswap.adapters import hsb_bridge
+
+        selections = []
+        score = self.root / "scorecard.json"
+
+        def run(cmd, **kwargs):
+            if "--only" in cmd:
+                tasks = cmd[-1].split(",")
+                selections.append(tasks)
+                common.atomic(
+                    score,
+                    dict(
+                        execution_complete=True,
+                        integrity_verified=True,
+                        pack_passed=True,
+                        Zero_SFS_veto=False,
+                        executed_trials=len(tasks),
+                        tasks={k: dict(T_verified=[1], T_op_ack=[1]) for k in tasks},
+                    ),
+                )
+            return NS(returncode=0)
+
+        def memory(_):
+            return [
+                dict(
+                    device=i,
+                    pid=100 + i,
+                    allocated_mb=1,
+                    reserved_mb=2,
+                    fd_count=3,
+                    device_mb=100 if len(selections) == 1 else 120,
+                )
+                for i in range(2)
+            ]
+
+        with (
+            patch.dict(os.environ),
+            patch.object(metrics, "catalog", return_value="frozen"),
+            patch.object(Path, "is_socket", return_value=True),
+            patch.object(Path, "rglob", return_value=[score]),
+            patch.object(subprocess, "Popen"),
+            patch.object(subprocess, "run", side_effect=run),
+            patch.object(hsb_bridge, "submit", side_effect=memory),
+        ):
+            result = metrics.bench("model")
+        self.assertEqual(len(result["runs"]), 5)
+        self.assertEqual(selections, [metrics.TASKS.split(",")] + [["GB11"]] * 4)
+        self.assertEqual(sum("GB11" in selection for selection in selections) * 3, 15)

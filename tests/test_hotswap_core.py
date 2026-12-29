@@ -210,6 +210,50 @@ class Autotuner(JITFunction): pass
         binder.finish("a", False)
         self.assertEqual(inst._forward_method(), 1)
 
+    def test_guard_preserves_worker_stamps_and_rejects_real_deletions(self):
+        class CustomOp:
+            @classmethod
+            def register(cls, *args, **kwargs):
+                raise AssertionError("registry mutation")
+
+            register_oot = register
+
+        registry = types.SimpleNamespace(CustomOp=CustomOp)
+        body = "class Norm:\n    def forward(self): return 1\n"
+        with mock.patch.dict(sys.modules, {"vllm.model_executor.custom_op": registry}):
+            for form in (
+                "register_oot",
+                "register_oot()",
+                'register("rms_norm")',
+                'register_oot(name="rms_norm")',
+            ):
+                with self.subTest(form=form):
+                    mod = module(body)
+                    mod.Norm.name = "rms_norm"
+                    source = (
+                        "from vllm.model_executor.custom_op import CustomOp\n@CustomOp."
+                        + form
+                        + "\n"
+                        + body
+                        + "stamp = Norm.name\n"
+                    )
+                    undo = stage_module_patch(
+                        mod, patch(source, source.replace("return 1", "return 2"))
+                    ).activate()
+                    self.assertEqual((mod.Norm.name, mod.Norm().forward()), ("rms_norm", 2))
+                    undo()
+                    self.assertEqual(mod.Norm().forward(), 1)
+        mod = module(body)
+        mod.Norm.name = "worker"
+        stage_module_patch(mod, patch(body, body.replace("1", "2")))
+        for value in (lambda: None, property(lambda self: "x")):
+            mod.Norm.name = value
+            with self.assertRaises(ConsistencyError):
+                stage_module_patch(mod, patch(body, body.replace("1", "2")))
+        original = body + "    name = 'explicit'\n"
+        with self.assertRaises(ConsistencyError):
+            stage_module_patch(module(original), patch(original, body))
+
     def test_registration_guards_and_descriptor_counts(self):
         class CustomOp:
             @classmethod

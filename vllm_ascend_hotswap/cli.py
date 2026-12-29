@@ -67,7 +67,12 @@ def attach_control(app: Any) -> Any:
             gate.failed = bool(db.execute("SELECT 1 FROM pending").fetchone())
         db.close()
     if hasattr(app, "add_middleware"):
+        built = getattr(app, "middleware_stack", None) is not None
+        if built:
+            app.middleware_stack = None
         app.add_middleware(AdmissionMiddleware, gate=gate)
+        if built:
+            app.middleware_stack = app.build_middleware_stack()
 
     async def control(request: Request):
         auth_header = request.headers.get("authorization", "")

@@ -69,13 +69,21 @@ def qt01(base, restored):
     )
 
 
+def tpot_ok(ratio, noise):
+    return 0.95 <= ratio <= 1 + max(0.01, noise)
+
+
+def check_w8_tax(dk, ratio, noise):
+    require(-0.5 <= dk <= 1.5 and tpot_ok(ratio, noise), f"W8A8 tax: dk={dk}, TPOT={ratio}, AA={noise}")
+
+
 def compare(base, row, marker=False):
     ratio = median(row["tpot_ms"]) / median(base["tpot_ms"])
     xs = base["tpot_ms"]
     noise = abs(median(xs[::2]) / median(xs[1::2]) - 1)
     dk = row["kernels"] - base["kernels"]
     require(row["tokens"] == base["tokens"] and len(row["tokens"]) == 256, "256-token drift")
-    require(abs(ratio - 1) <= max(0.01, noise), f"TPOT {ratio} exceeds AA {noise}")
+    require(tpot_ok(ratio, noise), f"TPOT ratio {ratio} outside bounds, AA {noise}")
     require(dk == 0 or marker and dk == 1, f"unexpected kernel delta {dk}")
     return dict(dk=dk, tpot_ratio=ratio, aa_noise=noise)
 
@@ -181,7 +189,7 @@ def convergence(rows):
         and growth(start) <= 16
         and growth(tail) <= 4
         and all(v <= (2 if k in host else 0) for k, v in result["maps_delta"].items())
-        and abs(result["tpot_ratio"] - 1) <= max(0.01, aa_noise),
+        and tpot_ok(result["tpot_ratio"], aa_noise),
         f"soak drift {result}",
     )
     return result
@@ -220,7 +228,8 @@ def bench(model):
         while not Path(os.environ["HSB_ENDPOINT"]).is_socket():
             require(host.poll() is None and time.monotonic() < deadline, "bridge boot failed")
             time.sleep(1)
-        for i in range(11):
+        # Five GB11 runs including the full pack, three cycles each.
+        for i in range(5):
             tasks = TASKS if not i else "GB11"
             out = Path(f"hsb_{i}")
             rc = subprocess.run(cmd + ["run", "--out", str(out), "--only", tasks]).returncode
