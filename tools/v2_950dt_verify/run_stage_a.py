@@ -45,8 +45,8 @@ def plan(track, out, cards=None):
         VAHS_ENABLE_CANN_ALLGATHER_GUARD=int(len(cards) > 1),
         HYBRIDRSI_ALLOW_FAULT_INJECT=int(len(cards) > 1),
         VAHS_ALLOW_FAULT_INJECT=int(len(cards) > 1),
-        VAHS_ENABLE_SCHED_HOOK=int(track.startswith(("t6", "t7"))),
-        OPEN_RSI_SPIKE_ENABLE_SCHED_HOOK=int(track.startswith(("t6", "t7"))),
+        VAHS_ENABLE_SCHED_HOOK=int(track.startswith(("t5", "t6", "t7"))),
+        OPEN_RSI_SPIKE_ENABLE_SCHED_HOOK=int(track.startswith(("t5", "t6", "t7"))),
     )
     command = ["python3", "-m", "tools.v2_950dt_verify.live", track]
     return dict(
@@ -81,7 +81,7 @@ def run(p, out, dry):
             try:
                 while True:
                     try:
-                        rc = int(wait.communicate(timeout=30)[0])
+                        rc = int(wait.communicate(timeout=60)[0])
                         break
                     except subprocess.TimeoutExpired:
                         lease()

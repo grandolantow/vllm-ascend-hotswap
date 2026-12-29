@@ -88,19 +88,19 @@ def reclaim_memory(device=None):
 
 def reset_graph(graph):
     """Retire a last-owner UpdatableGraph without resetting shared descriptors."""
-    for attr in ("tasks", "capture_resources", "provider_sizes", "_update_tasks", "workspaces"):
-        resources = getattr(graph, attr, None)
-        if hasattr(resources, "clear"):
-            resources.clear()
-        elif resources is not None:
-            setattr(graph, attr, None)
-    reset = (
-        getattr(getattr(graph, "graph", None), "reset", None)
-        or getattr(graph, "reset", None)
-        or getattr(graph, "release_graphs", None)
-    )
-    if reset:
-        reset()
+    inner = getattr(graph, "graph", None)
+    owners = (graph,) if inner is None or inner is graph else (graph, inner)
+    for owner in owners:
+        for attr in ("tasks", "capture_resources", "provider_sizes", "_update_tasks", "workspaces"):
+            resources = getattr(owner, attr, None)
+            if isinstance(resources, (dict, list, set)):
+                resources.clear()
+    for owner in owners:
+        reset = getattr(owner, "reset", None)
+        if not callable(reset):
+            reset = getattr(owner, "release_graphs", None)
+        if callable(reset):
+            reset()
     for attr in ("graph", "update_stream", "pool"):
         if attr in getattr(graph, "__dict__", {}):
             setattr(graph, attr, None)
@@ -112,6 +112,15 @@ def pool_key(pool):
     except TypeError:
         return ("unhashable", id(pool))
     return pool
+
+
+def _param_tables(params):
+    # GraphParams may use slots rather than an instance dictionary.
+    names = set(getattr(params, "__dict__", ())) | {"events", "workspaces", "handles", "attn_params"}
+    for name in names:
+        table = getattr(params, name, None)
+        if isinstance(table, (dict, list)):
+            yield table
 
 
 class GraphBankPool:
@@ -250,6 +259,7 @@ class GraphBankPool:
             if not lease.pool.refs:
                 self.pools.pop(pool_key(lease.pool.pool))
                 retiring = True
+        unshared = all(lease.refs == 0 for lease in bank.descriptors.values())
         bank.descriptors.clear()
         if not bank.borrowed:
             for _, _, other in bank.aux:
@@ -258,13 +268,19 @@ class GraphBankPool:
                 other.graphs = {}
                 other.pool = other.hidden_states = other.intermediate_tensors = None
                 other.aux_hidden_states = []
+            if unshared:
+                release = getattr(manager, "release_graphs", None)
+                if callable(release):
+                    release()
             shared = {
-                id(v)
-                for b in self.committed_banks.values()
-                for v in getattr(b.params, "__dict__", {}).values()
+                id(table)
+                for banks in (self.committed_banks, self.staged_banks)
+                for other_bank in banks.values()
+                if other_bank is not bank
+                for table in _param_tables(other_bank.params)
             }
-            for table in getattr(bank.params, "__dict__", {}).values():
-                if isinstance(table, (dict, list)) and id(table) not in shared:
+            for table in _param_tables(bank.params):
+                if id(table) not in shared:
                     table.clear()
             if manager is not None:
                 manager.graphs = {}
@@ -272,5 +288,6 @@ class GraphBankPool:
                 manager.aux_hidden_states = []
         bank.aux.clear()
         bank.manager = bank.params = bank.artifact = None
-        lease = manager = table = None
+        # Drop the bound release method and the last auxiliary graph before GC.
+        release = lease = manager = table = graph = other = None
         reclaim_memory(self.device if retiring else None)

@@ -22,7 +22,7 @@ from .compiler import ScopedVllmBackendObserver
 from .worker import SerialAdapter, Worker
 from .runtime import SleepExtension, VllmRuntimeController, rss_anatomy, allow_nz2
 from ..core.binding import build_slot, stage_module_patch
-from ..core.graph_bank import graph_identity_map, reset_graph
+from ..core.graph_bank import graph_identity_map, reset_graph, reclaim_memory
 from ..core.types import (
     to_wire,
     AdapterCapabilities,
@@ -100,21 +100,26 @@ def slot_digest(slots):
     )
 
 
-def compiled_increment():
+# One assigned device per worker. The compiled graph owns the tensor lifetime.
+_TOUCH_BUFFERS = weakref.WeakValueDictionary()
+
+
+def compiled_touch():
     import torch
 
-    if not hasattr(torch.ops.vahs_witness, "inc"):
+    if not hasattr(torch.ops.vahs_witness, "touch"):
 
-        @torch.library.custom_op("vahs_witness::inc", mutates_args=("buf",))
-        def inc(buf: torch.Tensor) -> None:
-            buf.add_(1)
+        @torch.library.custom_op("vahs_witness::touch", mutates_args=())
+        def touch(x: torch.Tensor) -> torch.Tensor:
+            _TOUCH_BUFFERS[("touch", x.device)].add_(1)
+            return x.clone()
 
-        @inc.register_fake
-        def fake(buf):
-            return None
+        @touch.register_fake
+        def fake(x):
+            return torch.empty_like(x)
 
-        compiled_increment.op = inc
-    return torch.ops.vahs_witness.inc.default
+        compiled_touch.op = touch
+    return torch.ops.vahs_witness.touch.default
 
 
 class _SilentMarker:
@@ -551,6 +556,12 @@ class VllmWorker(Worker):
             and not set(path.split(".")) & {"vision", "visual", "vision_model"}
         )
 
+    def reclaim(self):
+        import torch
+
+        reclaim_memory(torch.npu)
+        return True
+
     def drain(self):
         self.banks.device.synchronize()
         for _, _, manager in managers(self.runner):
@@ -838,8 +849,9 @@ class VllmWorker(Worker):
                     stack.patch(root, key, replica)
                 stack.patch(self.runner, "cudagraph_manager", shadow)
                 stack.patch(self.backend, "_graph_params", None)
-                owner = self.attention()
-                stack.patch(owner, "forward", self.wrap(owner.forward))
+                if not (self.target_marker and self.plan.requires_compiler_invalidation):
+                    owner = self.attention()
+                    stack.patch(owner, "forward", self.wrap(owner.forward))
                 if native:
                     # One buffer is shared across the target's capture buckets.
                     if not self.clean:
@@ -909,19 +921,17 @@ class VllmWorker(Worker):
 
     def _detach_buffer(self):
         if self._compiled_buffer is not None:
-            owner, marker = self._compiled_buffer
-            name = "_vahs_witness_buf"
-            if owner._buffers.get(name) is not marker:
+            key, marker = self._compiled_buffer
+            if _TOUCH_BUFFERS.get(key) is not marker:
                 raise RecoveryRequired("compiled witness buffer changed")
-            del owner._buffers[name]
-            owner._non_persistent_buffers_set.discard(name)
+            del _TOUCH_BUFFERS[key]
             self._compiled_buffer = None
 
     def _restore_buffer(self):
         self._detach_buffer()
         if self._prior_buffer is not None:
-            owner, marker = self._prior_buffer
-            owner.register_buffer("_vahs_witness_buf", marker, persistent=False)
+            key, marker = self._prior_buffer
+            _TOUCH_BUFFERS[key] = marker
             self._compiled_buffer = self._prior_buffer
 
     def patch_target(self, stack, sizes):
@@ -938,28 +948,29 @@ class VllmWorker(Worker):
             for path, m in self.model.named_modules()
             if isinstance(owner, type) and isinstance(m, owner)
         ]
+        compiled = self.plan.requires_compiler_invalidation
         selected = next(
-            (m for path, m in instances if path.endswith("model.norm")),
-            instances[0][1] if instances else None,
+            (m for path, m in instances if path == "model.norm" or path.endswith(".model.norm")),
+            None if compiled or not instances else instances[0][1],
         )
-        if isinstance(owner, type) and selected is None:
+        if (compiled or isinstance(owner, type)) and selected is None:
             raise ConsistencyError("missing live operator")
 
-        compiled = self.plan.requires_compiler_invalidation
-        increment = compiled_increment() if compiled else None
-
         if compiled:
-            if selected is None or hasattr(selected, "_vahs_witness_buf"):
-                raise ConsistencyError("missing or occupied witness buffer owner")
-            name = "_vahs_witness_buf"
-            selected.register_buffer(name, marker, persistent=False)
-            # Compiled prefill bytecode reads this attribute after the method hook is gone.
-            self._compiled_buffer = (selected, marker)
+            touch = compiled_touch()
+            registry_key = ("touch", marker.device)
+            if registry_key in _TOUCH_BUFFERS:
+                raise ConsistencyError("occupied compiled witness device")
+            _TOUCH_BUFFERS[registry_key] = marker
+            self._compiled_buffer = (registry_key, marker)
 
             def marked(*args, **kwargs):
-                if args[0] is selected:
-                    increment(args[0]._vahs_witness_buf)
-                return fn(*args, **kwargs)
+                out = fn(*args, **kwargs)
+                if args[0] is not selected:
+                    return out
+                if isinstance(out, tuple):
+                    return (touch(out[0]), *out[1:])
+                return touch(out)
         else:
 
             def marked(*args, **kwargs):
@@ -1172,8 +1183,6 @@ class VllmWorker(Worker):
                 if isinstance(self, VllmWorker):
                     self._detach_buffer()
                 self.recompiled = True
-                if hasattr(self.hook, "close_policy"):
-                    stack.callback(self.hook.close_policy)
                 self.hook.invalidate_regions(
                     [self.target, *[m.new_source for m in self.intent.modules]],
                     self.plan.affected_symbols,
@@ -1355,6 +1364,8 @@ class HybridRsiVllmExtension(SleepExtension):
                 )
                 return True
             worker = self._hybridrsi
+            if op == "reclaim":
+                return worker.reclaim()
             if op == "observe_open":
                 worker.drain()
                 worker.attach_baseline_if_needed()
@@ -1462,15 +1473,19 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
 
     def _sleep_transition(self, op, expected, **kw):
         native = getattr(self.llm, op, None)
-        rows = (
-            [native(**kw)]
-            if callable(native) and callable(getattr(self.llm, "is_sleeping", None))
-            else self._collect(op, **kw)
-        )
+        rows = [native(**kw)] if callable(native) else self._collect(op, **kw)
         if any(r is not None and not strict_rpc_ok(r) for r in rows):
             raise RecoveryRequired("sleep/wake failed")
-        readback = getattr(self.llm, "is_sleeping", None)
-        states = [readback()] if callable(readback) else self._collect("is_sleeping")
+        engine = getattr(self.llm, "llm_engine", None)
+        readback = next(
+            (
+                fn
+                for owner in (self.llm, engine, getattr(engine, "engine_core", None))
+                if callable(fn := getattr(owner, "is_sleeping", None))
+            ),
+            None,
+        )
+        states = [readback()] if readback is not None else self._collect("is_sleeping")
         if any(state is not expected for state in states):
             raise RecoveryRequired("sleep state mismatch")
 

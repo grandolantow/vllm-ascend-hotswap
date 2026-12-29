@@ -21,6 +21,10 @@ import hashlib
 from collections import Counter, deque
 
 
+def _is_touch(target):
+    return str(target).replace("::", ".") in ("vahs_witness.touch", "vahs_witness.touch.default")
+
+
 def _norm_consumers(items):
     """Follow only layout changes. An unknown branch invalidates the entire norm."""
     todo = deque((item, 0) for item in items)
@@ -35,6 +39,16 @@ def _norm_consumers(items):
         for user in item.users:
             target = str(user.target).lower()
             if getattr(user, "op", None) == "output" or target == "output" or "lm_head" in target:
+                ends.add("output")
+            elif _is_touch(target):
+                # A clone is transparent only at the unfused output boundary.
+                if not user.users or not all(
+                    getattr(n, "op", None) == "output"
+                    or str(n.target) == "output"
+                    or "lm_head" in str(n.target)
+                    for n in user.users
+                ):
+                    return set()
                 ends.add("output")
             elif "rotary" in target or "rope" in target:
                 ends.add("rotary")
@@ -56,18 +70,14 @@ def _rotary_path(node):
 def _analyze_fx_graph(gm):
     nodes = list(gm.graph.nodes)
     matches = Counter()
-    omit = set()
-    for node in nodes:
-        if "vahs_witness" in str(node.target):
-            omit.add(id(node))
-            for arg in node.args:
-                if getattr(arg, "op", "") in ("placeholder", "get_attr") and len(arg.users) == 1:
-                    omit.add(id(arg))
-    nodes = [n for n in nodes if id(n) not in omit]
+    touches = {id(n): n.args[0] for n in nodes if _is_touch(n.target)}
+    nodes = [n for n in nodes if id(n) not in touches]
     # Topological operands preserve dataflow and constants without FX's unstable SSA names.
     positions = {id(n): i for i, n in enumerate(nodes)}
 
     def operand(x):
+        if id(x) in touches:
+            return operand(touches[id(x)])
         if id(x) in positions:
             return ("node", positions[id(x)])
         if isinstance(x, (list, tuple)):
@@ -443,6 +453,7 @@ class NativeCompilerCacheHook:
 
     def restore(self):
         self._undo.close()
+        self._policy_undo = None
         self.saved = []
 
     def commit(self, version, rollback_of=None):

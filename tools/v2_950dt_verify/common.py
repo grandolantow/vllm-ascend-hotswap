@@ -56,10 +56,19 @@ def atomic(path, data):
     return hashlib.sha256(payload).hexdigest()[:12]
 
 
+def _check_output_retry(cmd, timeout, retries=3):
+    for attempt in range(retries):
+        try:
+            return subprocess.check_output(cmd, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if attempt + 1 >= retries:
+                raise
+
+
 def lease():
     name = os.environ.get("RSI_JOB", "")
     require(re.fullmatch(r"[\w.-]+", name), "set RSI_JOB to your active exclusive npu-lock lease name")
-    status = subprocess.check_output(["npu-lock", "status"], text=True, timeout=10)
+    status = _check_output_retry(["npu-lock", "status"], timeout=45, retries=3)
     active = [s for s in status.splitlines() if s.startswith("Active Lease")]
     require(
         len(active) == 1 and re.search(r"\s" + re.escape(name) + r" \(id=s00886374,", active[0]),
@@ -83,9 +92,7 @@ def lease():
 
 def smi(cards):
     return {
-        str(c): subprocess.check_output(
-            ["npu-smi", "info", "-t", "proc-mem", "-i", str(c)], text=True, timeout=15
-        )
+        str(c): _check_output_retry(["npu-smi", "info", "-t", "proc-mem", "-i", str(c)], timeout=30, retries=3)
         for c in cards
     }
 

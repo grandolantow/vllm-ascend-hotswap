@@ -816,78 +816,97 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         await self.tx.rollback()
         self.assertTrue(all(ext.check_cleanliness()[key] for key in keys))
 
-    async def test_compiled_buffer_before_norm_and_undo_on_error(self):
+    async def test_compiled_touch_after_final_norm_and_undo(self):
         events = []
 
         class Norm:
-            def __init__(self):
-                self._buffers = {}
-                self._non_persistent_buffers_set = set()
-
-            def register_buffer(self, k, v, persistent):
-                self._buffers[k] = v
-                if not persistent:
-                    self._non_persistent_buffers_set.add(k)
-
-            def __getattr__(self, key):
-                if key in self._buffers:
-                    return self._buffers[key]
-                raise AttributeError(key)
-
             def forward_oot(self, x):
                 events.append("norm")
-                raise RuntimeError("failure")
+                if x is None:
+                    raise RuntimeError("failure")
+                return x
 
-        layer = Norm()
+        class Tensor:
+            device = "npu:0"
+
+            def clone(self):
+                events.append("clone")
+                return Tensor()
+
+        def register(name, mutates_args):
+            self.assertEqual((name, mutates_args), ("vahs_witness::touch", ()))
+
+            def decorate(fn):
+                self.torch.ops.vahs_witness.touch = NS(default=fn)
+                fn.register_fake = lambda fake: setattr(fn, "fake", fake)
+                return fn
+
+            return decorate
+
+        self.torch.library = NS(custom_op=register)
+        self.torch.ops = NS(vahs_witness=NS())
+        self.torch.Tensor = Tensor
+        self.torch.empty_like = Mock(return_value="fake")
+        self.stack.enter_context(patch.object(va.compiled_touch, "op", None, create=True))
+        self.stack.enter_context(patch.object(va, "_TOUCH_BUFFERS", {}))
+        layer, other = Norm(), Norm()
         original = Norm.forward_oot
         layer._forward_method = layer.forward_oot
-        self.model.named_modules = lambda: [("model.norm", layer)]
-        self.w.plan = NS(affected_symbols=("m.Norm.forward_oot",), requires_compiler_invalidation=True)
-        self.w.bucket_markers = {1: Scalar()}
-        with (
-            patch.object(va, "resolve_symbol", return_value=(Norm, "forward_oot")),
-            patch.object(va, "compiled_increment", return_value=lambda b: events.append("increment")),
-            self.assertRaisesRegex(RuntimeError, "failure"),
-            HookStack() as stack,
-        ):
+        self.model.named_modules = lambda: [("layers.0.norm", other), ("model.norm", layer)]
+        self.w.plan = NS(
+            affected_symbols=("m.Norm.forward_oot",),
+            requires_compiler_invalidation=True,
+            recapture_decode_graph=False,
+        )
+        old = Scalar()
+        old.device = Tensor.device
+        self.w.bucket_markers = {1: old}
+        x, residual = Tensor(), object()
+        self.stack.enter_context(patch.object(va, "resolve_symbol", return_value=(Norm, "forward_oot")))
+        with HookStack() as stack:
             self.w.patch_target(stack, (1,))
-            self.assertIn("_vahs_witness_buf", layer._non_persistent_buffers_set)
             self.assertNotIn("marker", Norm.forward_oot.__code__.co_freevars)
-            layer._forward_method(1)
+            self.assertIs(other.forward_oot(x), x)
+            with self.assertRaisesRegex(RuntimeError, "failure"):
+                layer._forward_method(None)
+            self.assertEqual(old.value, 0)
+            out = layer._forward_method((x, residual))
+            self.assertIsNot(out[0], x)
+            self.assertIs(out[1], residual)
+            self.assertIsNot(layer._forward_method(x), x)
+            self.assertEqual(events, ["norm", "norm", "norm", "clone", "norm", "clone"])
         self.assertIs(Norm.forward_oot, original)
-        self.assertEqual(events, ["increment", "norm"])
-        old = layer._vahs_witness_buf
-        self.assertIs(old, self.w.bucket_markers[1])
+        self.assertFalse(hasattr(layer, "_vahs_witness_buf"))
+        touch = va.compiled_touch()
+        self.assertEqual(touch.fake(x), "fake")
+        self.assertEqual(old.value, 2)
         self.w.recompiled = True
         self.w.runtime_before = None
         self.w.hook = Mock()
         self.w.finish(True)
-        self.assertIs(layer._vahs_witness_buf, old)
+        touch(x)
+        self.assertEqual(old.value, 3)
         self.w._prior_buffer = self.w._compiled_buffer
         self.w._detach_buffer()
-        self.w.bucket_markers = {1: Scalar()}
-        with (
-            patch.object(va, "resolve_symbol", return_value=(Norm, "forward_oot")),
-            patch.object(va, "compiled_increment", return_value=lambda b: None),
-            HookStack() as stack,
-        ):
+        new = Scalar()
+        new.device = x.device
+        self.w.bucket_markers = {1: new}
+        with HookStack() as stack:
             self.w.patch_target(stack, (1,))
-        self.assertIsNot(layer._vahs_witness_buf, old)
-        self.w.runtime_before = None
+        touch(x)
+        self.assertEqual(new.value, 1)
         self.w.saved_slots = {}
         self.w.saved_sampler = self.sampler
-        self.w.recompiled = True
-        self.w.hook = Mock()
-        self.w.plan.recapture_decode_graph = False
         self.w.restore()
-        self.assertIs(layer._vahs_witness_buf, old)
+        touch(x)
+        self.assertEqual((old.value, new.value), (4, 1))
         self.w._prior_buffer = None
         self.w.old = (None, None, None)
         self.w._active_tx_id = "tx"
         self.w.target = "test"
 
         def clean_recompile():
-            self.assertFalse(hasattr(layer, "_vahs_witness_buf"))
+            self.assertFalse(va._TOUCH_BUFFERS)
             self.assertTrue(self.w.clean)
 
         with (
@@ -897,7 +916,23 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         ):
             self.w.recapture_clean()
             rebuild.assert_called_once()
-        self.assertFalse(layer._buffers or layer._non_persistent_buffers_set)
+
+    async def test_compiled_capture_leaves_attention_native(self):
+        self.w.attach_baseline_if_needed()
+        self.w.plan = NS(affected_symbols=("model.norm",), requires_compiler_invalidation=True)
+        self.w.compiled_marker = Scalar()
+        self.w.banks.begin("tx", "v1")
+        with patch.object(self.w, "wrap", side_effect=AssertionError("attention wrapped")):
+            self.w._capture("tx", "v1", (1,), {}, self.boot, self.w.bank.params)
+        self.w.banks.abort("tx")
+
+    async def test_worker_reclaim_utility(self):
+        self.torch.inference_mode = nullcontext
+        extension = va.HybridRsiVllmExtension()
+        extension._hybridrsi = self.w
+        with patch.object(va, "reclaim_memory") as reclaim:
+            self.assertTrue(extension.hybridrsi_control("reclaim"))
+            reclaim.assert_called_once_with(self.npu)
 
     async def test_dynamo_reset_then_strict_scan_and_draft_rebind(self):
         mod = ModuleType("vllm.test_norm")
@@ -1226,6 +1261,60 @@ class Drain(unittest.IsolatedAsyncioTestCase):
 
 
 class AuditInterfaces(unittest.IsolatedAsyncioTestCase):
+    def test_hsb_pre_socket_bootstrap_and_rollback_reclaim(self):
+        from vllm_ascend_hotswap.adapters import hsb_bridge as bridge
+        from unittest.mock import AsyncMock, MagicMock
+
+        events = []
+        core = NS(call_utility=events.append)
+        llm = NS(llm_engine=NS(engine_core=core))
+        llm.generate = lambda prompts, *a, **kw: [
+            NS(outputs=[NS(finish_reason="length", token_ids=[1, 2, 3, 4])]) for _ in prompts
+        ]
+        link = NS(
+            llm=llm, route="rpc", install=Mock(), last={}, utility=lambda route, op: events.append(op)
+        )
+
+        async def bootstrap():
+            events.append("bootstrap")
+
+        controller = NS(
+            adapter=link,
+            db=MagicMock(),
+            _set=Mock(),
+            bootstrap=bootstrap,
+            pending=False,
+            rollback=AsyncMock(return_value=NS(verdict=bridge.Verdict.HOT_VERIFIED)),
+        )
+        with (
+            patch.dict(sys.modules, {"vllm": NS(LLM=Mock(return_value=llm), SamplingParams=Mock())}),
+            patch.object(bridge, "assigned_devices", return_value=(0, 1)),
+            patch.object(bridge, "VllmAscendHotSwapAdapter", return_value=link),
+            patch.object(bridge, "HotSwapTransactionController", return_value=controller),
+            patch.object(bridge, "reclaim_memory", side_effect=lambda: events.append("host")),
+        ):
+            host = bridge.engine("model", ":memory:")
+            reclaim = ["host", "orsi_reclaim_host_memory", "reclaim"]
+            self.assertEqual(events, ["observe_open", "observe_close", "bootstrap", *reclaim])
+            link.install.assert_called_once_with(
+                baseline_mode="marked_on_first_attach", evict_on_rollback=True
+            )
+            for task in ("BB02", "BB07"):
+                events.clear()
+                host.head = "candidate"
+                host.operation = dict(task_id=task, intent={"token_id": 2})
+                request = dict(
+                    task_id=task, tx_id=task, base=host.head, target="Base", operation="rollback"
+                )
+                self.assertEqual(asyncio.run(host.handle(request))["status"], "restored")
+                self.assertEqual(events, reclaim)
+            events.clear()
+            host.head = "candidate"
+            controller.rollback.side_effect = RuntimeError("failed rollback")
+            with self.assertRaisesRegex(RuntimeError, "failed rollback"):
+                asyncio.run(host.handle(dict(request, tx_id="failure")))
+            self.assertEqual(events, reclaim)
+
     def test_already_built_fastapi_stack(self):
         import subprocess
 
@@ -1468,6 +1557,25 @@ assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
         self.assertIsNone(cfg.max_num_scheduled_tokens)
         self.assertEqual(core.scheduler.max_num_scheduled_tokens, 128)
 
+    def test_native_sleep_with_engine_or_core_readback(self):
+        for on_core in (False, True):
+            engine = NS(engine_core=NS())
+            owner = engine.engine_core if on_core else engine
+            owner.is_sleeping = Mock(side_effect=[True, False, False])
+            llm = NS(
+                llm_engine=engine,
+                sleep=Mock(return_value=None),
+                wake_up=Mock(return_value=None),
+                collective_rpc=Mock(side_effect=AssertionError("unexpected worker RPC")),
+            )
+            link = va.VllmAscendHotSwapAdapter(llm, [0], generate=None)
+            link._sleep_transition("sleep", True, level=2)
+            link._sleep_transition("wake_up", False)
+            llm.sleep.assert_called_once_with(level=2)
+            llm.wake_up.assert_called_once_with()
+            with self.assertRaisesRegex(RecoveryRequired, "sleep state mismatch"):
+                link._sleep_transition("sleep", True)
+
     def test_none_sleep_wake_and_negative_readback(self):
         state = False
         bad = False
@@ -1572,9 +1680,11 @@ assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
                 return node
 
             x = add("placeholder", prefix + "data")
+            final = add("call_function", "add_rms_norm_bias", x)
+            out = add("call_function", "getitem", final, 0)
             if with_witness:
-                buf = add("placeholder", "witness_buf")
-                add("call_function", "vahs_witness.inc.default", buf)
+                out = add("call_function", "vahs_witness.touch.default", out)
+            add("output", "output", out)
             for norm, end in [("add_rms_norm_bias", "quantize"), ("npu_rms_norm", "rotary")]:
                 n = add("call_function", norm, x)
                 view = add("call_function", "getitem", n, 0)
@@ -1616,7 +1726,7 @@ assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
         add = "add_rms_norm_bias"
         qk = "npu_rms_norm"
         quant = [norm(add, "npu_quantize.default") for _ in range(127)]
-        norm(add, "output")
+        norm(add, "vahs_witness.touch.default", "output")
         rotary = [norm(qk, "view", "aten._unsafe_view.default", "npu_rotary_mul") for _ in range(128)]
         norm(qk, "quantize")
 
@@ -1625,12 +1735,16 @@ assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
 
         result = counts()
         self.assertEqual((result["add_rmsnorm_quant_norms"], result["qknorm_rope_norms"]), (127, 128))
+        self.assertEqual(
+            (result["add_rmsnorm_quant_boundaries"], result["qknorm_rope_boundaries"]), (1, 1)
+        )
         validate_w8a8_fusions(result)
         for view in (quant[0], rotary[0]):
             saved = view.users
-            view.users = [NS(target="mul", users=saved)]
-            with self.assertRaises(ConsistencyError):
-                validate_w8a8_fusions(counts())
+            for op in ("mul", "vahs_witness.touch.default"):
+                view.users = [NS(target=op, users=saved)]
+                with self.assertRaises(ConsistencyError):
+                    validate_w8a8_fusions(counts())
             view.users = saved
         norm(qk, "output")
         validate_w8a8_fusions(counts())

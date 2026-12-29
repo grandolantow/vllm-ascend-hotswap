@@ -6,6 +6,7 @@ from dataclasses import asdict, replace
 from functools import partial
 import json
 import math
+import logging
 import os
 from pathlib import Path
 import re
@@ -141,6 +142,18 @@ class HsbWitnessEmitter:
     @classmethod
     def emit(cls, op, report):
         return [cls.emit_execution(op, report.stage, r.execution_unit) for r in report.ranks]
+
+
+def _reclaim_all(link):
+    reclaim_memory()
+    engine = getattr(link.llm, "llm_engine", None)
+    utility = getattr(getattr(engine, "engine_core", None), "call_utility", None)
+    if callable(utility):
+        try:
+            utility("orsi_reclaim_host_memory")
+        except Exception as exc:
+            logging.getLogger(__name__).warning("optional EngineCore reclaim unavailable: %s", exc)
+    link.utility(link.route, "reclaim")
 
 
 class HsbControlHost:
@@ -318,7 +331,7 @@ class HsbControlHost:
                             r.evicted_bank for r in self.link.last.get("commit", ())
                         ]
                 finally:
-                    reclaim_memory()
+                    _reclaim_all(self.link)
             elif d["operation"] == "apply" and self.head == "Base" and d["target"] != "Base":
                 if getattr(self, "awaiting", None) is not None and self.awaiting != d:
                     raise ConsistencyError("arm/apply mismatch")
@@ -656,6 +669,11 @@ def engine(model, db, *, recover=False, preserve_boot_freeze: bool = True):
             link.probes.append(dict(request=request, expected=generate(request)))
     with controller.db:
         controller._set("base_probes", canonical(link.probes))
+    # Complete the one-time marked capture before the observer samples baseline RSS.
+    link.utility(link.route, "observe_open")
+    link.utility(link.route, "observe_close")
+    asyncio.run(controller.bootstrap())
+    _reclaim_all(link)
     host = HsbControlHost(controller)
     host.model, host.devices = model, devices
     return host
@@ -874,8 +892,6 @@ def main(argv=None):
         owner = engine(
             args.model, args.db, recover=args.recover, preserve_boot_freeze=args.preserve_boot_freeze
         )
-        if not args.recover:
-            loop.run_until_complete(owner.controller.bootstrap())
         with server(args.endpoint, owner, loop) as s:
             try:
                 print("FENCED" if args.recover else "READY", os.getpid(), flush=True)

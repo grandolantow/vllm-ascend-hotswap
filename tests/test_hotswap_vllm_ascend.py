@@ -258,6 +258,33 @@ class NativeInvalidation(unittest.TestCase):
         self.assertEqual(vars(self.config), dict(mode=3, cache_dir="/prior", local_cache_dir="/local"))
         self.assertEqual(self.hook.last_invalidation, rollback_proof)
 
+    def test_materialize_keeps_policy_through_canary(self):
+        for commit in (True, False):
+            root = Wrapper()
+            self.runner.get_model.return_value = root
+            self.hook.observe = lambda: {"regions": {"op": root.aot_compiled_fn or "new"}}
+            worker = SimpleNamespace(
+                hook=self.hook,
+                plan=SimpleNamespace(
+                    requires_compiler_invalidation=True, affected_symbols=("op",), rollback=False
+                ),
+                intent=SimpleNamespace(modules=[]),
+                target="v",
+                buckets=(),
+                runtime_before=None,
+            )
+            VllmWorker.materialize_graph(worker)
+            self.assertEqual(os.environ["VLLM_DISABLE_COMPILE_CACHE"], "1")
+            self.assertEqual(os.environ["VLLM_USE_AOT_COMPILE"], "0")
+            self.assertEqual(self.config.cache_dir, self.hook.last_invalidation["cache_dir"])
+            self.assertNotEqual(self.config.cache_dir, "/prior")
+            if not commit:
+                self.hook.restore()
+            VllmWorker.finish(worker, commit)
+            self.assertIsNone(self.hook._policy_undo)
+            self.assertNotIn("VLLM_DISABLE_COMPILE_CACHE", os.environ)
+            self.assertEqual(self.config.cache_dir, "/prior")
+
     def test_mode3_rollback_finish_preserves_canary_verified_wrapper(self):
         wrapper = Wrapper()
         wrapper._compiled_callable = lambda: "boot"

@@ -507,6 +507,54 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(pool.active, "Base")
         self.assertEqual(set(pool.committed_banks), {"Base", "D"})
 
+    def test_native_teardown_waits_for_last_owner_and_clears_slotted_params(self):
+        class Params:
+            __slots__ = ("events", "handles", "workspaces", "attn_params")
+
+            def __init__(self):
+                for name in self.__slots__:
+                    setattr(self, name, {1: object()})
+
+        def wrapper():
+            return types.SimpleNamespace(
+                tasks=[1], provider_sizes={1: 1}, capture_resources=[1], reset=mock.Mock()
+            )
+
+        graph = wrapper()
+        inner = graph.graph = wrapper()
+        manager = types.SimpleNamespace(graphs={1: graph}, release_graphs=mock.Mock())
+        params = Params()
+        pool = GraphBankPool("Base")
+        pool.begin("base", "Base")
+        bank = pool.validate("base", manager.graphs, object(), manager=manager, params=params)
+        pool.commit("base", "Base")
+        partial = types.SimpleNamespace(graphs={1: graph, 2: Graph()}, release_graphs=mock.Mock())
+        pool.begin("partial", "A")
+        pool.validate(
+            "partial",
+            {2: partial.graphs[2]},
+            object(),
+            manager=partial,
+            params=Params(),
+            share_from="Base",
+        ).params.events = params.events
+        pool.abort("partial")
+        partial.release_graphs.assert_not_called()
+        self.assertTrue(params.events)
+        graph.reset.assert_not_called()
+        inner.reset.assert_not_called()
+
+        def check_resources():
+            for owner in (graph, inner):
+                self.assertFalse(owner.tasks or owner.provider_sizes or owner.capture_resources)
+
+        graph.reset.side_effect = inner.reset.side_effect = check_resources
+        pool.release_bank(bank)
+        graph.reset.assert_called_once()
+        inner.reset.assert_called_once()
+        manager.release_graphs.assert_called_once()
+        self.assertTrue(all(not getattr(params, name) for name in params.__slots__))
+
     def test_last_lease_resets_inner_graph_and_releases_resources(self):
         device = mock.Mock()
         pool = GraphBankPool("Base", device=device)

@@ -196,7 +196,7 @@ class Session:
             f"unverified switch {receipt.reasons}",
         )
         require(change or self.tx.head == "Base", "wrong rollback head")
-        clean = self.check_cleanliness(self.arm if change else None)
+        clean = self.check_cleanliness(self.arm if (change and self.arm != "lazy") else None)
         return dict(
             receipt=to_wire(receipt),
             cleanliness=clean,
