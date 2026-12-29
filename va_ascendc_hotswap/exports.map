@@ -1,0 +1,1 @@
+{ global: PyInit_va_native; vahs_abi_info; local: *; };

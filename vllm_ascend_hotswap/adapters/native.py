@@ -1,0 +1,288 @@
+"""Two-stage admission of trusted, content-addressed AscendC images."""
+
+import hashlib
+import importlib.util
+import json
+import os
+import platform
+import re
+import stat
+import struct
+import sys
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
+from ..core.types import ConsistencyError, NativeArtifactRef
+from ..core.binding import StagedBindings, scan_references
+
+
+def compute_runtime_abi_tag():
+    import torch
+    import torch_npu
+
+    def mm(v):
+        return re.match(r"\d+\.\d+", v).group()
+
+    cann = os.getenv("VAHS_CANN_VERSION")
+    if not cann:
+        for root in (
+            os.getenv("ASCEND_HOME_PATH"),
+            os.getenv("ASCEND_TOOLKIT_HOME"),
+            "/usr/local/Ascend/cann",
+            "/usr/local/Ascend/ascend-toolkit/latest",
+        ):
+            if not root:
+                continue
+            for name in (
+                "version.cfg",
+                "aarch64-linux/ascend_toolkit_install.info",
+                "aarch64-linux/version.cfg",
+            ):
+                path = Path(root, name)
+                if path.is_file() and (
+                    match := re.search(r"(?im)^version\s*=\s*(\d+\.\d+)", path.read_text())
+                ):
+                    cann = match.group(1)
+                    break
+            if cann:
+                break
+    if not cann:
+        raise ConsistencyError(
+            "cannot identify CANN version, set VAHS_CANN_VERSION", server_untouched=True
+        )
+    arch = os.getenv("NPU_ARCH", "dav-3510").replace("-", "")
+    return f"vahs1-{sys.platform}-{platform.machine()}-py{sys.version_info.major}{sys.version_info.minor}-pt{mm(torch.__version__)}-cxx11abi{int(torch._C._GLIBCXX_USE_CXX11_ABI)}-npu{mm(torch_npu.__version__)}-cann{mm(cann)}-{arch}"
+
+
+def require(condition, reason):
+    if not condition:
+        raise ConsistencyError("native artifact: " + reason, server_untouched=True)
+
+
+def inspect_elf(data, tag):
+    header = struct.unpack_from("<16sHHIQQQIHHHHHH", data)
+    require(
+        header[0][:6] == b"\x7fELF\x02\x01" and header[1:3] == (3, 183), "expected ELF64 AArch64 ET_DYN"
+    )
+    offset, size, count, names = header[6], *header[11:]
+    require(size == 64 and 0 < names < count and offset + size * count <= len(data), "section table")
+    headers = [struct.unpack_from("<IIQQQQIIQQ", data, offset + i * size) for i in range(count)]
+
+    def section(i):
+        h = headers[i]
+        require(h[4] + h[5] <= len(data), "truncated section")
+        return data[h[4] : h[4] + h[5]]
+
+    def string(blob, pos):
+        return blob[pos : blob.index(b"\0", pos)].decode()
+
+    table = section(names)
+    sections = {}
+    for i, h in enumerate(headers):
+        name = string(table, h[0])
+        require(not name or name not in sections, "duplicate section")
+        sections[name] = i
+    note = json.loads(section(sections[".note.vahs.abi"]).rstrip(b"\0"))
+    require(
+        isinstance(note, dict)
+        and note.get("abi_version") == 1
+        and note.get("abi_tag") == tag
+        and note.get("witness_capable") is True
+        and 0 < int(str(note.get("artifact_tag_u64", 0)), 0) < (1 << 64)
+        and note.get("init_symbol", "PyInit_va_native") == "PyInit_va_native"
+        and note.get("entry_symbol", "run") == "run",
+        "ABI note",
+    )
+    symbols = sections[".dynsym"]
+    require(headers[symbols][1] == 11 and headers[symbols][6] == sections[".dynstr"], "dynsym")
+    strings = section(sections[".dynstr"])
+    exports = set()
+    for pos, info, other, idx, _, _ in struct.iter_unpack("<IBBHQQ", section(symbols)):
+        name = string(strings, pos)
+        require("TORCH_LIBRARY" not in name and "_ZN5torch7Library" not in name, "static registration")
+        if idx and info >> 4 in (1, 2) and other & 3 in (0, 3):
+            exports.add(name)
+    require(exports == {"PyInit_va_native", "vahs_abi_info"}, "unexpected or missing exports")
+    for i, h in enumerate(headers):
+        if h[1] == 6:
+            for kind, value in struct.iter_unpack("<qQ", section(i)):
+                require(kind != 14, "SONAME")
+                if kind == 1:
+                    lib = string(section(h[6]), value)
+                    require(
+                        re.fullmatch(
+                            r"lib(torch\w*|c10|ascend\w*|runtime|profapi|mmpa|c_sec|stdc\+\+|gcc_s|m|c|dl|pthread|rt|gomp|python[0-9.]+)\.so[.0-9]*",
+                            lib,
+                        ),
+                        "dependency " + lib,
+                    )
+    return note
+
+
+@dataclass(frozen=True)
+class VerifiedArtifactMeta:
+    ref: NativeArtifactRef
+    identity: tuple
+    note: dict
+
+
+def identity(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+class NativeArtifactVerifier:
+    def __init__(
+        self,
+        expected_abi_tag=None,
+        *,
+        allowed_roots=(),
+        max_loaded_artifacts=16,
+        max_artifact_bytes=256 << 20,
+    ):
+        self.expected_abi_tag = expected_abi_tag
+        self.allowed_roots = tuple(Path(r).resolve() for r in allowed_roots)
+        self.max_loaded_artifacts = max_loaded_artifacts
+        self.max_artifact_bytes = max_artifact_bytes
+        self.pinned = {}
+        self.ops = {}
+        self.buffers = {}
+
+    def verify_static(self, ref):
+        try:
+            p = Path(ref.path)
+            require(
+                p.is_absolute()
+                and p == p.resolve(strict=True)
+                and not any(q.is_symlink() for q in (p, *p.parents)),
+                "symlink or noncanonical path",
+            )
+            require(
+                not self.allowed_roots or any(p.is_relative_to(root) for root in self.allowed_roots),
+                "outside artifact root",
+            )
+            require(
+                p.parent.name == ref.sha256
+                and p.name == f"ext_{ref.sha256[:16]}.so"
+                and ref.target_symbol
+                and ref.abi_tag,
+                "name",
+            )
+            parent = p.parent.stat()
+            require(
+                parent.st_uid == os.geteuid() or not parent.st_mode & 0o222,
+                "untrusted artifact directory",
+            )
+            st = p.stat()
+            require(
+                stat.S_ISREG(st.st_mode)
+                and stat.S_IMODE(st.st_mode) == 0o444
+                and 0 < st.st_size <= self.max_artifact_bytes,
+                "permissions or size",
+            )
+            require(not os.statvfs(p).f_flag & getattr(os, "ST_NOEXEC", 0), "noexec")
+            with p.open("rb") as f:
+                data = f.read(self.max_artifact_bytes + 1)
+                require(
+                    identity(os.fstat(f.fileno())) == identity(st)
+                    and hashlib.sha256(data).hexdigest() == ref.sha256,
+                    "file changed or SHA mismatch",
+                )
+            require(ref.abi_tag == (self.expected_abi_tag or compute_runtime_abi_tag()), "runtime ABI")
+            meta = VerifiedArtifactMeta(ref, identity(st), inspect_elf(data, ref.abi_tag))
+            if ref.sha256 not in self.pinned and len(self.pinned) >= self.max_loaded_artifacts:
+                raise ConsistencyError(
+                    "NATIVE_DSO_BUDGET_EXCEEDED", needs_cold_restart=True, server_untouched=True
+                )
+            return meta
+        except (ValueError, KeyError, OSError, IndexError, struct.error, AttributeError, TypeError) as e:
+            raise ConsistencyError(f"invalid native artifact: {e}", server_untouched=True) from e
+
+    def load(self, meta):
+        ref = meta.ref
+        require(self.verify_static(ref) == meta, "changed after prepare")
+        if ref.sha256 not in self.pinned:
+            with ExitStack() as stack:
+                fd = os.open(ref.path, os.O_RDONLY | os.O_NOFOLLOW)
+                stack.callback(os.close, fd)
+                require(identity(os.fstat(fd)) == meta.identity, "inode changed")
+                stack.callback(sys.setdlopenflags, sys.getdlopenflags())
+                sys.setdlopenflags(os.RTLD_LOCAL | os.RTLD_NOW)
+                name = f"_vahs_native_{ref.sha256[:16]}.va_native"
+                spec = importlib.util.spec_from_file_location(name, ref.path)
+                mod = importlib.util.module_from_spec(spec)
+                self.pinned[ref.sha256] = mod
+                spec.loader.exec_module(mod)
+                require(
+                    identity(os.stat(ref.path, follow_symlinks=False)) == meta.identity,
+                    "path changed during load",
+                )
+        mod = self.pinned[ref.sha256]
+        info = mod.abi_info()
+        require(
+            (json.loads(info) if isinstance(info, str) else info) == meta.note and callable(mod.run),
+            "loaded ABI mismatch",
+        )
+        return mod
+
+    def callable(self, meta, compiled):
+        run = self.load(meta).run
+        if not compiled:
+            return run
+        import torch
+
+        sha = meta.ref.sha256
+        if sha not in self.ops:
+
+            @torch.library.custom_op(f"vahs_native::op_{sha[:16]}", mutates_args=())
+            def op(x: torch.Tensor, witness: bool) -> torch.Tensor:
+                return run(x, self.buffers.get(sha) if witness else None)
+
+            @op.register_fake
+            def fake(x, witness):
+                return x.new_empty((*x.shape[:-1], x.shape[-1] // 2))
+
+            self.ops[sha] = op
+        return self.ops[sha]
+
+
+def resolve_symbol(symbol):
+    parts = symbol.replace(":", ".").split(".")
+    for i in range(len(parts) - 1, 0, -1):
+        owner = sys.modules.get(".".join(parts[:i]))
+        if owner is not None:
+            for key in parts[i:-1]:
+                owner = vars(owner)[key]
+            return owner, parts[-1]
+    raise ConsistencyError("unknown target", server_untouched=True)
+
+
+def native_locations(worker, meta):
+    symbol = meta.ref.target_symbol
+    owner, key = resolve_symbol(symbol)
+    instances = list(worker.model.modules())
+    aliases, methods = scan_references(owner, key, instances)
+    require(
+        isinstance(owner, type) and key == "forward_oot" and methods and not aliases,
+        "expected live SwiGLU forward_oot",
+    )
+    return owner, key, methods
+
+
+def native_binding(worker, meta):
+    owner, key, methods = native_locations(worker, meta)
+    symbol = meta.ref.target_symbol
+    first = methods[0][0]
+    compiled = worker.plan.requires_compiler_invalidation
+    run = worker.native_verifier.callable(meta, compiled)
+    tag = int(str(meta.note.get("artifact_tag_u64", 0)), 0)
+    worker.native_tag = tag
+
+    def forward_oot(self, x):
+        if compiled:
+            return run(x, self is first)
+        marker = worker.native_verifier.buffers.get(meta.ref.sha256) if self is first else None
+        if worker.capture_window and worker.stats.capturing():
+            worker.stats.capture_call_counts[symbol] += 1
+        return run(x, marker)
+
+    return StagedBindings([(owner, key, forward_oot)], methods, None, "", "")

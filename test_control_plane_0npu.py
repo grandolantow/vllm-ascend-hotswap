@@ -58,12 +58,41 @@ class TestControlPlane0NPU(unittest.TestCase):
         os.environ["OPEN_RSI_V12_CMD_DIR"] = tmp_cmd_dir
         os.environ["OPEN_RSI_ENGINE_GENERATION"] = "gen-ut-01"
 
+        import importlib.util
+        if importlib.util.find_spec("fastapi") is None:
+            sys.path[:0]=[str(p) for p in pathlib.Path(__file__).parent.glob(".venv/lib/python*/site-packages")]
+        if importlib.util.find_spec("vllm") is None:
+            # Exercise the actual post-import finder with an isolated package.
+            root=pathlib.Path(tmp_cmd_dir)
+            for name in ("vllm","vllm/v1","vllm/v1/engine","vllm/model_executor"):
+                (root/name).mkdir()
+                (root/name/"__init__.py").touch()
+            (root/"vllm/v1/engine/core.py").write_text("class EngineCore: pass")
+            (root/"vllm/model_executor/custom_op.py").write_text("""
+op_registry_oot={}
+class CustomOp:
+    @classmethod
+    def register_oot(cls,name):
+        def register(obj):
+            if name in op_registry_oot: raise ValueError("duplicate op")
+            op_registry_oot[name]=obj
+            return obj
+        return register
+    register=register_oot
+""")
+            sys.path.insert(0,tmp_cmd_dir)
+            self.addCleanup(sys.path.remove,tmp_cmd_dir)
+        from vllm_ascend_hotswap.platform_hooks import install
+        install()
         import vllm.v1.engine.core as ec_mod
         self.assertTrue(hasattr(ec_mod.EngineCore, "orsi_hot_sched"))
         self.assertTrue(hasattr(ec_mod.EngineCore, "orsi_get_sched"))
 
         # Test EngineCore live scheduler mutation directly
         fake_ec = types.SimpleNamespace(scheduler=_FakeScheduler())
+        fake_ec.scheduler.running=[]
+        fake_ec.scheduler.waiting=[]
+        fake_ec.scheduler.get_num_unfinished_requests=lambda:0
         res_get = ec_mod.EngineCore.orsi_get_sched(fake_ec)
         self.assertTrue(res_get["ok"])
         self.assertEqual(res_get["max_num_seqs"], 16)
@@ -90,6 +119,7 @@ class TestControlPlane0NPU(unittest.TestCase):
 
         class _FakeCoreClient:
             async def call_utility_all_async(self, method, *args):
+                if method=="orsi_drain_status":return [ec_mod.EngineCore.orsi_drain_status(fake_ec)]
                 if method == "orsi_get_sched":
                     return [ec_mod.EngineCore.orsi_get_sched(fake_ec)]
                 if method == "orsi_hot_sched":

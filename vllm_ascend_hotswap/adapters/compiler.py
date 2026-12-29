@@ -1,0 +1,354 @@
+from .hooks import HookStack
+from ..core.types import (
+    RecoveryRequired,
+    CompilerWitness,
+    CompiledOpBypassError,
+    ConsistencyError,
+    digest,
+)
+from itertools import chain
+from contextlib import ExitStack
+from importlib import import_module
+from time import monotonic_ns
+from pathlib import Path
+from typing import Callable, Any
+import os
+import tempfile
+import marshal
+import hashlib
+from collections import Counter
+
+
+def _analyze_fx_graph(gm):
+    nodes = list(gm.graph.nodes)
+    matches = Counter()
+    lines = []
+    omit = set()
+    for node in nodes:
+        if "vahs_witness" in str(node.target):
+            omit.add(id(node))
+            for arg in node.args:
+                if getattr(arg, "op", "") in ("placeholder", "get_attr") and len(arg.users) == 1:
+                    omit.add(id(arg))
+    for node in nodes:
+        if id(node) in omit:
+            continue
+        target = str(node.target)
+        if "vahs_witness" in target:
+            continue
+        lines.append(node.format_node())
+        if "rms_norm" not in target:
+            continue
+        for item in node.users:
+            if "getitem" not in str(item.target) or item.args[1] != 0:
+                continue
+            for consumer in item.users:
+                kind = str(consumer.target)
+                if "add_rms_norm_bias" in target and "quantize" in kind:
+                    matches["fusible_add_rmsnorm_quant_edges"] += 1
+                if "npu_rms_norm" in target and ("rope" in kind or "rotary" in kind):
+                    matches["fusible_qknorm_rope_edges"] += 1
+    return digest(lines), matches
+
+
+class ScopedVllmBackendObserver:
+    def __init__(self, runner):
+        self.runner = runner
+        self.regions = {}
+        self.matches = Counter()
+
+    def restore(self, regions, matches):
+        self.regions, self.matches = regions, matches
+
+    def attach(self, stack):
+        from vllm.compilation.backends import VllmBackend
+
+        original = VllmBackend.__call__
+        self.regions.clear()
+        self.matches.clear()
+
+        def traced(backend, graph, *args, **kw):
+            fingerprint, matches = _analyze_fx_graph(graph)
+            self.regions[str(len(self.regions))] = fingerprint
+            self.matches.update(matches)
+            return original(backend, graph, *args, **kw)
+
+        stack.patch(VllmBackend, "__call__", traced)
+
+    def __call__(self):
+        regions = self.regions.copy()
+        if not regions:
+            for i, module in enumerate(self.runner.get_model().modules()):
+                code = getattr(getattr(module, "_compiled_callable", None), "__code__", None)
+                if code:
+                    regions[str(i)] = hashlib.sha256(marshal.dumps(code)).hexdigest()
+        return dict(regions=regions, compilations=len(self.regions), fusion_matches=dict(self.matches))
+
+
+def _compilation_mode(mode):
+    # FULL_DECODE_ONLY must treat an unresolved native mode as potentially compiled.
+    return "VLLM_COMPILE" if mode is None else str(int(mode))
+
+
+class CompilerInvalidationError(ConsistencyError):
+    """Native compilation could not be invalidated safely."""
+
+
+_MISSING = object()
+
+
+def _patch_vllm_envs(overrides: dict[str, tuple[str, Any]]) -> Callable[[], None]:
+    """vLLM may already have cached typed values via module __getattr__."""
+    cached = vars(import_module("vllm.envs"))
+    saved = [
+        (mapping, k, mapping.get(k, _MISSING)) for k in overrides for mapping in (os.environ, cached)
+    ]
+
+    def restore():
+        for mapping, key, value in saved:
+            if value is _MISSING:
+                mapping.pop(key, None)
+            else:
+                mapping[key] = value
+        for mapping, key, value in saved:
+            actual = mapping.get(key, _MISSING)
+            if actual != value if mapping is os.environ else actual is not value:
+                raise RecoveryRequired(f"leaked compiler setting {key}")
+
+    try:
+        for key, (text, typed) in overrides.items():
+            os.environ[key] = text
+            cached[key] = typed
+    except BaseException:
+        restore()
+        raise
+    return restore
+
+
+def _restore_attributes(owner, attrs):
+    for name, value in attrs.items():
+        if value is _MISSING:
+            if name in vars(owner):
+                delattr(owner, name)
+        else:
+            setattr(owner, name, value)
+    if any(vars(owner).get(k, _MISSING) is not v for k, v in attrs.items()):
+        raise RecoveryRequired("attribute restoration failed")
+
+
+class NativeCompilerCacheHook:
+    """Invalidate a wrapper tree. The observer must fingerprint actual lowered IR, never source."""
+
+    def __init__(self, runner, observe, lowered_ops, *, opaque_ops=()):
+        self.opaque_ops = tuple(opaque_ops)
+        self.runner, self.observe, self.ops = runner, observe, lowered_ops
+        self.config = runner.vllm_config.compilation_config
+        root = self.config.cache_dir or os.getenv("VLLM_CACHE_ROOT") or tempfile.gettempdir()
+        self.root = Path(root).expanduser().resolve()
+        if self.root == Path.cwd():
+            self.root = Path(tempfile.gettempdir()) / "hybridrsi-compile"
+        self.epoch = 0
+        self.last_invalidation = None
+        self._undo = ExitStack()
+        self._history = {}
+        self.invalidate_ms = self.recompile_ms = 0.0
+
+    def fingerprint_regions(self):
+        return self.observe()["regions"].copy()
+
+    def target_hits(self, symbols):
+        counters = self.observe().get("device_markers", {})
+        return min((counters.get(s, 0) for s in symbols), default=0)
+
+    def detect_lowered_ops(self, symbols):
+        return [op for op in self.ops if any(op in s for s in symbols)]
+
+    def invalidate_regions(self, affected_modules, affected_symbols):
+        import torch
+        from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper, reset_compile_wrapper
+        from vllm.config import set_current_vllm_config
+
+        started = monotonic_ns()
+        model = self.runner.get_model()
+        self.mode = _compilation_mode(self.config.mode)
+        # Snapshot the recursive walk before reset can mutate the tree. Include
+        # the root even for custom walkers and reset shared wrappers only once.
+        walk = getattr(model, "modules", None)
+        children = walk() if callable(walk) else None
+        try:
+            iterator = iter(children)
+        except TypeError:  # A plain mock may expose a non-iterable modules() result.
+            iterator = iter(())
+        modules = {id(m): m for m in chain((model,), iterator)}.values()
+        wrappers = [m for m in modules if isinstance(m, TorchCompileWithNoGuardsWrapper)]
+        targets = list(wrappers)
+        if not isinstance(model, TorchCompileWithNoGuardsWrapper) and hasattr(
+            model, "_allow_aot_compile"
+        ):
+            targets.append(model)
+        if self.mode != "0" and not wrappers:
+            raise CompilerInvalidationError(
+                f"mode={self.mode}: no TorchCompileWithNoGuardsWrapper found for invalidation"
+            )
+        keys = (
+            "_compiled_callable",
+            "_compiled_bytecode",
+            "compiled",
+            "first_compile",
+            "_allow_aot_compile",
+            "aot_compiled_fn",
+            "was_aot_compile_fn_loaded_from_disk",
+            "_aot_compilation_path",
+            "_aot_cache_dir",
+        )
+        self.saved = [(m, {k: vars(m).get(k, _MISSING) for k in keys}) for m in targets]
+        self.prior_dir = vars(self.config).get("cache_dir", _MISSING)
+        self.prior_local_dir = vars(self.config).get("local_cache_dir", _MISSING)
+        cache_dir = str(self.root / digest([affected_modules, affected_symbols, self.mode]))
+        local_dir = str(Path(cache_dir) / f"worker_{os.getpid()}")
+        inductor_dir = str(Path(local_dir) / "inductor")
+        overrides = {
+            "VLLM_DISABLE_COMPILE_CACHE": ("1", True),
+            "VLLM_USE_AOT_COMPILE": ("0", False),
+            "VLLM_USE_MEGA_AOT_ARTIFACT": ("0", False),
+            "VLLM_CACHE_ROOT": (cache_dir, cache_dir),
+            "ASCEND_CACHE_PATH": (local_dir, local_dir),
+            "TORCHINDUCTOR_CACHE_DIR": (inductor_dir, inductor_dir),
+        }
+        self._last_targets = targets
+        self._undo = ExitStack()
+        self._policy_undo = self._undo.enter_context(HookStack())
+        try:
+            if isinstance(self.observe, ScopedVllmBackendObserver):
+                prior = self.observe.regions.copy(), self.observe.matches.copy()
+                self._undo.callback(self.observe.restore, *prior)
+                self.observe.attach(self._policy_undo)
+            self.restore_envs = _patch_vllm_envs(overrides)
+            self._policy_undo.callback(self.restore_envs)
+            self._undo.callback(setattr, self, "last_invalidation", self.last_invalidation)
+            self._policy_undo.callback(
+                _restore_attributes,
+                self.config,
+                {"cache_dir": self.prior_dir, "local_cache_dir": self.prior_local_dir},
+            )
+            for module, attrs in self.saved:
+                self._undo.callback(_restore_attributes, module, attrs)
+            with set_current_vllm_config(self.runner.vllm_config):
+                for module in targets:
+                    module._allow_aot_compile = False
+                for wrapper in wrappers:
+                    wrapper._allow_aot_compile = False
+                    reset_compile_wrapper(wrapper)
+                    wrapper._allow_aot_compile = False
+                # The last reset clears both cache directories and resets vLLM counters.
+                self._policy_undo.callback(_patch_vllm_envs(overrides))
+                self.config.cache_dir = cache_dir
+                self.config.local_cache_dir = local_dir
+                for m in targets:
+                    m._allow_aot_compile = False
+                    m.aot_compiled_fn = None
+                    m.was_aot_compile_fn_loaded_from_disk = False
+                    m._aot_compilation_path = m._aot_cache_dir = None
+                torch._dynamo.reset()
+                self.counters = torch._dynamo.utils.counters
+                self.before = self._counts()
+                self.aot_loaded_before = self._loaded()
+                middle = monotonic_ns()
+                self.runner._dummy_run(32)
+                torch.npu.synchronize()
+                delta = self.assert_no_aot_bypass(targets)
+        except BaseException:
+            self.restore()
+            raise
+        self.invalidate_ms = (middle - started) / 1e6
+        self.recompile_ms = (monotonic_ns() - middle) / 1e6
+        self.epoch += 1
+        self.last_invalidation = {
+            "aot_artifacts_loaded_delta": delta,
+            "wrappers_reset_count": len(wrappers),
+            "aot_compile_disabled_count": len(targets),
+            "cache_dir": self.config.cache_dir,
+            "invalidate_ms": self.invalidate_ms,
+            "recompile_ms": self.recompile_ms,
+        }
+        return self.last_invalidation.copy()
+
+    @staticmethod
+    def _loaded():
+        from vllm.compilation.counter import compilation_counter
+
+        return int(getattr(compilation_counter, "num_aot_artifacts_loaded", 0))
+
+    def assert_no_aot_bypass(self, targets=None) -> int:
+        delta = self._loaded() - self.aot_loaded_before
+        if delta or any(
+            getattr(m, "_allow_aot_compile", False) is not False
+            or getattr(m, "was_aot_compile_fn_loaded_from_disk", False) is True
+            or getattr(m, "aot_compiled_fn", None) is not None
+            for m in (self._last_targets if targets is None else targets)
+        ):
+            raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD", server_untouched=False)
+        return delta
+
+    def has_snapshot(self, version):
+        return version in self._history
+
+    def _counts(self):
+        return self.counters.get("stats", {}).get("unique_graphs", 0), sum(
+            self.counters.get("graph_break", {}).values()
+        )
+
+    def verify_recompiled(self, before_fingerprints):
+        after = self.observe()
+        graphs, breaks = (b - a if b >= a else b for a, b in zip(self.before, self._counts()))
+        mode = _compilation_mode(self.config.mode)
+        w = CompilerWitness(
+            self.mode,
+            mode,
+            self.mode == mode,
+            self.epoch,
+            digest(before_fingerprints),
+            digest(after["regions"]),
+            graphs,
+            breaks,
+            after.get("compilations", 0),
+            after.get("cache_hit", False),
+            after.get("piecewise_subgraphs", 0),
+            after.get("fusion_matches", {}),
+            aot_artifacts_loaded_delta=self._loaded() - self.aot_loaded_before,
+            wrappers_reset_count=self.last_invalidation["wrappers_reset_count"],
+            aot_compile_disabled_count=self.last_invalidation["aot_compile_disabled_count"],
+        )
+        return bool(
+            before_fingerprints
+            and after["regions"]
+            and before_fingerprints != after["regions"]
+            and w.production_compatible
+            and not w.aot_artifacts_loaded_delta
+            and not w.compile_cache_hit
+            and (
+                not isinstance(self.observe, ScopedVllmBackendObserver)
+                or w.backend_compilations_delta > 0
+            )
+            and not breaks
+        ), w
+
+    def close_policy(self):
+        if getattr(self, "_policy_undo", None):
+            self._policy_undo.close()
+
+    def restore(self):
+        self._undo.close()
+        self.saved = []
+
+    def commit(self, version, rollback_of=None):
+        # Only abort may rewind wrappers. A committed rollback must keep the
+        # exact callable and AOT state exercised by the live canary.
+        self.close_policy()
+        if rollback_of is None:
+            self._history[version] = True
+        else:
+            self._history.pop(rollback_of)
+        self._undo = ExitStack()
+        self._policy_undo = None
+        self.saved = []

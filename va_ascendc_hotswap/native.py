@@ -1,6 +1,8 @@
 """Private, immutable extension images for the Qwen2.5 7B BF16 spike."""
 import hashlib
-import importlib.util
+from vllm_ascend_hotswap.adapters.native import NativeArtifactVerifier
+from vllm_ascend_hotswap.core import NativeArtifactRef
+REGISTRY=NativeArtifactVerifier()
 import json
 import os
 from pathlib import Path
@@ -13,6 +15,11 @@ CALLS = {}
 
 def manifest(build):
     build = Path(build).resolve()
+    if (build/"manifest.json").is_file():
+        refs=json.loads((build/"manifest.json").read_text())
+        if tuple(r["name"] for r in refs)!=TAGS or len({r["sha256"] for r in refs})!=3:raise ValueError("invalid versions")
+        for ref in refs:REGISTRY.verify_static(NativeArtifactRef(**ref))
+        return {r["name"]:r for r in refs}
     versions = {}
     for line in (build / "manifest").read_text().splitlines():
         name, tile, blocks, half, start, end, sha, path = line.split()
@@ -31,10 +38,7 @@ def manifest(build):
 def load(image):
     path = image["path"]
     if path not in PINNED:
-        spec = importlib.util.spec_from_file_location(image["sha256"] + ".va_native", path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        PINNED[path] = mod
+        PINNED[path]=REGISTRY.load(REGISTRY.verify_static(NativeArtifactRef(**image)))
     return PINNED[path]
 
 
@@ -58,7 +62,11 @@ def micro(build):
         ref = torch_npu.npu_swiglu(x)
         a, b = x.float().chunk(2, dim=-1)
         fp = (torch.nn.functional.silu(a) * b).bfloat16()
-        first, half, third = [m.run(x) for m in modules]
+        witnesses=[torch.zeros(4,dtype=torch.int64,device=x.device) for _ in modules]
+        first, half, third = [m.run(x,w) for m,w in zip(modules,witnesses)]
+        for m,w in zip(modules,witnesses):
+            if int(w[0])!=1 or int(w[1])%(1<<64)!=int(json.loads(m.abi_info())["artifact_tag_u64"],0):
+                raise RuntimeError("missing device witness or wrong artifact")
         torch.npu.synchronize()
         def diff(u, v):
             return (u.float()-v.float()).abs().max().item()

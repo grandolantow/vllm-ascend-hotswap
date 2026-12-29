@@ -9,3 +9,6 @@ tmp*/
 results*.json
 .pytest_cache/
 .DS_Store
+
+.venv/
+.ruff_cache/

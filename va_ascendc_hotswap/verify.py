@@ -47,7 +47,7 @@ def start(directory, token, build, log):
     existing_pp = env.get("PYTHONPATH", "")
     py_path = ":".join([str(REPO_ROOT), str(ROOT)] + ([existing_pp] if existing_pp else []))
     env.update(PYTHONPATH=py_path,
-               OPEN_RSI_CONTROL_TOKEN=token, OPEN_RSI_V12_CMD_DIR=str(directory),
+               OPEN_RSI_SPIKE_ENABLE_SCHED_HOOK="1", OPEN_RSI_CONTROL_TOKEN=token, OPEN_RSI_V12_CMD_DIR=str(directory),
                OPEN_RSI_ENGINE_GENERATION=secrets.token_hex(8), VA_BUILD=str(build),
                VLLM_USE_V2_MODEL_RUNNER="1", HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                NO_PROXY="localhost,127.0.0.1", no_proxy="localhost,127.0.0.1")
@@ -75,10 +75,27 @@ def live(report, build):
     events = report["swaps"] = []
     samples = report["samples"] = {}
     checks = report["checks"] = {}
+    controls=json.loads((build/"cold_probes.json").read_text())
+    if not all(controls.get(key) for key in ("Base", *TAGS)):
+        raise ValueError("missing independent cold probes")
     proc = start(directory, token, build, log)
+    head="Base"
+    current="Base"
 
     def rpc(action, **kwargs):
-        t = time.monotonic()
+        nonlocal current,head
+        if action in ("hot_code","revert"):
+            target=kwargs.get("variant","Base")
+            body=dict(action="tx_rollback",probes=controls[target],restore_probes=controls[current])
+            if target!="Base":
+                body.update(action="tx_apply",intent=dict(base_version=head,state_compatibility="identical",
+                    native_artifacts=[report["variants"][target]]))
+            row=http_json(PORT,"/orsi/control",body,token=token,timeout=300)
+            if row.get("verdict")!="HOT_VERIFIED" or not row["witness"]["device_execution_verified"]:
+                raise RuntimeError(row)
+            head,current=row["version"],target
+            events.append(dict(variant=target,result=row))
+            return row
         row, = http_json(PORT, "/orsi/control", dict(action=action, **kwargs),
                          token=token, timeout=205)["results"]
         if not row["ok"] or proc.poll() is not None or row["pid"] != report.setdefault("worker_pid", row["pid"]):
@@ -87,18 +104,11 @@ def live(report, build):
             if (row["libmega_loaded"] or not row["parameter_count"] or
                     report.setdefault("weight_buffers_sha256", row["weight_buffers_sha256"]) != row["weight_buffers_sha256"]):
                 raise RuntimeError(row)
-        if action in ("hot_code", "revert"):
-            diag = row["graph_diag"]
-            events.append(dict(variant=kwargs.get("variant", "aclnn"), wall_ms=1000*(time.monotonic()-t),
-                               recapture_ms=1000*diag["recapture_s"], result=row))
-            checks[f"recapture_{len(events)}"] = diag["pool_renewed"] and diag["recaptured_graphs"] == 4
-            if action == "hot_code":
-                checks[f"layers_{len(events)}"] = (row["rebound_custom_op_instances"] == 28 and
-                    row["call_counts_after_apply"].get(KEY) == 224 and row["graph_recaptured"])
         return row
 
     def evaluate(label, variant=None, changed=False):
         if variant:
+            if head!="Base":rpc("revert")
             rpc("hot_code", variant=variant)
         elif label.startswith("revert"):
             rpc("revert")
@@ -120,9 +130,9 @@ def live(report, build):
         checks[label+"_decode_metric"] = n2-n == 124 and "ms_per_token" in sample
         checks[label+"_outputs"] = len(texts) == 4 and all(texts) and exact == (0 if changed else 4)
         if variant or changed:
-            checks[label+"_counts"] = counts == dict(total=112, prefill=112, decode=0)
+            checks[label+"_hardware_hits"]=after["device_markers"][head]>before["device_markers"][head]
         else:
-            checks[label+"_native"] = counts["total"] == 0 and not after["calls_by_rows"]
+            checks[label+"_native"]=head=="Base" and before["device_markers"]==after["device_markers"]
         print(label, exact, counts, sample.get("ms_per_token"), flush=True)
         return texts
 

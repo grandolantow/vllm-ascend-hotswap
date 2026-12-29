@@ -1,0 +1,276 @@
+"""One staging slot outside the committed LRU. Physical ownership follows descriptors."""
+
+import gc
+import sys
+from dataclasses import dataclass, field
+from typing import Any
+from .types import BankState as State, ConsistencyError, digest
+
+
+def graph_identity_map(items):
+    """Include every descriptor, even when several query lengths share one bucket."""
+    grouped = {}
+    for key, graph in items:
+        grouped.setdefault(str(getattr(key, "num_tokens", key)), []).append((repr(key), id(graph)))
+    return {
+        k: ids[0][1] if len(ids) == 1 else int(digest(sorted(ids))[:15], 16) for k, ids in grouped.items()
+    }
+
+
+@dataclass(frozen=True)
+class GraphBankKey:
+    cg_mode: str
+    num_tokens: int
+    num_reqs: int = 0
+    uniform_query_len: int = 1
+    num_ubatches: int = 1
+    has_lora: bool = False
+
+
+@dataclass
+class PoolLease:
+    pool: Any
+    refs: int = 0
+
+
+@dataclass
+class GraphDescriptorLease:
+    graph: Any
+    pool: PoolLease
+    artifact: Any = None
+    refs: int = 0
+
+
+@dataclass
+class Bank:
+    version: str
+    state: State = State.BUILDING
+    descriptors: dict = field(default_factory=dict)
+    borrowed: bool = False
+    aux: list = field(default_factory=list)
+    native_tag: int | None = None
+    manager: Any = None
+    params: Any = None
+    artifact: Any = None
+    captured_digest: str | None = None
+
+    @property
+    def graph_map(self):
+        return graph_identity_map((k, v.graph) for k, v in self.descriptors.items())
+
+
+_LIBC = None
+if sys.platform == "linux":
+    try:
+        import ctypes
+
+        _LIBC = ctypes.CDLL("libc.so.6")
+        _LIBC.malloc_trim.argtypes = [ctypes.c_size_t]
+        _LIBC.malloc_trim.restype = ctypes.c_int
+    except (ImportError, OSError, AttributeError):
+        _LIBC = None
+
+
+def _malloc_trim():
+    """Best-effort return of free glibc arenas to the OS."""
+    if _LIBC is not None:
+        _LIBC.malloc_trim(0)
+
+
+def reclaim_memory(device=None):
+    gc.collect()
+    try:
+        if device is not None:
+            device.empty_cache()
+    finally:
+        _malloc_trim()
+
+
+def reset_graph(graph):
+    """Retire a last-owner UpdatableGraph without resetting shared descriptors."""
+    for attr in ("tasks", "capture_resources", "provider_sizes", "_update_tasks", "workspaces"):
+        resources = getattr(graph, attr, None)
+        if hasattr(resources, "clear"):
+            resources.clear()
+        elif resources is not None:
+            setattr(graph, attr, None)
+    reset = (
+        getattr(getattr(graph, "graph", None), "reset", None)
+        or getattr(graph, "reset", None)
+        or getattr(graph, "release_graphs", None)
+    )
+    if reset:
+        reset()
+    for attr in ("graph", "update_stream", "pool"):
+        if attr in getattr(graph, "__dict__", {}):
+            setattr(graph, attr, None)
+
+
+def pool_key(pool):
+    try:
+        hash(pool)
+    except TypeError:
+        return ("unhashable", id(pool))
+    return pool
+
+
+class GraphBankPool:
+    def __init__(self, baseline, max_banks=3, device=None):
+        if type(max_banks) is not int or max_banks < 2:
+            raise ValueError("max_banks must be >= 2")
+        self.max_banks, self.device = max_banks, device
+        self.baseline = self.active = baseline
+        self.committed_banks, self.staged_banks = {}, {}
+        self.pools, self.graphs = {}, {}
+
+        self.suspended_for_sleep = False
+
+    def adopt_base(self, manager, params, pool, *, captured_digest=None):
+        if not manager.graphs or pool is None or self.committed_banks:
+            raise ConsistencyError("missing or already attached boot graphs")
+        self.begin("boot", self.baseline)
+        bank = self.validate("boot", manager.graphs, pool, manager=manager, params=params)
+        bank.borrowed = True
+        bank.captured_digest = captured_digest
+        self.commit("boot", self.baseline)
+        return bank
+
+    def suspend_all_for_sleep(self):
+        if self.staged_banks or self.suspended_for_sleep:
+            raise ConsistencyError("cannot suspend pending or suspended banks")
+        self.suspended_for_sleep = True
+        for version in sorted(self.committed_banks, key=lambda k: k == self.baseline):
+            self.release_bank(self.committed_banks.pop(version))
+
+    def inventory(self):
+        return {k: b.state.value for k, b in self.committed_banks.items()}
+
+    def begin(self, tx, version):
+        if self.suspended_for_sleep or self.staged_banks or version in self.committed_banks:
+            raise ConsistencyError("busy or already resident")
+        bank = self.staged_banks[tx] = Bank(version)
+        return bank
+
+    def validate(self, tx, graphs, pool, *, share_from=None, manager=None, params=None, artifact=None):
+        bank = self.staged_banks[tx]
+        if bank.state != State.BUILDING or not graphs:
+            raise ConsistencyError("invalid capture")
+        bank.manager, bank.params, bank.artifact = manager, params, artifact
+        shared = self.committed_banks[share_from].descriptors if share_from is not None else {}
+        for key in shared.keys() | graphs.keys():
+            if key in graphs:
+                graph = graphs[key]
+                lease = self.graphs.get((key, id(graph)))
+                if lease is None:
+                    owner = self.pools.setdefault(pool_key(pool), PoolLease(pool))
+                    lease = self.graphs[key, id(graph)] = GraphDescriptorLease(graph, owner, artifact)
+            else:
+                lease = shared[key]
+            bank.descriptors[key] = lease
+            lease.refs += 1
+            lease.pool.refs += 1
+        bank.state = State.VALIDATED
+        return bank
+
+    def select(self, tx, version):
+        bank = self.committed_banks.get(version) or self.staged_banks.get(tx)
+        if (
+            not bank
+            or bank.version != version
+            or bank.state not in (State.ACTIVE, State.PREWARMED, State.VALIDATED)
+        ):
+            raise ConsistencyError("bank not reusable")
+        return bank
+
+    def eviction_candidate(self, version, *, prewarm=False):
+        """Plan against the next active key without touching the committed LRU."""
+        if version in self.committed_banks or len(self.committed_banks) < self.max_banks:
+            return None
+        active = self.active if prewarm else version
+        candidates = [key for key in self.committed_banks if key not in (self.baseline, active)]
+        if not candidates:
+            raise ConsistencyError("no unpinned bank for prewarm", server_untouched=True)
+        # Dict order breaks ties by last commit. Retain full banks over partial ones.
+        return min(
+            candidates,
+            key=lambda k: sum(lease.refs == 1 for lease in self.committed_banks[k].descriptors.values()),
+        )
+
+    def commit(self, tx, version, *, prewarm=False, evict_version=None):
+        bank = self.select(tx, version)
+        if (
+            not prewarm
+            and evict_version is not None
+            and evict_version not in (self.baseline, version)
+            and evict_version in self.committed_banks
+            and self.committed_banks[evict_version].state != State.PREWARMED
+        ):
+            victim = evict_version
+        else:
+            victim = self.eviction_candidate(version, prewarm=prewarm)
+        self.staged_banks.pop(tx, None)
+        if not prewarm:
+            if self.active in self.committed_banks:
+                self.committed_banks[self.active].state = State.VALIDATED
+            bank.state = State.ACTIVE
+            self.active = version
+        elif version not in self.committed_banks:
+            bank.state = State.PREWARMED
+        self.committed_banks.pop(version, None)
+        old = self.committed_banks.pop(victim) if victim is not None else None
+        self.committed_banks[version] = bank
+        if old is not None:
+            old.state = State.RETIRED
+            self.release_bank(old)
+        return victim
+
+    def abort(self, tx, *, preserve_prewarm=False):
+        if tx not in self.staged_banks:
+            return
+        if preserve_prewarm:
+            return self.commit(tx, self.staged_banks[tx].version, prewarm=True)
+        bank = self.staged_banks.pop(tx)
+        bank.state = State.ABORTED
+        self.release_bank(bank)
+
+    def release_bank(self, bank):
+        if self.device:
+            self.device.synchronize()
+        manager = bank.manager
+        if not bank.borrowed and manager is not None and "run_fullgraph" in vars(manager):
+            del manager.run_fullgraph
+        retiring = False
+        for key, lease in bank.descriptors.items():
+            lease.refs -= 1
+            lease.pool.refs -= 1
+            if not lease.refs:
+                self.graphs.pop((key, id(lease.graph)))
+                if not bank.borrowed:
+                    reset_graph(lease.graph)
+            if not lease.pool.refs:
+                self.pools.pop(pool_key(lease.pool.pool))
+                retiring = True
+        bank.descriptors.clear()
+        if not bank.borrowed:
+            for _, _, other in bank.aux:
+                for graph in other.graphs.values():
+                    reset_graph(graph)
+                other.graphs = {}
+                other.pool = other.hidden_states = other.intermediate_tensors = None
+                other.aux_hidden_states = []
+            shared = {
+                id(v)
+                for b in self.committed_banks.values()
+                for v in getattr(b.params, "__dict__", {}).values()
+            }
+            for table in getattr(bank.params, "__dict__", {}).values():
+                if isinstance(table, (dict, list)) and id(table) not in shared:
+                    table.clear()
+            if manager is not None:
+                manager.graphs = {}
+                manager.hidden_states = manager.pool = manager.intermediate_tensors = None
+                manager.aux_hidden_states = []
+        bank.aux.clear()
+        bank.manager = bank.params = bank.artifact = None
+        lease = manager = table = None
+        reclaim_memory(self.device if retiring else None)

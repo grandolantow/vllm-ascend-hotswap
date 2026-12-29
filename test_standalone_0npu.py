@@ -148,8 +148,12 @@ class TestStandalone0NPU(unittest.TestCase):
 
         class _Core:
             async def call_utility_all_async(self, method, *args):
+                if method=="orsi_drain_status":
+                    return [dict(ok=True,dp_rank=0,running=0,waiting=0,unfinished=0,batch_queue=0)]
                 if method == "collective_rpc":
                     rpc_method, _timeout, rpc_args, rpc_kwargs = args
+                    if rpc_method in ("vahs_sleep_preflight","vahs_suspend","vahs_wake_verify"):
+                        return [[True]]
                     return [[getattr(worker, rpc_method)(*rpc_args, **(rpc_kwargs or {}))]]
                 if method == "orsi_hot_sched":
                     before = dict(sched_state)

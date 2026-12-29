@@ -58,38 +58,33 @@ class Tests(unittest.TestCase):
         layers = [Layer() for _ in range(28)]
         act = ModuleType("vllm_ascend.ops.activation")
         act.AscendSiluAndMul = Layer
-        torch = SimpleNamespace(npu=SimpleNamespace(synchronize=lambda: None))
-        env = dict(VA_BUILD=str(self.root), OPEN_RSI_V12_CMD_DIR=str(self.root),
-                   OPEN_RSI_ENGINE_GENERATION="test")
-        with patch.dict(os.environ, env), patch.dict(sys.modules, {"torch": torch, act.__name__: act}), \
-                patch.dict(native.PINNED), patch.dict(native.CALLS):
-            from va_worker import VAWorker
-            worker = VAWorker()
-            worker.rank = 0
-            worker.model_runner = SimpleNamespace(model=SimpleNamespace(modules=lambda: layers))
-            worker.compilation_config = SimpleNamespace(cudagraph_mode="FULL_DECODE_ONLY")
-            x = SimpleNamespace(shape=(2, 37888))
-
-            def capture(retain_accepted=False):
+        from vllm_ascend_hotswap.adapters.native import native_binding
+        from vllm_ascend_hotswap.core.binding import HotBinder, CallCounters
+        symbol="vllm_ascend.ops.activation:AscendSiluAndMul.forward_oot"
+        binder=HotBinder()
+        stats=CallCounters(lambda:True)
+        worker=SimpleNamespace(model=SimpleNamespace(modules=lambda:layers),
+            plan=SimpleNamespace(requires_compiler_invalidation=False),stats=stats,
+            native_verifier=SimpleNamespace(buffers={}),capture_window=True)
+        with patch.dict(sys.modules,{act.__name__:act}):
+            for tag,image in native.manifest(self.root).items():
+                meta=SimpleNamespace(ref=SimpleNamespace(target_symbol=symbol,sha256=image["sha256"]),note={})
+                worker.native_verifier.callable=lambda *_:lambda x,w:tag
+                item=native_binding(worker,meta)
+                self.assertEqual(len(item.instances),28)
+                binder.prepare(tag,[item])
+                binder.activate(tag)
+                stats.capture_call_counts.clear()
                 for _ in range(8):
-                    for layer in layers:
-                        layer._forward_method(x)
-                return True, [], {"recaptured_graphs": 4}
-
-            worker._clear_and_recapture_vllm_graphs = capture
-
-            def rpc(action, **kwargs):
-                return worker.orsi_control(json.dumps(dict(action=action, run_dir=str(self.root),
-                                                            generation="test", **kwargs)))
-            for tag, image in native.manifest(self.root).items():
-                native.PINNED[image["path"]] = SimpleNamespace(run=lambda x, tag=tag: tag)
-                row = rpc("hot_code", variant=tag)
-                self.assertTrue(row["ok"], row)
-                self.assertEqual(row["rebound_custom_op_instances"], 28)
-                self.assertEqual(row["call_counts_after_apply"][verify.KEY], 224)
-                self.assertTrue(all(l._forward_method(x) == tag for l in layers))
-            self.assertTrue(rpc("revert")["ok"])
-            self.assertTrue(all(l._forward_method(x) == "original" for l in layers))
+                    self.assertTrue(all(layer._forward_method(None)==tag for layer in layers))
+                self.assertEqual(stats.capture_call_counts[symbol],224)
+                binder.finish(tag,True)
+                del item
+            for tag in reversed(native.TAGS):
+                binder.prepare("undo",[binder.inverse(tag)])
+                binder.activate("undo")
+                binder.finish("undo",True)
+            self.assertTrue(all(layer._forward_method(None)=="original" for layer in layers))
 
 
 if __name__ == "__main__":

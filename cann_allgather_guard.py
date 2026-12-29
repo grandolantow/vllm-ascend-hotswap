@@ -19,6 +19,7 @@ def _patch_base_device_comm_module(mod: Any) -> None:
     if not callable(orig_all_gather):
         return
 
+    cls._vahs_originals={k:vars(cls).get(k) for k in ("all_gather","reduce_scatter","reduce_scatterv")}
     def _safe_all_gather(self, input_, dim: int = -1):
         import torch
         import torch.distributed as dist
@@ -161,3 +162,12 @@ def install():
         _patch_base_device_comm_module(sys.modules[_TARGET])
     else:
         sys.meta_path.insert(0, _Guard())
+
+def uninstall():
+    sys.meta_path[:]=[f for f in sys.meta_path if not isinstance(f,_Guard)]
+    cls=getattr(sys.modules.get(_TARGET),"DeviceCommunicatorBase",None)
+    if hasattr(cls,"_vahs_originals"):
+        for k,v in cls._vahs_originals.items():
+            if v is not None:setattr(cls,k,v)
+            elif k in vars(cls):delattr(cls,k)
+        del cls._vahs_originals,cls._orsi_npu_ag_patched

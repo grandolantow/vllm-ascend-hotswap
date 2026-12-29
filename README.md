@@ -1,3 +1,46 @@
+# vLLM-Ascend Hot-Swap v2
+
+Python 3.11+ 适用。核心事务、引用扫描、图生命周期和验收计算只依赖标准库。运行时适配器由所在的 vLLM-Ascend 环境提供引擎依赖。以下命令从仓库根目录执行。
+
+## 0-NPU 验收
+
+在已有 FastAPI 和 Ruff 的环境直接执行下列命令。新环境可先运行 `python3 -m pip install -e '.[test]'`。未安装 vLLM 时，控制面测试使用临时引擎模块和真实 FastAPI 应用。
+
+```bash
+python3 -m unittest discover -s tests -v
+python3 test_standalone_0npu.py && python3 test_control_plane_0npu.py
+python3 va_ascendc_hotswap/test_0npu.py
+ruff check vllm_ascend_hotswap tests
+```
+
+`tests/test_v2.py` 中的 `Transactions` 用模拟设备执行真实控制器和 worker，覆盖默认捕图、无标记重捕、预热、撤销、DP 故障和 HTTP 控制路径。它无法证明设备性能或实际融合。用 `core.cold_verify.check_zero_tax` 分别核验每种工作负载的原生 A/A、未挂载、提交后和回滚后数据。三阶段都需要相同工作负载、256 个贪心 token、kernel 计数和 trace 摘要。W8A8 还需要 QT01 的 KL 和 mismatch 数据。
+
+## 在已获授权的设备上接入
+
+1. 仅使用当前租约中的卡。将 `ASCEND_RT_VISIBLE_DEVICES` 设为明确的物理卡列表。可另设 `VAHS_ALLOWED_DEVICES` 限制范围。单机需要 DP × TP 张卡和 `FULL_DECODE_ONLY` 图。
+2. 从源码运行时设置 `PYTHONPATH="$PWD:$PYTHONPATH"` 和 `OPEN_RSI_SPIKE_ENABLE_SCHED_HOOK=1`，让 EngineCore 在子进程中安装排空、缓存和内存回收 RPC。包不会全局安装 `sitecustomize.py`，未显式启用时该文件不操作引擎。
+3. 设置 `OPEN_RSI_CONTROL_TOKEN`、`OPEN_RSI_ENGINE_GENERATION` 和私有可写目录 `OPEN_RSI_V12_CMD_DIR`。每个独立服务用单独目录。故障恢复时保留原目录中的 `vahs.sqlite`。使用单个 HTTP 前端，启动 `python3 -m orsi_vllm_entrypoint --host 127.0.0.1 --worker-extension-cls orsi_vllm_worker.RSIWorkerExtension` 并追加该模型的参数。仅向可信操作员开放，控制面可以执行 Python 和原生代码。
+4. 向 `/orsi/control` POST JSON，使用 `Authorization: Bearer <token>`。先用 `tx_inspect` 查看各 rank，再用 `tx_plan` 检查 `intent`。执行 `tx_apply` 时提供 `intent`、`probes` 和 `restore_probes`。后两者分别对应目标版本和事务开始时的版本。`tx_rollback` 也要求这两组探针。每个探针包含 `id`、`prompts`、`max_tokens` 和 `expected_digest`。用独立冷启动的逐请求 token ID 二维数组调用 `vllm_ascend_hotswap.core.types.digest` 生成预期摘要，探针须覆盖受影响的所有桶，每桶至少两次 replay。
+5. 发生不确定投递时查 `tx_status`。保留围栏，重新创建符合账本已决版本的整组 worker，再用 `tx_confirm_restart` 和独立探针核验新进程身份与版本。不能通过清空账本来恢复旧服务。
+
+默认 Plan A 直接服务已验收的图。Python 标量标记可能增加一次 kernel 下发。若要求图内无标记，在 `intent` 中设 `recapture_clean_graph=true`。Plan B 在同一暂停窗口先销毁验证图再重捕，要求单个现存图池、新目标和两次输出一致。它提供间接的执行证据。对不受支持的绑定、布局或编译证据，事务会拒绝或要求冷重启。L3 整体睡眠要求已回到 Base、level 1 和 ND 权重。L4 的代际切换需要接入实际的 TurboCaMem 后端。
+
+## AscendC 单卡示例
+
+在已获得单卡租约、已加载 CANN 环境、设好 `PYTHONPATH` 及 `ASCEND_RT_VISIBLE_DEVICES` 后执行。若本地版本文件不可用，将 `VAHS_CANN_VERSION` 设为实际的 CANN 主次版本。使用私有的、允许加载动态库的构建目录。
+
+```bash
+bash va_ascendc_hotswap/build.sh "$BUILD_DIR"
+python3 va_ascendc_hotswap/native.py "$BUILD_DIR"
+# 先将独立冷启动探针写入 $BUILD_DIR/cold_probes.json
+python3 va_ascendc_hotswap/verify.py "$BUILD_DIR" --model-path "$MODEL_PATH"
+```
+
+探针文件是以 `Base`、`v1_exact`、`v2_causal_scale`、`v3_retiled_exact` 为键的 JSON 对象。每个值是一组上述探针，覆盖示例的 1、2、4、8 桶。构建会生成 `manifest.json` 和每个哈希目录下的只读共享库。示例从 `micro.json` 读取微测结果并输出 `track_a.json`。动态宽度需要满足相应 TILE 的整除约束。
+
+<details>
+<summary>v1 历史实验和旧脚本（其中的真机数字与命令仅适用于当时版本）</summary>
+
 # vLLM-Ascend Hot-Swap (Python / Triton / CaMem + Native AscendC `.so`)
 
 Zero-invasion hot-swap toolkit for `vllm-ascend` (V2 Model Runner) on Ascend NPUs (verified on Ascend 950DT / CANN 9.2–9.3, zero modification to upstream `vllm` / `vllm-ascend` source trees, zero Megakernel dependency).
@@ -117,3 +160,5 @@ python3 va_ascendc_hotswap/verify.py "$BUILD_DIR" \
   --model-path /path/to/model \
   --port 31888
 ```
+
+</details>

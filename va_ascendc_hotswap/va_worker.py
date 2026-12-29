@@ -13,20 +13,8 @@ class VAWorker(RSIWorkerExtension):
     def orsi_control(self, serialized):
         req = json.loads(serialized)
         action = req["action"]
-        if action in ("hot_code", "revert"):
-            # Validate generation through the original worker before loading any image.
-            super().orsi_control(json.dumps(dict(req, action="get_stats")))
-            torch.npu.synchronize()
-            if action == "hot_code":
-                image = native.manifest(os.environ["VA_BUILD"])[req["variant"]]
-                native.load(image)
-                req["modules"] = [dict(module_name="vllm_ascend.ops.activation", new_source=(
-                    "class AscendSiluAndMul:\n"
-                    "    def forward_oot(self, x):\n"
-                    "        import native\n"
-                    f"        return native.forward({image['path']!r}, x)\n"))]
-                req["recapture_decode_graph"] = True
-            native.CALLS.clear()
+        # Graph edits enter the controller through tx_apply. No worker-side
+        # dlopen or generation changes are allowed on the legacy JSON path.
         row = super().orsi_control(json.dumps(req))
         if action == "get_stats":
             runner = self.model_runner
@@ -40,6 +28,6 @@ class VAWorker(RSIWorkerExtension):
             row.update(parameter_count=count, weight_buffers_sha256=h.hexdigest(),
                        hbm_allocated_mb=torch.npu.memory_allocated()/2**20,
                        device_used_mb=(total-free)/2**20, calls_by_rows=dict(native.CALLS),
-                       pinned=list(native.PINNED), TASK_QUEUE_ENABLE=os.getenv("TASK_QUEUE_ENABLE"),
+                       pinned=list(self._hybridrsi.native_verifier.pinned) if hasattr(self,"_hybridrsi") else [], TASK_QUEUE_ENABLE=os.getenv("TASK_QUEUE_ENABLE"),
                        libmega_loaded="libmega.so" in Path("/proc/self/maps").read_text())
         return row

@@ -1,0 +1,437 @@
+"""Shared rank-side state machine for local and RPC transports. No engine imports."""
+
+from dataclasses import replace
+from time import monotonic_ns, time_ns
+from uuid import uuid4
+
+from ..core.binding import CallCounters, HotBinder, compile_slot
+from ..core.graph_bank import GraphBankPool
+from ..core.protocol import CommandFence
+from ..core.tiering import plan_patch
+from ..core.types import (
+    ConsistencyError,
+    CompiledOpBypassError,
+    FencedError,
+    MemorySnapshot,
+    PauseReceipt,
+    RankReceipt,
+    RankWitness,
+    WitnessReport,
+    RecoveryRequired,
+    digest,
+    parse_intent,
+    strict_rpc_ok,
+)
+from ..core.witness import parity
+
+
+# Failures of pure staging are negative votes. Transport, device and fencing
+# failures still take the recovery path.
+_PREPARE_ERRORS = (
+    ConsistencyError,
+    ValueError,
+    SyntaxError,
+    NameError,
+    ImportError,
+    TypeError,
+    KeyError,
+    AttributeError,
+)
+
+
+class Worker:
+    """Engine hooks operate only inside the admission fence. A vote cannot install code."""
+
+    def __init__(self, caps, incarnation, logical, ranks, device=None, epoch=0):
+        self.caps, self.identity, self.logical = caps, incarnation, logical
+        self.fence = CommandFence(ranks, epoch)
+        self.banks = GraphBankPool(logical.version, caps.max_banks, device)
+        self.bank = self.compiler = self.strategy = self.target = self._active_tx_id = None
+        self.buckets = ()
+        self.binder, self.stats = HotBinder(), CallCounters()
+        self.replays = self.python_calls = self.materializations = 0
+        self.evicted = None
+        self.shadow = None
+        self.plan = None
+        self.runtime_history = {}
+        self.fault = None
+        self.history = []
+        self.dispatch = []
+
+    def memory(self):
+        return MemorySnapshot()
+
+    def markers(self):
+        return {}
+
+    def snapshot(self, *, include_memory=False):
+        stats = self.stats
+        return RankWitness(
+            self.identity.rank,
+            self.identity.dp_rank,
+            self.logical.version,
+            self._active_tx_id,
+            self.identity,
+            self.logical,
+            dict(stats.capture_call_counts),
+            dict(stats.infer_call_counts),
+            dict(stats.eager_call_counts),
+            stats.stream_state_unknown,
+            self.markers(),
+            self.replays,
+            self.python_calls,
+            self.compiler.dynamo_graph_breaks_delta if self.compiler else 0,
+            int(self.bank is not None),
+            self.banks.inventory(),
+            self.bank.graph_map if self.bank else {},
+            self.compiler,
+            self.memory() if include_memory else MemorySnapshot(),
+            dynamo_unique_graphs_delta=self.compiler.dynamo_unique_graphs_delta if self.compiler else 0,
+        )
+
+    def receipt(self, env, op, *, cpu_only=False, **kw):
+        stage = self.banks.staged_banks.get(env.tx_id)
+        if op == "materialize" and stage:
+            kw["capture_profile_ms"] = getattr(self, "capture_profile_ms", {})
+        if op == "materialize" and self.plan and self.plan.requires_compiler_invalidation:
+            hook = getattr(self, "hook", None)
+            kw.update(
+                invalidate_ms=getattr(hook, "invalidate_ms", 0.0),
+                recompile_ms=getattr(hook, "recompile_ms", 0.0),
+            )
+        return RankReceipt(
+            self.identity.rank,
+            self.identity.dp_rank,
+            op,
+            env.tx_id,
+            env.controller_term,
+            self.logical.version,
+            self._active_tx_id,
+            self.target,
+            self.identity,
+            self.logical,
+            self.strategy,
+            self.buckets,
+            self.banks.inventory(),
+            stage.state.value if stage else None,
+            self.evicted,
+            self.bank.graph_map if self.bank else {},
+            self.compiler,
+            self.memory() if op == "memory" and not cpu_only else MemorySnapshot(),
+            self.caps,
+            **kw,
+        )
+
+    def prepare(self, env, base, manifest, plan, *, shadow=False):
+        if self._active_tx_id:
+            raise ConsistencyError("transaction_already_pending", server_untouched=True)
+        intent = parse_intent(manifest["intent"])
+        rollback_of = manifest.get("rollback_of") if manifest["kind"] == "rollback" else None
+        if (
+            intent.base_version != base
+            or base != self.logical.version
+            or manifest["version"] != env.manifest_digest
+            or (
+                manifest["kind"] != "rollback"
+                and digest({"intent": manifest["intent"], "slots": manifest["slots"]})
+                != env.manifest_digest
+            )
+            or plan != plan_patch(intent, self.caps, rollback_of=rollback_of)
+        ):
+            raise ConsistencyError("worker tier floor or manifest mismatch", server_untouched=True)
+        if manifest["kind"] == "rollback":
+            restore = manifest.get("restore")
+            if (
+                not rollback_of
+                or rollback_of["intent"]["base_version"] != env.manifest_digest
+                or restore is None
+                or (digest(restore) if restore else self.banks.baseline) != env.manifest_digest
+            ):
+                raise ConsistencyError("rollback manifest mismatch", server_untouched=True)
+        if manifest["kind"] == "prewarm":
+            self.banks.eviction_candidate(env.manifest_digest, prewarm=True)
+        self.native_meta = ()
+        if intent.native_artifacts:
+            if (
+                len(intent.native_artifacts) != 1
+                or intent.modules
+                or not getattr(self, "native_verifier", None)
+            ):
+                raise ConsistencyError(
+                    "requires one isolated native target", server_untouched=True, needs_cold_restart=True
+                )
+            self.native_meta = tuple(
+                self.native_verifier.verify_static(r) for r in intent.native_artifacts
+            )
+        if not shadow and plan.recapture_decode_graph and hasattr(self, "attach_baseline_if_needed"):
+            self.attach_baseline_if_needed()
+        self.old = self.logical, self.identity, self.bank, self.compiler
+        self.plan, self.intent, self.manifest = plan, intent, manifest
+        self.target, self._active_tx_id = env.manifest_digest, env.tx_id
+        self.strategy = {1: "hot_fast", 2: "recapture", 3: "runtime_reconfig", 4: "generation_swap"}[
+            plan.effective_tier
+        ]
+        if plan.requires_compiler_invalidation and self.target not in self.banks.committed_banks:
+            self.strategy = "recompile_and_recapture"
+        elif plan.recapture_decode_graph and self.target in self.banks.committed_banks:
+            self.strategy = "reuse"
+        self.buckets = () if self.strategy == "reuse" else plan.affected_buckets or ()
+        self.evicted = None
+        self.activated = self.built = False
+        if shadow:
+            # Compile only. Never exec module initializers, builders or touch device telemetry.
+            for source in intent.slots.values():
+                compile_slot(source)
+            for module in intent.modules:
+                compile(module.new_source, module.rel_path, "exec", dont_inherit=True)
+        else:
+            try:
+                self.stage()
+            except BaseException:
+                # Staging may fail before adapter rollback state even exists.
+                # It owns no live mutation, only a possible unactivated binder.
+                if self.binder._active_tx_id == env.tx_id:
+                    self.binder.finish(env.tx_id, False)
+                self.old = self.target = self._active_tx_id = None
+                raise
+        return self.receipt(env, "prepare", cpu_only=shadow)
+
+    def command(
+        self,
+        env,
+        op,
+        base=None,
+        manifest=None,
+        plan=None,
+        *,
+        replace_workers=False,
+        preserve_prewarm=False,
+        flush_after=False,
+    ):
+        was_paused = self.fence.paused == env.tx_id
+        if op == "resume" and self._active_tx_id:
+            raise FencedError("uncommitted transaction")
+        self.fence.check(env, op, replace=replace_workers)
+        self.history = (self.history + [op])[-64:]
+        if op == "shadow_prepare":
+            import copy
+
+            if self.shadow or self._active_tx_id or plan.effective_tier > 2:
+                raise ConsistencyError("transaction_already_pending")
+            try:
+                vote = copy.copy(self).prepare(env, base, manifest, plan, shadow=True)
+            except _PREPARE_ERRORS as exc:
+                return self.receipt(
+                    env,
+                    "prepare",
+                    cpu_only=True,
+                    error=str(exc),
+                    needs_cold_restart=getattr(exc, "needs_cold_restart", False),
+                )
+            self.shadow = env, base, manifest, plan, vote
+            return vote
+        if op == "pause":
+            self.drain()
+            return True
+        if op == "resume":
+            if self.shadow and self.shadow[0].tx_id == env.tx_id:
+                self.shadow = None
+            if was_paused:
+                self.release()
+            return True
+        if op in ("arm", "post_apply", "active", "restored", "restart"):
+            snapshot = self.snapshot()
+            if op == "active" and flush_after:
+                self.flush()
+            return snapshot
+        if op == "inspect":
+            return self.receipt(env, op)
+        if self.shadow and op in ("seal_shadow", "materialize", "abort"):
+            shadow_env, head, body, planned, vote = self.shadow
+            if env.tx_id != shadow_env.tx_id:
+                raise FencedError("shadow owner changed")
+            self.shadow = None
+            if op != "abort":
+                if self.logical.version != head or self.banks.inventory() != vote.resident_banks:
+                    return self.receipt(env, "materialize", error="shadow CAS failed")
+                try:
+                    self.prepare(env, head, body, planned)
+                except _PREPARE_ERRORS as exc:
+                    return self.receipt(
+                        env,
+                        "materialize",
+                        error=str(exc),
+                        needs_cold_restart=getattr(exc, "needs_cold_restart", False),
+                    )
+                if op == "seal_shadow":
+                    return self.receipt(env, "materialize")
+        if op == self.fault:
+            self.fault = None
+            return self.receipt(env, op, error="injected " + op)
+        if op == "prepare":
+            try:
+                return self.prepare(env, base, manifest, plan)
+            except _PREPARE_ERRORS as exc:
+                return self.receipt(
+                    env, op, error=str(exc), needs_cold_restart=getattr(exc, "needs_cold_restart", False)
+                )
+        if op == "abort" and not self._active_tx_id:
+            return self.receipt(env, op)
+        if (
+            self._active_tx_id != env.tx_id
+            or self.target != env.manifest_digest
+            or base != self.old[0].version
+        ):
+            raise FencedError("wrong transaction")
+        if op == "clean":
+            if not self.activated or not self.plan.recapture_clean_graph or self.clean:
+                raise FencedError("unexpected clean stage")
+            try:
+                self.recapture_clean()
+            except ConsistencyError as exc:
+                return self.receipt(env, op, error=str(exc), server_untouched=False)
+            except Exception as exc:
+                raise RecoveryRequired("clean recapture interrupted") from exc
+        elif op == "materialize":
+            if self.built or manifest != self.manifest or self.plan != plan:
+                raise FencedError("materialize without matching vote")
+            self.materializations += 1
+            try:
+                self.build()
+                self.built = True
+            except Exception as exc:
+                from ..core.types import BankState
+
+                if isinstance(exc, ConsistencyError) and (
+                    exc.server_untouched
+                    or env.tx_id not in self.banks.staged_banks
+                    or (
+                        isinstance(exc, CompiledOpBypassError)
+                        and self.banks.staged_banks[env.tx_id].state == BankState.VALIDATED
+                    )
+                ):
+                    return self.receipt(
+                        env,
+                        op,
+                        error=str(exc),
+                        server_untouched=False,
+                        needs_cold_restart=exc.needs_cold_restart,
+                    )
+                if env.tx_id in self.banks.staged_banks:
+                    self.banks.staged_banks[env.tx_id].state = BankState.POISONED
+                return self.receipt(env, op, error=str(exc), fatal=True, server_untouched=False)
+        elif op == "activate":
+            if self.activated or not self.built:
+                raise FencedError("unprepared activation")
+            self.activated = True
+            try:
+                if self.plan.recapture_decode_graph:
+                    self.bank = self.banks.select(env.tx_id, self.target)
+                self.install()
+                self.logical = replace(self.logical, version=self.target, manifest_digest=self.target)
+                self.flush()
+                if getattr(self, "fuse_witness", False):
+                    return self.receipt(
+                        env, op, server_untouched=False, post_apply_witness=self.snapshot()
+                    )
+            except ConsistencyError as exc:
+                return self.receipt(env, op, error=str(exc), server_untouched=False)
+        elif op in ("abort", "commit"):
+            commit = op == "commit"
+            if commit and not self.activated:
+                raise RecoveryRequired("commit before activation")
+            if preserve_prewarm and (self.manifest["kind"] != "prewarm" or not self.built):
+                raise RecoveryRequired("invalid prewarm promotion")
+            if hasattr(self, "strip"):
+                self.strip()
+            if self.binder._active_tx_id:
+                self.binder.finish(env.tx_id, commit, self.target)
+            if not commit:
+                self.logical, self.identity, self.bank, self.compiler = self.old
+                self.restore()
+                self.flush()
+                self.evicted = self.banks.abort(env.tx_id, preserve_prewarm=preserve_prewarm)
+            elif self.plan.recapture_decode_graph:
+                evict = (
+                    self.intent.base_version
+                    if self.plan.rollback and self.caps.evict_on_rollback
+                    else None
+                )
+                self.evicted = self.banks.commit(env.tx_id, self.target, evict_version=evict)
+            self.finish(commit)
+            self.old = self.target = self._active_tx_id = None
+            if hasattr(self, "assert_post_tx_clean"):
+                self.assert_post_tx_clean()
+        else:
+            raise ValueError(op)
+        return self.receipt(env, op, server_untouched=op == "materialize")
+
+    def drain(self):
+        pass
+
+    def release(self):
+        pass
+
+    def flush(self):
+        pass
+
+    def finish(self, commit):
+        pass
+
+
+class SerialAdapter:
+    """One exclusive synchronous owner. RPC utilities require positive acks from every worker."""
+
+    @property
+    def ranks(self):
+        return self._ranks
+
+    def _acks(self, results):
+        if len(results) != len(self.ranks) or not all(map(strict_rpc_ok, results)):
+            raise RecoveryRequired("negative or missing worker acknowledgement")
+
+    async def pause(self, envelope, *, drain_timeout_s=30.0):
+        start = monotonic_ns()
+        self._acks(self.rpc(envelope, "pause"))
+        return PauseReceipt(envelope.tx_id, uuid4().hex, 0, 0, 0, start, (monotonic_ns() - start) / 1e6)
+
+    async def resume(self, envelope):
+        self._acks(self.rpc(envelope, "resume"))
+
+    async def shadow_prepare(self, envelope, base_version, target_manifest, plan):
+        return self.rpc(envelope, "shadow_prepare", base_version, target_manifest, plan)
+
+    async def prepare(self, envelope, base_version, target_manifest, plan):
+        return self.rpc(envelope, "prepare", base_version, target_manifest, plan)
+
+    async def seal_shadow(self, envelope, base_version):
+        # Unanimous paused staging before any rank enters collective capture.
+        return self.rpc(envelope, "seal_shadow", base_version)
+
+    async def materialize(self, envelope, base_version, target_manifest, plan):
+        return self.rpc(envelope, "materialize", base_version, target_manifest, plan)
+
+    async def transition(
+        self, envelope, op, base_version, target_version=None, *, replace=False, preserve_prewarm=False
+    ):
+        if op in ("activate", "commit") and target_version != envelope.manifest_digest:
+            raise FencedError("wrong target")
+        return self.rpc(
+            envelope, op, base_version, replace_workers=replace, preserve_prewarm=preserve_prewarm
+        )
+
+    async def witness(self, envelope, stage, expected_version, plan, *, probes=()):
+        outcomes = ()
+        if stage in ("active", "restored", "restart"):
+            outcomes = tuple(self.probe(stage, probes))
+        ranks = self.rpc(envelope, stage)
+        return WitnessReport(
+            envelope.tx_id,
+            stage,
+            expected_version,
+            plan.effective_tier,
+            time_ns(),
+            tuple(ranks),
+            outcomes,
+            restore_accuracy_passed=stage == "restored" and parity(outcomes),
+        )

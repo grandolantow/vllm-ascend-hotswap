@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-ascend-hotswap"
+version = "2.0.0"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["fastapi", "ruff"]
+
+[project.scripts]
+vahs = "vllm_ascend_hotswap.cli:main"
+
+[tool.setuptools]
+py-modules = ["orsi_vllm_worker", "orsi_vllm_entrypoint", "turbo_camem", "cann_allgather_guard", "hot_hook_utils"]
+
+[tool.setuptools.packages.find]
+include = ["vllm_ascend_hotswap*"]
+
+[tool.ruff]
+line-length = 106
