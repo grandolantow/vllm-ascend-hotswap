@@ -23,6 +23,8 @@ else:
     import test_native as native
 
 from vllm_ascend_hotswap.adapters.artifact_store import ArtifactStore
+from vllm_ascend_hotswap.adapters.compiler import _analyze_fx_graph
+from vllm_ascend_hotswap.adapters.fingerprint import region
 from vllm_ascend_hotswap.adapters.native_build import publish
 from vllm_ascend_hotswap.adapters.shadow_compiler import ShadowJobs, compile_shadow, preflight
 from vllm_ascend_hotswap.adapters.shadow_worker import needs_context
@@ -33,7 +35,7 @@ from vllm_ascend_hotswap.core import (
     ModulePatch,
     NativeArtifactRef,
 )
-from vllm_ascend_hotswap.core.types import CompilerWitness, FencedError, digest
+from vllm_ascend_hotswap.core.types import CompiledOpBypassError, CompilerWitness, FencedError, digest
 from vllm_ascend_hotswap.core.witness import valid_aot
 
 
@@ -332,8 +334,6 @@ class Trials(unittest.IsolatedAsyncioTestCase):
             await self.tx.abort(t)
 
     async def test_shadow_aot_live(self):
-        from vllm_ascend_hotswap.adapters.fingerprint import region
-
         wave1.Transactions.compiled(self)
         f = self.f
         self.wrapper.forward = lambda: None
@@ -522,6 +522,142 @@ class Trials(unittest.IsolatedAsyncioTestCase):
 
 FX = dict(nodes={"0": [["op"]]}, regions={"0": "graph"}, matches={}, slots=[], slot_regions={})
 SPEC = dict(identity={"clean_flag": False}, aot=True, clean_pair=False, w8a8=False)
+
+
+class ShadowFinalization(unittest.TestCase):
+    def setUp(self):
+        fixture = wave1.Transactions()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.compiled()
+        self.hook = fixture.worker.hook
+        self.addCleanup(lambda: self.hook.build_cache.owner.cleanup())
+        self.wrapper = fixture.wrapper
+        self.wrapper.forward = lambda: None
+        self.wrapper.vllm_config = fixture.f.cfg
+        self.counter = fixture.counter
+        self.runner = fixture.f.runner
+        self.lower = Mock(return_value=Mock())
+        lower = self.lower
+
+        class Backend:
+            def __call__(self, graph, inputs):
+                return lower(graph, inputs)
+
+        self.backend = Backend()
+        self.enterContext(
+            patch.dict(
+                sys.modules,
+                {
+                    "vllm.compilation.backends": NS(VllmBackend=Backend),
+                    "vllm.compilation.decorators": NS(maybe_use_cudagraph_partition_wrapper=nullcontext),
+                },
+            )
+        )
+        self.graph = NS(graph=NS(nodes=[NS(op="call_function", target="add", args=(1,), kwargs={})]))
+        trace = []
+        fingerprint, matches = _analyze_fx_graph(self.graph, trace=trace)
+        regions = {"0": region("fx_ir", "0", fingerprint)}
+        payload = b"sealed"
+        self.manifest = dict(
+            expected_load_units=1,
+            clean_flag=False,
+            compilation_mode="3",
+            artifact_sha256=hashlib.sha256(payload).hexdigest(),
+            canonical_fx_digest=digest(regions),
+            fx=dict(FX, nodes={"0": trace}, regions=regions, matches=matches),
+        )
+        self.sealed = self.manifest, payload
+        self.unit = Mock()
+        self.compiled = self.unit._artifacts.compiled_fn
+        self.compiled.graph_module = self.graph
+        self.compiled.finalize_loading.side_effect = self.finalize
+        fixture.f.torch.compiler = NS(load_compiled_function=Mock(return_value=self.unit))
+        self.runner._dummy_run.side_effect = lambda n: self.wrapper.aot_compiled_fn(self.wrapper)
+
+    def finalize(self, config):
+        self.compiled.optimized_call = self.backend(self.compiled.graph_module, [])
+
+    def load(self):
+        return self.hook.invalidate_regions(["candidate"], [], sealed=self.sealed)
+
+    def reject(self):
+        with self.assertRaisesRegex(CompiledOpBypassError, "AOT_TIER2_STALE_RELOAD"):
+            self.load()
+        self.assertIsNone(self.hook._loading_thread)
+        self.assertFalse(hasattr(self.hook.observe._finalizing, "verify"))
+
+    def test_verified_lowering_preserves_sealed_evidence(self):
+        result = self.load()
+        self.addCleanup(self.hook.restore)
+        self.lower.assert_called_once_with(self.graph, [])
+        self.assertIs(self.compiled.optimized_call, self.lower.return_value)
+        self.assertEqual(self.hook.assert_no_aot_bypass(), 1)
+        self.assertEqual(result["verified_shadow_aot_loaded_delta"], 1)
+        self.assertEqual(self.hook.observe.live_calls, 0)
+        self.assertEqual(self.hook.observe.regions, self.manifest["fx"]["regions"])
+        ok, witness = self.hook.verify_recompiled({"0": region("fx_ir", "0", "a" * 64)})
+        self.assertTrue(ok)
+        self.assertEqual(witness.verified_shadow_aot_loaded_delta, 1)
+        self.assertEqual(witness.backend_compilations_delta, 0)
+        self.assertEqual(witness.unattributed_aot_loaded_delta, 0)
+        self.assertIs(self.wrapper.aot_compiled_fn, self.unit)
+        # The same graph is unauthorized after the finalization scope.
+        self.backend(self.graph, [])
+        with self.assertRaisesRegex(CompiledOpBypassError, "AOT_TIER2_STALE_RELOAD"):
+            self.hook.assert_no_aot_bypass()
+
+    def test_tampered_graph_never_reaches_backend(self):
+        self.graph.graph.nodes[0].args = (2,)
+        self.reject()
+        self.lower.assert_not_called()
+
+    def test_incomplete_lowering_rejected(self):
+        regions = self.manifest["fx"]["regions"]
+        regions["1"] = dict(regions["0"], region_key="1")
+        self.manifest["canonical_fx_digest"] = digest(regions)
+        self.reject()
+
+    def test_extra_lowering_rejected(self):
+        self.compiled.finalize_loading.side_effect = lambda cfg: (self.finalize(cfg), self.finalize(cfg))
+        self.reject()
+        self.lower.assert_called_once()
+
+    def test_dummy_run_is_not_authorized(self):
+        def dummy(n):
+            self.wrapper.aot_compiled_fn(self.wrapper)
+            self.backend(self.graph, [])
+
+        self.runner._dummy_run.side_effect = dummy
+        self.reject()
+        self.assertEqual(self.hook.observe.live_calls, 1)
+
+    def test_other_thread_is_not_authorized(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def finalize(cfg):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(self.finalize, cfg).result()
+
+        self.compiled.finalize_loading.side_effect = finalize
+        self.reject()
+        self.assertEqual(self.hook.observe.live_calls, 1)
+
+    def test_finalizer_cannot_change_load_or_dynamo_counters_or_wrapper_policy(self):
+        for change in (
+            lambda: self.hook.counters.update(stats={"unique_graphs": 1}),
+            lambda: setattr(self.counter, "num_aot_artifacts_loaded", 1),
+            lambda: setattr(self.wrapper, "_allow_aot_compile", True),
+            lambda: setattr(self.wrapper, "was_aot_compile_fn_loaded_from_disk", True),
+            lambda: setattr(self.wrapper, "aot_compiled_fn", self.unit),
+        ):
+
+            def finalize(cfg):
+                self.finalize(cfg)
+                change()
+
+            self.compiled.finalize_loading.side_effect = finalize
+            self.reject()
 
 
 class Builds(unittest.TestCase):

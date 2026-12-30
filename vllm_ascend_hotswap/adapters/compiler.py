@@ -18,7 +18,8 @@ from ..core.types import (
 )
 from functools import partial
 from itertools import chain
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from threading import local
 from time import monotonic_ns
 from pathlib import Path
 import gc
@@ -264,6 +265,17 @@ def _boot_region(module, i):
     return region("boot_aot" if has_aot else "boot_bytecode", i, digest(parts))
 
 
+def _fx_region(graph, key, *, trace=None, slots=None):
+    implementations = []
+    fingerprint, matches = _analyze_fx_graph(
+        graph, trace=trace, slots=slots, implementations=implementations
+    )
+    record = region("fx_ir", key, fingerprint)
+    if implementations:
+        record["implementation_sha256"] = digest(implementations)
+    return record, matches
+
+
 class ScopedVllmBackendObserver:
     def __init__(self, runner):
         self.runner = runner
@@ -272,6 +284,37 @@ class ScopedVllmBackendObserver:
         self.nodes, self.slots = {}, []
         self.slot_regions = {}
         self.live_calls = 0
+        self._finalizing = local()
+
+    @contextmanager
+    def shadow_finalize(self, expected_regions):
+        """Only this thread may lower the sealed FX regions, once and in order."""
+        if hasattr(self._finalizing, "verify"):
+            raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
+        observed = {}
+
+        def verify(graph):
+            key = str(len(observed))
+            # Reserve the call even if the loader catches a verification failure.
+            observed[key] = None
+            if key not in expected_regions:
+                raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
+            try:
+                record, _ = _fx_region(graph, key)
+            except (ConsistencyError, AttributeError, LookupError, TypeError, ValueError) as exc:
+                raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD") from exc
+            if record != expected_regions[key]:
+                raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
+            observed[key] = record
+
+        self._finalizing.verify = verify
+        try:
+            yield
+            # Fully packaged artifacts need no backend call. A lowering must be complete.
+            if observed and observed != expected_regions:
+                raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
+        finally:
+            del self._finalizing.verify
 
     def restore(self, regions, matches, nodes=None, slots=()):
         self.nodes, self.slots = nodes or {}, list(slots)
@@ -290,18 +333,20 @@ class ScopedVllmBackendObserver:
         self.live_calls = 0
 
         def traced(backend, graph, *args, **kw):
+            verify = getattr(self._finalizing, "verify", None)
+            if verify is not None:
+                verify(graph)
+                return original(backend, graph, *args, **kw)
+
             self.live_calls += 1
             key = str(len(self.regions))
             first_slot = len(self.slots)
-            implementations = []
-            fingerprint, matches = _analyze_fx_graph(
-                graph, trace=self.nodes.setdefault(key, []), slots=self.slots, implementations=implementations
+            record, matches = _fx_region(
+                graph, key, trace=self.nodes.setdefault(key, []), slots=self.slots
             )
             for slot in self.slots[first_slot:]:
                 self.slot_regions.setdefault(slot, set()).add(key)
-            self.regions[key] = region("fx_ir", key, fingerprint)
-            if implementations:
-                self.regions[key]["implementation_sha256"] = digest(implementations)
+            self.regions[key] = record
             self.matches.update(matches)
             return original(backend, graph, *args, **kw)
 
@@ -921,11 +966,14 @@ class NativeCompilerCacheHook:
                         self.authorized = load(io.BytesIO(payload), f_globals=wrapper.forward.__globals__)
                         if hasattr(self.authorized, "disable_guard_check"):
                             self.authorized.disable_guard_check()
-                        with maybe_use_cudagraph_partition_wrapper(wrapper.vllm_config):
+                        with (
+                            maybe_use_cudagraph_partition_wrapper(wrapper.vllm_config),
+                            self.observe.shadow_finalize(fx["regions"]),
+                        ):
                             self.authorized._artifacts.compiled_fn.finalize_loading(wrapper.vllm_config)
                     finally:
                         self._loading_thread = None
-                    if not callable(self.authorized):
+                    if not callable(self.authorized) or wrapper.aot_compiled_fn is not None:
                         raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
                     self.expected_units = manifest["expected_load_units"]
                     self.shadow_hits += 1
