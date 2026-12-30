@@ -151,6 +151,33 @@ assert 'installed' in sys.modules['vllm_ascend_hotswap'].__file__
         with patch.object(endpoint, "import_module", return_value=NS()):
             self.assertEqual(endpoint.detect_mode(), "compat")
 
+    def test_alternate_server_imported_build_app(self):
+        interface = NS(attach_router=Mock(), init_state=Mock())
+        plugins = NS(
+            ENDPOINT_PLUGINS_GROUP="vllm.endpoint_plugins",
+            load_endpoint_plugins=Mock(return_value=[endpoint.VahsControlEndpointPlugin()]),
+        )
+
+        def build_app(plugin):
+            plugin.attach_router(None)
+
+        async def init_app_state(plugin):
+            await plugin.init_state(None, None, None)
+
+        server = NS(build_app=build_app, init_app_state=init_app_state)
+        modules = [plugins, NS(EndpointPlugin=interface), ModuleNotFoundError(), server]
+        with patch.object(endpoint, "import_module", side_effect=modules) as imported:
+            self.assertEqual(endpoint.detect_mode(), "native")
+            self.assertEqual(imported.call_args.args, ("vllm.entrypoints.openai.api_server",))
+        modules[-1] = ModuleNotFoundError()
+        with patch.object(endpoint, "import_module", side_effect=modules):
+            self.assertEqual(endpoint.detect_mode(), "compat")
+
+    def test_server_dependency_error(self):
+        with patch.object(endpoint, "import_module", side_effect=ModuleNotFoundError(name="broken_dep")):
+            with self.assertRaises(ModuleNotFoundError):
+                endpoint.server_entry()
+
     def test_basic_and_full(self):
         for full in (True, False):
             interface = NS(attach_router=Mock(), init_state=Mock())
@@ -360,6 +387,44 @@ class Consumer(unittest.TestCase):
     def test_full_gain_floor(self):
         self.failure("full_benchmark", 100.01)
 
+    def expire_during_drain(self):
+        pause = self.f.tx._paused
+
+        async def expire(tx):
+            await pause(tx)
+            if self.run.commit_sources.called:
+                self.f.tx.trial.deadline = 0
+
+        with patch.object(self.f.tx, "_paused", expire):
+            with self.assertRaisesRegex(Rejected, "TTL_EXPIRED"):
+                self.evaluate()
+        self.run.commit_sources.assert_called_once()
+        self.run.restore_sources.assert_called_once()
+        self.run.confirm_parent.assert_called_once_with("Base")
+        self.run.accept_metrics.assert_not_called()
+        self.assertEqual(self.commands.count("tx_commit"), 1)
+        self.assertNotIn("tx_abort", self.commands)
+        self.assertFalse(self.f.tx.pending)
+        self.assertEqual(self.f.tx.head, "Base")
+        self.assertEqual(self.f.link.ops.count("abort"), 1)
+        self.f.clean()
+
+    def test_commit_ttl_expiry(self):
+        self.expire_during_drain()
+
+    def test_commit_ttl_expiry_lost_ack(self):
+        self.lose = True
+        self.expire_during_drain()
+        self.assertEqual(self.commands[-1], "tx_status")
+
+    def test_compat_does_not_disable_platform(self):
+        self.client.mode = "compat"
+        self.assertNotIn("VLLM_PLUGINS", self.client.launch_env({}, self.run.run_dir, "secret"))
+        for mode in ("native", "compat"):
+            self.client.mode = mode
+            env = self.client.launch_env({"VLLM_PLUGINS": "other"}, self.run.run_dir, "secret")
+            self.assertTrue({"ascend", "other"}.issubset(env["VLLM_PLUGINS"].split(",")))
+
     def test_git_failure(self):
         self.failure("commit_sources")
 
@@ -438,8 +503,8 @@ class Wire(unittest.IsolatedAsyncioTestCase):
             for _ in range(2):
                 f.runner.cudagraph_manager.run_fullgraph(fixtures.DESC)
             if args[1].logprobs:
-                row = {k:NS(rank=k,logprob=-float(k)) for k in range(1,21)}
-                yield NS(outputs=[NS(token_ids=[1]*16,logprobs=[row]*16)])
+                row = {k: NS(rank=k, logprob=-float(k)) for k in range(1, 21)}
+                yield NS(outputs=[NS(token_ids=[1] * 16, logprobs=[row] * 16)])
             else:
                 yield NS(outputs=[NS(token_ids=[1])])
 
@@ -480,8 +545,15 @@ class Wire(unittest.IsolatedAsyncioTestCase):
             else:
                 attach_control(app)
             probes = [dict(id="p", prompts=["q"], max_tokens=1, expected_digest=digest([[1]]))]
-            probes.append(dict(id="numeric",prompts=["q"]*16,max_tokens=16,expected_digest=digest([[1]*16]*16),
-                expected_top20=[[[(k,-float(k)) for k in range(1,21)]]*16]*16))
+            probes.append(
+                dict(
+                    id="numeric",
+                    prompts=["q"] * 16,
+                    max_tokens=16,
+                    expected_digest=digest([[1] * 16] * 16),
+                    expected_top20=[[[(k, -float(k)) for k in range(1, 21)]] * 16] * 16,
+                )
+            )
             row = await invoke("tx_stage", probes=probes, restore_probes=probes, intent=to_wire(f.intent))
             self.addCleanup(app.state.vahs.close)
             gate = app.add_middleware.call_args.kwargs["gate"]

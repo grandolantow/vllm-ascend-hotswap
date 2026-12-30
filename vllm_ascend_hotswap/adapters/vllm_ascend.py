@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from .numeric import numeric, speculation, spec_totals, with_spec
 from .compiler_bank import CompilerSnapshotBank, configuration, executable, state
-from .fingerprint import Semantic, comparable, callable_code
+from .fingerprint import binding_digest, Semantic, comparable, callable_code
 from .markers import ROUTES, CaptureDescriptors, KernelLaunch, compiled_touch, validate_storage
 from .native import NativeArtifactVerifier, native_binding, resolve_symbol, native_locations
 from .compiler import ScopedVllmBackendObserver, verify_slots
@@ -46,7 +46,7 @@ from ..core.types import (
 )
 
 from .attach import assigned_devices, adopt_base, rank_identity, check_owners, managers
-from .hooks import HookStack, observe, assert_post_tx_clean, compiler_cleanliness
+from .hooks import HookStack, observe, assert_post_tx_clean, compiler_cleanliness, trial_cleanliness
 from .runtime import TurboCaMemGenerationHook as TurboCaMemGenerationHook
 from .compiler import (
     NativeCompilerCacheHook,
@@ -810,12 +810,17 @@ class VllmWorker(Worker):
             )
         if self._active_tx_id and self.activated:
             if self._paired_graph():
-                if self.recompiled:
-                    self.hook.assert_no_aot_bypass()
-                if self.snapshot_restore and self.hook._counts() != self.restore_counts:
-                    raise CompiledOpBypassError("Dynamo activity during snapshot restore")
-                if self.snapshot_restore and self.hook._loaded() != self.restore_loads:
-                    raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
+                if self.trial_hooks is None:
+                    if self.recompiled:
+                        self.hook.assert_no_aot_bypass()
+                    if self.snapshot_restore and self.hook._counts() != self.restore_counts:
+                        raise CompiledOpBypassError("Dynamo activity during snapshot restore")
+                    if self.snapshot_restore and self.hook._loaded() != self.restore_loads:
+                        raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
+                elif self.recompiled or self.snapshot_restore:
+                    # Open trials have no resident loader hooks. Still check real counters
+                    # where available, and always validate the pinned callable below.
+                    self.hook.check_trial_loads(self.restore_loads if self.snapshot_restore else self.hook.aot_loaded_before)
                 snap, modules = self.snapshots.validate(
                     self, self.bank, self._bank_code(self.bank, self.slots)
                 )
@@ -1291,13 +1296,7 @@ class VllmWorker(Worker):
             deletions=self.plan.deleted_members if self.plan.rollback else (),
             counters=None if self.plan.recapture_decode_graph else self.stats)
         if isinstance(self.hook, NativeCompilerCacheHook) and self.plan.requires_compiler_invalidation:
-            self.binding_digest = digest(
-                [
-                    (k, Semantic()(getattr(v, "__func__", v)))
-                    for item in staged
-                    for _, k, v in item.changes
-                ]
-            )
+            self.binding_digest = binding_digest(staged)
         prepare_bindings(staged)
 
     def _parent_slots(self):
@@ -1671,9 +1670,10 @@ class HybridRsiVllmExtension(SleepExtension):
             ),
             True,
         )
-        flags.update(compiler_cleanliness(worker))
+        trial = getattr(getattr(worker, "fence", None), "trial", None)
+        flags.update(trial_cleanliness(worker) if trial else compiler_cleanliness(worker))
         if worker:
-            if all(flags.values()):
+            if not trial and all(flags.values()):
                 worker.assert_post_tx_clean()
             worker._check_serving_graphs()
             baseline = getattr(worker, "_hook_baseline", None)

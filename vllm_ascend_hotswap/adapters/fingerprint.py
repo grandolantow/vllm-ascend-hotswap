@@ -10,6 +10,16 @@ from types import CodeType, FunctionType, MethodType, ModuleType
 from ..core.types import ConsistencyError, digest
 
 
+def binding_digest(staged):
+    """Hash the edited definitions, independent of which consumers imported aliases."""
+    edits = []
+    for item in staged:
+        for symbol, index in item.symbols:
+            value = item.changes[index][2]
+            edits.append((symbol, Semantic()(getattr(value, "__func__", value))))
+    return digest(sorted(edits, key=lambda pair: pair[0]))
+
+
 def region(domain, key, sha):
     return dict(domain=domain, schema_version=1, region_key=str(key), sha256=sha)
 

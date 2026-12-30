@@ -36,13 +36,36 @@ class HookStack(ExitStack):
             self.originals.clear()
 
 
-def compiler_cleanliness(worker):
+def compiler_cleanliness(worker, *, trial=False):
     hook = getattr(worker, "hook", None)
     check = getattr(hook, "aot_policy_clean", None)
+    if trial and check and (worker.recompiled or worker.snapshot_restore):
+        aot_clean = all(
+            getattr(module, "_allow_aot_compile", None) is False
+            for module in hook._last_targets
+        )
+    else:
+        aot_clean = check is None or check(worker.logical.version == "Base")
     return {
         "compiler_policy_restored": getattr(hook, "_policy_undo", None) is None,
-        "compiler_aot_restored": check is None or check(worker.logical.version == "Base"),
+        "compiler_aot_restored": aot_clean,
     }
+
+
+def trial_cleanliness(worker):
+    """A trial owns an undo journal and possibly one staged bank until the decision."""
+    tx = worker.fence.trial
+    if not (
+        tx and tx == worker._active_tx_id and worker.activated
+        and worker.trial_hooks is not None and worker.manifest["kind"] == "stage"
+        and set(worker.banks.staged_banks).issubset({tx})
+    ):
+        raise RecoveryRequired("invalid trial ownership")
+    return dict(
+        compiler_cleanliness(worker, trial=True),
+        observation_detached=not (worker.verify_stack or worker.stats.bound or worker.stats.instances),
+        sampler_restored="policy" in worker.slots or worker.runner.sampler is worker.native_sampler,
+    )
 
 
 def assert_post_tx_clean(entries=(), worker=None):
@@ -76,7 +99,7 @@ def observe(worker):
             run = manager.run_fullgraph
             worker.decode_events = []
             worker.prefill_calls = 0
-            if getattr(worker, "snapshot_restore", False):
+            if getattr(worker, "snapshot_restore", False) and worker.trial_hooks is None:
                 # Decode replay bypasses the model entry point. A successful
                 # non-captured model call proves that the restored wrapper ran.
                 from vllm.compilation.backends import VllmBackend

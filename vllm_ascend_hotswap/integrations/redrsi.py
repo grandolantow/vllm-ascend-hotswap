@@ -89,7 +89,7 @@ def evaluate(client, run, intent, *, probes, restore_probes, ttl_s=600):
         require(isinstance(ref, str) and bool(ref.strip()), "External Acceptance")
         require(run.commit_sources(engine), "git commit")
     except BaseException as exc:
-        if isinstance(exc, RecoveryRequired) and not tx:
+        if isinstance(exc, RecoveryRequired):
             raise
         if tx:
             client.abort_trial(tx)
@@ -98,23 +98,29 @@ def evaluate(client, run, intent, *, probes, restore_probes, ttl_s=600):
         raise
     try:
         result = client.commit_trial(tx, evidence_ref=ref)
-    except Exception as exc:
+    except BaseException as exc:
         try:
             status = client.status(tx)
             record = status["record"]
         except Exception as unavailable:
             raise RecoveryRequired("commit acknowledgement and status unavailable") from unavailable
+        saved = record.get("receipt") or {}
+        expired = saved.get("reason") == "TTL_EXPIRED"
         if (
             status["recovery_required"]
             or status["pending"]
-            or record.get("decision") != "commit"
-            or record.get("evidence_ref") != ref
-            or record.get("state") != "COMMITTED"
-            or status["committed_version"] != receipt["serving_version"]
+            or record.get("decision") != ("abort" if expired else "commit")
+            or record.get("evidence_ref") != (None if expired else ref)
+            or record.get("state") != ("RESTORED" if expired else "COMMITTED")
+            or status["committed_version"] != saved.get("committed_version")
             or status["serving_version"] != status["committed_version"]
         ):
             raise RecoveryRequired("reconcile durable commit before any rollback") from exc
-        result = record["receipt"]
+        result = client.validate_decision(saved, tx, True, ref)
+    if result.get("reason") == "TTL_EXPIRED":
+        run.restore_sources()
+        require(run.confirm_parent(intent.base_version), "accepted state drift")
+        raise Rejected("TTL_EXPIRED")
     require(result["committed_version"] == receipt["serving_version"], "commit mismatch")
     require(run.independent_cold_verify(), "cold verification")
     run.accept_metrics(cand, ref)

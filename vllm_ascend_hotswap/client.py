@@ -69,6 +69,8 @@ class HotSwapClient:
             VLLM_USE_V2_MODEL_RUNNER="1",
         )
         if "VLLM_PLUGINS" not in env:
+            if self._mode() == "compat":
+                return env
             # Endpoint plugins require opt-in. Preserve every non-endpoint plugin
             # previously enabled by the default (unset) cross-group allowlist.
             from importlib.metadata import entry_points
@@ -90,7 +92,7 @@ class HotSwapClient:
             names = [x.strip() for x in env["VLLM_PLUGINS"].split(",") if x.strip()]
             if not names:
                 raise ValueError("empty platform plugin allowlist")
-        env["VLLM_PLUGINS"] = ",".join(dict.fromkeys([*names, "vahs_engine_hooks", "vahs_control"]))
+        env["VLLM_PLUGINS"] = ",".join(dict.fromkeys([*names, "ascend", "vahs_engine_hooks", "vahs_control"]))
         return env
 
     def _call(self, action, **data):
@@ -188,12 +190,17 @@ class HotSwapClient:
 
     def _decision(self, tx, commit, **payload):
         row = self._call("tx_commit" if commit else "tx_abort", tx_id=tx, **payload)
+        return self.validate_decision(row, tx, commit, payload.get("evidence_ref"))
+
+    def validate_decision(self, row, tx, commit, evidence_ref):
+        if row.get("reason") == "TTL_EXPIRED":
+            commit, evidence_ref = False, None
         if (
             row["tx_id"] != tx
             or row["state"] != ("COMMITTED" if commit else "RESTORED")
             or row["committed_version"] != row["serving_version"]
             or (tx in self.trials and row["committed_version"] != self.trials[tx][int(commit)])
-            or row["evidence_ref"] != payload.get("evidence_ref")
+            or row["evidence_ref"] != evidence_ref
         ):
             raise RecoveryRequired("uncertain decision")
         if not commit:

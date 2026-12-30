@@ -190,7 +190,7 @@ def main():
         print(json.dumps(dict(dry_run=True,**spec)))
         return
     host.require(os.getenv("RSI_JOB")=="RSI-1h-0925","expected RSI_JOB=RSI-1h-0925")
-    host.lease(minimum=3300)
+    host.lease(minimum=3000)
     os.umask(0o077)
     root.mkdir(parents=True,exist_ok=False)
     run(root,spec)

@@ -339,9 +339,7 @@ class Worker:
         if op in ("abort", "commit"):
             self.sealed = ()
             if op == "commit" and getattr(self, "jobs", None):
-                self.jobs.cancelled.set()
-                if self.jobs.status()["state"] == "READY":
-                    self.jobs.cancel()
+                self.jobs.cancel()
         if op == "abort" and not self._active_tx_id:
             return self.receipt(env, op)
         if (
@@ -353,11 +351,6 @@ class Worker:
         if op in ("trial_open", "trial_start", "trial_stop", "trial_check"):
             if not self.activated or self.manifest["kind"] != "stage":
                 raise FencedError("trial not active")
-            if op == "trial_open":
-                self.trial_hooks = (tuple(self.stats.bound), tuple(self.stats.instances))
-                self.strip()
-                if getattr(self, "recompiled", False) and hasattr(self.hook, "close_policy"):
-                    self.hook.close_policy()
             if op == "trial_start":
                 from .hooks import observe
 
@@ -384,6 +377,13 @@ class Worker:
             finally:
                 if op == "trial_stop":
                     self.strip()
+            if op == "trial_open":
+                # Complete the last guarded sample before releasing compiler telemetry.
+                self.trial_hooks = (tuple(self.stats.bound), tuple(self.stats.instances))
+                self.strip()
+                if getattr(self, "recompiled", False) and hasattr(self.hook, "close_policy"):
+                    self.hook.close_policy()
+                    self.hook.authorized = self.hook.authorized_owner = None
             if op != "trial_check":
                 self.release()
             return result

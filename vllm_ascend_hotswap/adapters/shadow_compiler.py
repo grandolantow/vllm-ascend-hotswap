@@ -14,7 +14,7 @@ import threading
 from time import monotonic
 from uuid import uuid4
 
-from ..core.binding import _reject_top_level_imperatives, scan_references, compile_slot
+from ..core.binding import patch_tree, _reject_top_level_imperatives, scan_references, compile_slot
 from ..core.tiering import plan_patch, analyze_python_ast_diff
 from ..core.types import digest, canonical, ConsistencyError, parse_intent, to_wire
 from .artifact_store import ArtifactStore
@@ -76,7 +76,7 @@ def fusion_edges(tree):
     return edges
 
 
-def preflight(worker, intent):
+def preflight(worker, intent, *, alias_inventory=None):
     plan = plan_patch(intent, worker.caps)
     check(plan.effective_tier <= 3 and not plan.escaped_references, "unsupported shadow tier")
     check(
@@ -110,11 +110,21 @@ def preflight(worker, intent):
     for patch in intent.modules:
         changed, removed, startup = analyze_python_ast_diff(patch.original_source, patch.new_source)
         check(changed and not removed and not startup, "unsupported change")
-        _reject_top_level_imperatives(patch.new_source)
+        patch_tree(patch)
         module = sys.modules.get(patch.module_name)
         check(module is not None, "missing target module")
         old, new = map(ast.parse, (patch.original_source, patch.new_source))
+        # Compare statements with multiplicity. A duplicate initializer is a new effect.
+        from collections import Counter
+
+        unchanged = Counter(ast.dump(node) for node in old.body)
+        modified = []
         for node in new.body:
+            key = ast.dump(node)
+            if unchanged[key]:
+                unchanged[key] -= 1
+                continue
+            modified.append(node)
             if isinstance(node, (ast.Assign, ast.AnnAssign)) and any(
                 isinstance(n, ast.Call) for n in ast.walk(node)
             ):
@@ -143,13 +153,18 @@ def preflight(worker, intent):
                     == [ast.dump(n) for n in after[name].decorator_list],
                     "static ABI mismatch",
                 )
-            scan_references(
+            aliases, _ = scan_references(
                 owner,
                 k,
                 worker.binding_instances(),
+                rebind_module_aliases=True,
                 deferred_checks=[] if plan.requires_compiler_invalidation else None,
             )
-        for node in ast.walk(new):
+            if alias_inventory is not None:
+                alias_inventory.extend(
+                    (patch.module_name, name, mod.__name__, key) for mod, key in aliases
+                )
+        for node in ast.walk(ast.Module(body=modified, type_ignores=[])):
             if isinstance(node, ast.Call):
                 check(
                     not any(
@@ -178,7 +193,8 @@ def preflight(worker, intent):
 
 
 def specification(worker, intent, term, epoch):
-    plan = preflight(worker, intent)
+    aliases = []
+    plan = preflight(worker, intent, alias_inventory=aliases)
     base = worker.old[0] if worker.fence.trial else worker.logical
     check(
         (base.version, worker.fence.epoch, worker.fence.term) == (intent.base_version, epoch, term),
@@ -204,6 +220,7 @@ def specification(worker, intent, term, epoch):
     inventory = parent.graph_map if parent else worker.boot_map
     identity = dict(
         graph_inventory=digest(inventory),
+        live_alias_inventory=digest(sorted(aliases)),
         base_version=base.version,
         parent_fingerprint=digest(base),
         epoch=epoch,
@@ -262,6 +279,8 @@ def spawn(spec, path, device, cancel, deadline):
         "TORCHINDUCTOR_CACHE_DIR": str(path),
         "ASCEND_CACHE_PATH": str(path),
     }
+    if device is None:
+        env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
     for k in tuple(env):
         if k.startswith(("HCCL_", "OMPI_", "PMI_", "RANK_TABLE_", "VAHS_", "OPEN_RSI_")) and k not in (
             "VAHS_SHADOW_FACTORY",

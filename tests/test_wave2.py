@@ -88,6 +88,77 @@ class Trials(unittest.IsolatedAsyncioTestCase):
             await self.tx.stage(replace(self.intent, slots={}), tx_id="a")
         self.assertEqual(self.f.link.ops.count("activate"), 1)
 
+    async def test_finished_stage_not_replayed(self):
+        for action in ("abort", "commit"):
+            await self.stage(tx_id=action)
+            if action == "abort":
+                await self.tx.abort(action)
+            else:
+                await self.tx.commit(action, evidence_ref="accepted")
+            with self.assertRaises(ConsistencyError):
+                await self.stage(tx_id=action)
+
+    async def test_trial_cleanliness(self):
+        from vllm_ascend_hotswap.adapters.vllm_ascend import HybridRsiVllmExtension
+
+        t = await self.stage()
+        ext = HybridRsiVllmExtension()
+        ext._hybridrsi = self.f.w
+        self.assertTrue(ext.check_cleanliness()["clean"])
+        with self.assertRaises(RecoveryRequired):
+            self.f.w.assert_post_tx_clean()
+        await self.tx.observe_start(t)
+        self.assertFalse(ext.check_cleanliness()["clean"])
+        await self.tx.observe_stop(t)
+        self.assertTrue(ext.check_cleanliness()["clean"])
+        await self.tx.abort(t)
+        self.assertTrue(ext.check_cleanliness()["clean"])
+
+    async def test_prepare_failure_unlocks_after_cancel_failure(self):
+        await self.tx.bootstrap()
+
+        async def fail(action, request):
+            self.assertTrue(self.tx.lock.locked())
+            raise ConnectionError(action)
+
+        with patch.object(self.f.link, "background", fail):
+            with self.assertRaises(ConnectionError):
+                await self.tx.prepare_next(self.intent)
+        self.assertIsNone(self.tx.next_key)
+        self.assertFalse(self.tx.lock.locked())
+
+    async def test_commit_reaps_running_compiler(self):
+        t = await self.stage()
+        entered = threading.Event()
+
+        def blocked(spec, cancel, *args):
+            entered.set()
+            self.assertTrue(cancel.wait(2))
+            raise InterruptedError
+
+        jobs = self.f.w.jobs = ShadowJobs(compiler=blocked)
+        self.addCleanup(jobs.close)
+        jobs.submit(SPEC)
+        self.tx.next_key = "running"
+        self.assertTrue(entered.wait(2))
+        await self.tx.commit(t, evidence_ref="gate")
+        self.assertFalse(jobs.thread.is_alive())
+        self.assertIsNone(self.tx.next_key)
+        self.assertEqual(jobs.status()["state"], "CANCELLED")
+
+    async def test_snapshot_trial_without_load_counter(self):
+        wave1.Transactions.compiled(self)
+        del self.counter.num_aot_artifacts_loaded
+        self.f.torch.compiler = NS(load_compiled_function=Mock())
+        await self.tx.prewarm(self.intent)
+        t = await self.stage()
+        self.assertTrue(self.worker.snapshot_restore)
+        self.assertIsNone(self.worker.hook._loader_guard)
+        self.f.torch._dynamo.utils.counters["stats"] = {"unique_graphs": 7}
+        await self.tx.observe_start(t)
+        await self.tx.observe_stop(t)
+        await self.tx.commit(t, evidence_ref="gate")
+
     async def test_stage_race(self):
         outcomes = await asyncio.gather(self.stage(), self.stage(), return_exceptions=True)
         self.assertEqual(sum(isinstance(x, ConsistencyError) for x in outcomes), 1)
@@ -268,7 +339,13 @@ class Trials(unittest.IsolatedAsyncioTestCase):
         self.wrapper.forward = lambda: None
         self.wrapper.vllm_config = f.cfg
         unit = Mock()
-        loader = Mock(return_value=unit)
+        del self.counter.num_aot_artifacts_loaded
+        nested = Mock(return_value=unit)
+        f.torch._inductor = NS(aoti_load_package=nested)
+        loader = Mock(side_effect=lambda *a, **kw: f.torch._inductor.aoti_load_package())
+        unit._artifacts.compiled_fn.finalize_loading.side_effect = lambda cfg: (
+            f.torch._inductor.aoti_load_package()
+        )
         f.torch.compiler = NS(load_compiled_function=loader)
         f.w.caps = replace(f.w.caps, supports_online_shadow_prepare=True)
         f.stack.enter_context(
@@ -301,6 +378,12 @@ class Trials(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(witness["aot_artifacts_loaded_delta"], 1)
         self.assertEqual(witness["backend_compilations_delta"], 0)
         loader.assert_called_once()
+        self.assertEqual(nested.call_count, 2)
+        self.assertIsNone(self.worker.hook.authorized)
+        self.assertIsNone(self.worker.hook._loader_guard)
+        f.torch._dynamo.utils.counters["stats"] = {"unique_graphs": 4}
+        await self.tx.observe_start(row["tx_id"])
+        await self.tx.observe_stop(row["tx_id"])
         unit.assert_called_once_with(self.wrapper)
         self.assertIs(self.wrapper.aot_compiled_fn, unit)
         self.assertFalse(f.w.jobs.store.registry)
@@ -549,6 +632,7 @@ class Pipeline(unittest.TestCase):
                 spawn(SPEC, Path(tmp), None, cancel, 0)
             launched.assert_called_once()
             self.assertEqual(launched.call_args.args[2]["ASCEND_RT_VISIBLE_DEVICES"], "")
+            self.assertEqual(launched.call_args.args[2]["TORCH_DEVICE_BACKEND_AUTOLOAD"], "0")
 
     def test_cpu(self):
         self.assertEqual(self.route([0], [None])[1], "cpu")
@@ -636,6 +720,48 @@ class Pipeline(unittest.TestCase):
                 self.assertEqual(mod.operation(2), 4)
                 self.assertNotEqual(checksum, digest([]))
             self.assertEqual(mod.operation(2), 3)
+
+    def test_existing_initializers_registration_and_alias(self):
+        from vllm_ascend_hotswap.adapters.shadow_worker import bind_candidate
+        from vllm_ascend_hotswap.adapters.hooks import HookStack
+
+        f = fixtures.Transactions()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        mod = ModuleType("existing_op")
+        consumer = ModuleType("op_consumer")
+        mod.init_logger = lambda name: name
+        mod.direct_register_custom_op = Mock()
+        src = (
+            "logger = init_logger(__name__)\ndef sample(x): return x + 1\ndirect_register_custom_op('op')"
+        )
+        exec(src, vars(mod))
+        edited = src.replace("+ 1", "+ 2")
+
+        def candidate(source):
+            return replace(
+                f.intent, slots={}, modules=(ModulePatch(mod.__name__, "sampler.py", src, source),)
+            )
+
+        intent = candidate(edited)
+        spec = dict(
+            identity=dict(clean_flag=True),
+            intent=dict(native_artifacts=[], modules=[vars(intent.modules[0])]),
+        )
+        with patch.dict(sys.modules, {mod.__name__: mod, consumer.__name__: consumer}):
+            with HookStack() as stack:
+                before = bind_candidate(spec, NS(modules=lambda: ()), stack)
+            consumer.alias = mod.sample
+            preflight(f.w, intent)
+            with HookStack() as stack:
+                after = bind_candidate(spec, NS(modules=lambda: ()), stack)
+                self.assertEqual(consumer.alias(1), 3)
+            self.assertEqual(before, after)
+            self.assertIs(consumer.alias, mod.sample)
+            mod.direct_register_custom_op.assert_called_once()
+            for bad in (edited.replace("__name__", "'new'"), edited.replace("'op'", "'new'")):
+                with self.assertRaises(ConsistencyError):
+                    preflight(f.w, candidate(bad))
 
     def test_preflight(self):
         f = fixtures.Transactions()

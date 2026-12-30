@@ -387,8 +387,11 @@ def main() -> None:
         _run_headless_worker()
         return
 
-    from vllm.entrypoints.launchers.api_server import entry
+    from .plugins.endpoint import server_entry
 
+    entry = server_entry()
+    if entry is None:
+        raise RuntimeError("no supported vLLM API server entry")
     original_build_app = entry.build_app
 
     def build_with_control(*args: Any, **kwargs: Any) -> Any:
@@ -396,7 +399,16 @@ def main() -> None:
 
     entry.build_app = build_with_control
     try:
-        entry.main()
+        if callable(getattr(entry, "main", None)):
+            entry.main()
+        else:
+            from vllm.entrypoints.cli.main import main as serve
+
+            sys.argv.insert(1, "serve")
+            try:
+                serve()
+            finally:
+                sys.argv.pop(1)
     finally:
         entry.build_app = original_build_app
 

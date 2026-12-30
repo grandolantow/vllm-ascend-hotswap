@@ -269,22 +269,23 @@ class TrialLifecycle:
             self._check_term()
             record = self._record(tx)
             if record.get("receipt"):
+                if record["receipt"].get("reason") == "TTL_EXPIRED" and decision == "commit":
+                    return record["receipt"]
                 if (decision, evidence) != (record["decision"], record["evidence_ref"]):
                     raise ConsistencyError("conflicting decision")
                 return record["receipt"]
             t = self._owner(tx)
             commit = decision == "commit"
-            if commit and (t.observation is not None or time() >= t.deadline):
-                raise ConsistencyError("trial expired or observing")
+            if commit and t.observation is not None:
+                raise ConsistencyError("trial observing")
             try:
                 await self._paused(tx)
-                if commit:
+                if commit and time() < t.deadline:
                     await self._sample(t, "trial_check")
-                    if time() >= t.deadline:
-                        # If the drain itself outlived the TTL we are already paused.
-                        # Restore through the same verified abort path.
-                        commit = False
-                        evidence = None
+                expired = time() >= t.deadline
+                if expired:
+                    commit = False
+                    evidence = None
                 if commit:
                     await self._commit_verified(t.body, t.report, t.plan, "stage", evidence)
                 else:
@@ -326,6 +327,8 @@ class TrialLifecycle:
                 )
                 if not commit:
                     result["restored"] = to_wire(rst)
+                    if expired:
+                        result["reason"] = "TTL_EXPIRED"
                 with self.db:
                     self.db.execute("BEGIN IMMEDIATE")
                     self._write_trial(tx, state=state, receipt=result)

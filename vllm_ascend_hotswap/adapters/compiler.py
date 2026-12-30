@@ -518,9 +518,15 @@ class NativeCompilerCacheHook:
                     self.shadow_sha = manifest["artifact_sha256"]
                     self.shadow_fx = manifest["canonical_fx_digest"]
                     wrapper = wrappers[0]
-                    self.authorized = load(io.BytesIO(payload), f_globals=wrapper.forward.__globals__)
-                    with maybe_use_cudagraph_partition_wrapper(wrapper.vllm_config):
-                        self.authorized._artifacts.compiled_fn.finalize_loading(wrapper.vllm_config)
+                    from threading import get_ident
+
+                    self._loading_thread = get_ident()
+                    try:
+                        self.authorized = load(io.BytesIO(payload), f_globals=wrapper.forward.__globals__)
+                        with maybe_use_cudagraph_partition_wrapper(wrapper.vllm_config):
+                            self.authorized._artifacts.compiled_fn.finalize_loading(wrapper.vllm_config)
+                    finally:
+                        self._loading_thread = None
                     if not callable(self.authorized):
                         raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
                     self.expected_units = manifest["expected_load_units"]
@@ -576,16 +582,23 @@ class NativeCompilerCacheHook:
         self._loader_guard = guard
         stack.callback(setattr, self, "_loader_guard", None)
 
-        def block(*args, **kwargs):
-            guard[0] += 1
-            raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
+        def guarded(original):
+            from threading import get_ident
+
+            def block(*args, **kwargs):
+                if getattr(self, "_loading_thread", None) == get_ident():
+                    return original(*args, **kwargs)
+                guard[0] += 1
+                raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
+
+            return block
 
         for module, name in (
             (compiler, "load_compiled_function"),
             (getattr(torch, "_inductor", None), "aoti_load_package"),
         ):
             if callable(getattr(module, name, None)):
-                stack.patch(module, name, block)
+                stack.patch(module, name, guarded(getattr(module, name)))
 
     def _loaded(self):
         from vllm.compilation.counter import compilation_counter
@@ -596,6 +609,12 @@ class NativeCompilerCacheHook:
         if type(value) is not int or value < 0:
             raise CompilerInvalidationError("missing AOT load telemetry")
         return value
+
+    def check_trial_loads(self, before):
+        from vllm.compilation.counter import compilation_counter
+
+        if getattr(compilation_counter, "num_aot_artifacts_loaded", None) is not None and self._loaded() != before:
+            raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
 
     def assert_no_aot_bypass(self, targets=None) -> int:
         delta = self._loaded() - self.aot_loaded_before

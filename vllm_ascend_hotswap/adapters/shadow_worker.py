@@ -7,8 +7,8 @@ import sys
 from importlib import import_module
 from .compiler import ScopedVllmBackendObserver, validate_w8a8_fusions
 from .hooks import HookStack
-from ..core.types import ModulePatch, digest, ConsistencyError
-from .fingerprint import Semantic
+from ..core.types import ModulePatch, ConsistencyError
+from .fingerprint import binding_digest
 
 
 def bind_candidate(spec, model, stack):
@@ -20,14 +20,10 @@ def bind_candidate(spec, model, stack):
     if spec["intent"]["native_artifacts"]:
         raise ConsistencyError("native DSO registration requires synchronous compilation")
     patches = [ModulePatch(**m) for m in spec["intent"]["modules"]]
+    for patch in patches:
+        import_module(patch.module_name)
     staged = stage_modules(patches, instances=tuple(model.modules()), rebind_module_aliases=True, deferred_checks=[])
-    code = digest(
-        [
-            (key, Semantic()(getattr(value, "__func__", value)))
-            for item in staged
-            for _, key, value in item.changes
-        ]
-    )
+    code = binding_digest(staged)
     binder = HotBinder()
     binder.prepare("shadow", staged)
     binder.activate("shadow")

@@ -426,6 +426,28 @@ def _unaccounted_refs(old, owner, key, aliases, forwards):
     return ", ".join(sorted(details)) or "unaccounted frozen or native owner"
 
 
+def patch_tree(patch):
+    """Only existing dispatcher registrations may be omitted, never replayed."""
+    old, new = map(ast.parse, (patch.original_source, patch.new_source))
+
+    def registration(stmt):
+        return (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and ast.unparse(stmt.value.func).split(".")[-1] in (
+                "direct_register_custom_op", "register_custom_op", "custom_op",
+                "register_fake", "register_kernel", "register_dispatch",
+            )
+        )
+
+    original = [ast.dump(n) for n in old.body if registration(n)]
+    if original != [ast.dump(n) for n in new.body if registration(n)]:
+        _cold("dispatcher registration changed")
+    new.body = [n for n in new.body if not registration(n)]
+    _reject_top_level_imperatives(new)
+    return new
+
+
 def _reject_top_level_imperatives(source):
     # Allow declaration-only import guards (TYPE_CHECKING, optional dependencies).
     # Initializers, decorators and class bodies still require a post-exec scan.
@@ -474,7 +496,7 @@ def _reject_top_level_imperatives(source):
                 continue
             _cold(f"top-level imperative statement ({type(node).__name__}) not allowed in hot patch")
 
-    declarations(ast.parse(source).body)
+    declarations((ast.parse(source) if isinstance(source, str) else source).body)
 
 
 def stage_modules(patches, *, deletions=(), **options):
@@ -535,7 +557,7 @@ def stage_module_patch(
     changed, removed, startup = analyze_python_ast_diff(patch.original_source, patch.new_source)
     if removed - set(allowed_deletions) or startup:
         _cold(f"deleted members or initialization change: {sorted(removed)}")
-    _reject_top_level_imperatives(patch.new_source)
+    tree = patch_tree(patch)
     live = vars(module)
     instances = tuple(instances)
     alias_map = {}
@@ -587,7 +609,7 @@ def stage_module_patch(
             alias_map[id(owner), key] = aliases
             forwards.extend(methods)
     filename = "<hot_sources/" + digest(patch.new_source) + ".py>"
-    code = compile(patch.new_source, filename, "exec", dont_inherit=True)
+    code = compile(tree, filename, "exec", dont_inherit=True)
 
     def execute():
         # Keep the namespace, edits and loop temporaries out of the refcount scan.
@@ -653,9 +675,11 @@ def stage_module_patch(
                 if import_hook and isinstance(value, types.ModuleType):
                     value = sys.modules.get(value.__name__, value)
                 edits.append((module, key, value))
-        changes = []
+        changes, symbols = [], []
         for o, k, v in edits:
             new = rehome_globals(v, ns, live, memo, cells)
+            owner = module.__name__ if o is module else module.__name__ + "." + o.__qualname__
+            symbols.append((owner + "." + k, len(changes)))
             changes.append((o, k, new))
             changes.extend((m, name, new) for m, name in alias_map.get((id(o), k), ()))
         for fn in memo.values():
@@ -669,10 +693,10 @@ def stage_module_patch(
         edits.clear()
         memo.clear()
         cells.clear()
-        return changes
+        return changes, symbols
 
     try:
-        changes = execute()
+        changes, symbols = execute()
         for owner, key, original_id, expected, counts in scanned_targets:
             if id(vars(owner).get(key)) != original_id:
                 raise EscapedReferenceError("target changed during execution")
@@ -689,7 +713,9 @@ def stage_module_patch(
                 raise EscapedReferenceError("new reference during execution")
             if inventory(aliases, methods) != expected:
                 raise EscapedReferenceError("binding changed during execution")
-        return StagedBindings(changes, forwards, counters, patch.new_source, filename)
+        result = StagedBindings(changes, forwards, counters, patch.new_source, filename)
+        result.symbols = symbols
+        return result
     except BaseException as exc:
         # Initializers can mutate live objects even when they raise. Preserve
         # diagnostic and fencing exceptions, convert other failures to negative votes.

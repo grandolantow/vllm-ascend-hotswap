@@ -238,20 +238,21 @@ class HotSwapTransactionController(TrialLifecycle):
         return intent
 
     async def prepare_next(self, intent):
-        self._check_term()
-        if self.recovery_required or intent.base_version != self.head:
-            raise ConsistencyError("shadow parent unavailable")
-        if not self._identities():
-            await self.bootstrap()
-        key = digest(intent)
-        if self.next_key and self.next_key != key:
-            raise ConsistencyError("shadow busy")
-        self.next_key = key
-        try:
-            return await self._jobs("prepare_next", intent=to_wire(self._with_parents(intent)))
-        except BaseException:
-            await self.cancel_prepare()
-            raise
+        async with self.lock:
+            self._check_term()
+            if self.recovery_required or intent.base_version != self.head:
+                raise ConsistencyError("shadow parent unavailable")
+            if not self._identities():
+                await self._inspect()
+            key = digest(intent)
+            if self.next_key and self.next_key != key:
+                raise ConsistencyError("shadow busy")
+            self.next_key = key
+            try:
+                return await self._jobs("prepare_next", intent=to_wire(self._with_parents(intent)))
+            except BaseException:
+                await self._cancel_prepare()
+                raise
 
     async def _jobs(self, action, **kwargs):
         self._check_term()
@@ -269,9 +270,14 @@ class HotSwapTransactionController(TrialLifecycle):
         return rows
 
     async def cancel_prepare(self):
-        rows = await self._jobs("cancel_prepare")
-        self.next_key = None
-        return rows
+        async with self.lock:
+            return await self._cancel_prepare()
+
+    async def _cancel_prepare(self):
+        try:
+            return await self._jobs("cancel_prepare")
+        finally:
+            self.next_key = None
 
     async def prepare_status(self):
         if not self._identities():
@@ -340,7 +346,10 @@ class HotSwapTransactionController(TrialLifecycle):
             request = digest([intent, probes, restore_probes, ttl]) if kind == "stage" else None
             if request_id and (prior := self._record(request_id)):
                 if (
-                    prior["request"] != request
+                    prior.get("state") != "VERIFIED_TRIAL"
+                    or not self.trial
+                    or self.trial.tx != request_id
+                    or prior["request"] != request
                     or not prior.get("stage_receipt")
                     or self.recovery_required
                 ):
@@ -645,7 +654,7 @@ class HotSwapTransactionController(TrialLifecycle):
                 # A transport failure can hide a partial pause even before prepare.
                 if prepared and not materialized:
                     try:
-                        await self.cancel_prepare()
+                        await self._cancel_prepare()
                     except BaseException as failure:
                         raise RecoveryRequired("shadow cleanup uncertain") from failure
                 if not staging and isinstance(exc, uncertain):
