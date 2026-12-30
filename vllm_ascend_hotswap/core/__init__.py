@@ -32,8 +32,8 @@ from .types import (
     Verdict,
     WitnessRejectedError,
     WitnessReport,
-    strict_rpc_ok,
 )
+from .wire import to_wire, from_wire, _unpack_row, _unpack_plan, canonical, digest, parse_intent, strict_rpc_ok
 from .witness import WitnessGate
 
 __all__ = [
@@ -68,5 +68,12 @@ __all__ = [
     "WitnessRejectedError",
     "WitnessReport",
     "plan_patch",
+    "to_wire",
+    "from_wire",
+    "_unpack_row",
+    "_unpack_plan",
+    "canonical",
+    "digest",
+    "parse_intent",
     "strict_rpc_ok",
 ]

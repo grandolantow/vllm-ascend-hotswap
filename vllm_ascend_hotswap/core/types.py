@@ -1,10 +1,19 @@
 """Immutable wire types shared by coordinators, workers and observers."""
 
-from dataclasses import dataclass, field, asdict, fields, is_dataclass
+from dataclasses import dataclass, field
 from enum import Enum, IntEnum
-import hashlib
-import json
 from typing import Any, Literal
+
+from .wire import (
+    to_wire as to_wire,
+    from_wire as from_wire,
+    _unpack_row as _unpack_row,
+    _unpack_plan as _unpack_plan,
+    canonical as canonical,
+    digest as digest,
+    parse_intent as parse_intent,
+    strict_rpc_ok as strict_rpc_ok,
+)
 
 
 class HotSwapTier(IntEnum):
@@ -121,17 +130,6 @@ class PhysicalIncarnation:
             "pp_rank": self.pp_rank,
             "ep_rank": self.ep_rank,
         }
-
-
-def strict_rpc_ok(reply: Any) -> bool:
-    """Fixes BUG-09 (HSB-N08): bool({'ok': False}) is True in Python!
-    Only literal True or {'ok': True} without error evaluates truthy.
-    """
-    if reply is True:
-        return True
-    if isinstance(reply, dict):
-        return reply.get("ok") is True and not reply.get("error")
-    return False
 
 
 @dataclass(frozen=True)
@@ -553,63 +551,3 @@ class FencedError(HotSwapError): ...
 
 
 class RecoveryRequired(HotSwapError): ...
-
-
-def to_wire(value):
-    """Only msgpack primitives cross the default V1 executor boundary."""
-    if isinstance(value, TxReceipt):
-        return {
-            **{f.name: to_wire(getattr(value, f.name)) for f in fields(value)},
-            "is_verified": value.is_verified,
-            "elapsed_ms": value.phase_timings.wall_ms,
-            "switch_ms": value.phase_timings.switch_ms,
-        }
-    if isinstance(value, PhaseTimings):
-        return {**vars(value), "switch_ms": value.switch_ms}
-    if isinstance(value, Enum):
-        return to_wire(value.value)
-    if is_dataclass(value):
-        return {f.name: to_wire(getattr(value, f.name)) for f in fields(value)}
-    if isinstance(value, dict):
-        return {str(k): to_wire(v) for k, v in value.items()}
-    if isinstance(value, frozenset):
-        value = sorted(value)
-    if isinstance(value, (tuple, list)):
-        return [to_wire(v) for v in value]
-    if value is None or type(value) in (str, int, bool, float):
-        return value
-    raise TypeError(f"unsupported RPC value {type(value).__name__}")
-
-
-def canonical(value):
-    return json.dumps(
-        value,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-        default=lambda obj: sorted(obj) if isinstance(obj, frozenset) else asdict(obj),
-    )
-
-
-def digest(value):
-    return hashlib.sha256(canonical(value).encode()).hexdigest()
-
-
-def parse_intent(data):
-    data = dict(data)
-    data["modules"] = tuple(ModulePatch(**item) for item in data.get("modules", ()))
-    data["parent_native_artifacts"] = tuple(
-        NativeArtifactRef(**item) for item in data.get("parent_native_artifacts", ())
-    )
-    data["native_artifacts"] = tuple(
-        NativeArtifactRef(**item) for item in data.get("native_artifacts", ())
-    )
-    if data.get("requested_tier") is not None and not isinstance(data["requested_tier"], str):
-        data["requested_tier"] = HotSwapTier(data["requested_tier"])
-    if "state_compatibility" in data:
-        data["state_compatibility"] = StateCompatibility(data["state_compatibility"])
-    if data.get("expected_ranks") is not None:
-        data["expected_ranks"] = frozenset(data["expected_ranks"])
-    if data.get("target_buckets") is not None:
-        data["target_buckets"] = tuple(data["target_buckets"])
-    return PatchIntent(**data)

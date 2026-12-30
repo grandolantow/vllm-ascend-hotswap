@@ -21,7 +21,9 @@ from ..core.witness import parity
 from .numeric import numeric, with_steps, speculation, spec_totals, with_spec
 from inspect import isawaitable
 from .runtime import SCHEDULER_KEYS
-from .vllm_ascend import to_wire, from_wire, assigned_devices, excluded_window
+from ..core.protocol import TARGETED_TRANSITIONS, WITNESS_OPS
+from ..core.wire import to_wire, _unpack_row
+from .vllm_ascend import assigned_devices, excluded_window
 
 
 class Admission:
@@ -135,23 +137,8 @@ class AsyncVllmAscendHotSwapAdapter:
                 if not all(map(strict_rpc_ok, rows)):
                     raise RecoveryRequired("negative worker acknowledgement")
                 return rows
-            cls = (
-                RankWitness
-                if op
-                in (
-                    "arm",
-                    "active",
-                    "restored",
-                    "post_apply",
-                    "restart",
-                    "trial_open",
-                    "trial_check",
-                    "trial_start",
-                    "trial_stop",
-                )
-                else RankReceipt
-            )
-            return [from_wire(r, cls) for r in rows]
+            cls = RankWitness if op in WITNESS_OPS else RankReceipt
+            return [_unpack_row(r, cls) for r in rows]
         except Exception as e:
             raise RecoveryRequired("uncertain collective") from e
 
@@ -230,7 +217,7 @@ class AsyncVllmAscendHotSwapAdapter:
             self.scheduler_tx = None
 
     async def transition(self, env, op, base, target=None, *, replace=False, preserve_prewarm=False):
-        if op in ("activate", "commit", "clean") and target != env.manifest_digest:
+        if op in TARGETED_TRANSITIONS and target != env.manifest_digest:
             raise FencedError("wrong target")
         rows = await self.rpc(op, env, base, replace_workers=replace, preserve_prewarm=preserve_prewarm)
         await self._scheduler_transition(env, op, rows)

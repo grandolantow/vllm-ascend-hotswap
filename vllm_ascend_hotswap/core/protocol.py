@@ -1,6 +1,6 @@
 """Engine boundary. Only CPU compilation may be performed before pause."""
 
-from typing import Protocol, runtime_checkable, Any, Literal, Sequence
+from typing import Protocol, runtime_checkable, Any, Literal, Sequence, get_args
 from .types import (
     TxEnvelope,
     PauseReceipt,
@@ -13,18 +13,16 @@ from .types import (
 )
 from dataclasses import dataclass
 
-TransitionOp = Literal["inspect", "activate", "clean", "commit", "abort"]
-WitnessStage = Literal[
-    "arm",
-    "post_apply",
-    "active",
-    "restored",
-    "restart",
-    "trial_open",
-    "trial_start",
-    "trial_stop",
-    "trial_check",
-]
+TargetedTransition = Literal["activate", "commit", "clean"]
+TransitionOp = Literal["inspect", TargetedTransition, "abort"]
+GraphWitnessStage = Literal["arm", "post_apply", "active", "restored", "restart"]
+TrialOp = Literal["trial_open", "trial_start", "trial_stop", "trial_check"]
+WitnessStage = Literal[GraphWitnessStage, TrialOp]
+
+WITNESS_STAGES = frozenset(get_args(GraphWitnessStage))
+TRIAL_OPS = frozenset(get_args(TrialOp))
+WITNESS_OPS = WITNESS_STAGES | TRIAL_OPS
+TARGETED_TRANSITIONS = frozenset(get_args(TargetedTransition))
 
 
 @runtime_checkable

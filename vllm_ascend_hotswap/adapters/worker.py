@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from ..core.binding import CallCounters, HotBinder, compile_slot
 from ..core.graph_bank import GraphBankPool
-from ..core.protocol import CommandFence
+from ..core.protocol import CommandFence, TARGETED_TRANSITIONS, TRIAL_OPS, WITNESS_STAGES
 from ..core.tiering import plan_patch
 from ..core.types import (
     ConsistencyError,
@@ -284,7 +284,7 @@ class Worker:
             if was_paused:
                 self.release()
             return True
-        if op in ("arm", "post_apply", "active", "restored", "restart"):
+        if op in WITNESS_STAGES:
             snapshot = self.snapshot()
             if op == "active" and flush_after:
                 self.flush()
@@ -345,10 +345,10 @@ class Worker:
         if (
             self._active_tx_id != env.tx_id
             or self.target != env.manifest_digest
-            or (not op.startswith("trial_") and base != self.old[0].version)
+            or (op not in TRIAL_OPS and base != self.old[0].version)
         ):
             raise FencedError("wrong transaction")
-        if op in ("trial_open", "trial_start", "trial_stop", "trial_check"):
+        if op in TRIAL_OPS:
             if not self.activated or self.manifest["kind"] != "stage":
                 raise FencedError("trial not active")
             if op == "trial_start":
@@ -546,7 +546,7 @@ class SerialAdapter:
     async def transition(
         self, envelope, op, base_version, target_version=None, *, replace=False, preserve_prewarm=False
     ):
-        if op in ("activate", "commit") and target_version != envelope.manifest_digest:
+        if op in TARGETED_TRANSITIONS and target_version != envelope.manifest_digest:
             raise FencedError("wrong target")
         return self.rpc(
             envelope, op, base_version, replace_workers=replace, preserve_prewarm=preserve_prewarm

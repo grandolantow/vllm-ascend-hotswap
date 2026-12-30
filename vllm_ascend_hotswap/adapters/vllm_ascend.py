@@ -2,11 +2,9 @@
 
 from contextlib import contextmanager, nullcontext
 import gc
-from dataclasses import is_dataclass, replace
-from enum import Enum
+from dataclasses import replace
 import json
-from types import MethodType, ModuleType, UnionType
-from typing import get_args, get_origin
+from types import MethodType, ModuleType
 import weakref
 import copy
 import hashlib
@@ -42,7 +40,6 @@ from ..core.types import (
     RankReceipt,
     strict_rpc_ok,
     TxEnvelope,
-    PlanResult,
 )
 
 from .attach import assigned_devices, adopt_base, rank_identity, check_owners, managers
@@ -58,7 +55,8 @@ from .compiler import (
     _patch_vllm_envs as _patch_vllm_envs,
 )
 from collections import Counter
-from typing import Union, get_type_hints
+from ..core.protocol import WITNESS_OPS
+from ..core.wire import from_wire as from_wire, _unpack_row as _unpack_row, _unpack_plan as _unpack_plan
 
 
 def hsb_memory(devices=None, *, npu=None):
@@ -1732,35 +1730,6 @@ class VllmWorker(Worker):
             self.compiler = replace(self.compiler, region_nodes={})
 
 
-def from_wire(data, cls):
-    """Use local schema types only, never a remote type tag."""
-    origin = get_origin(cls)
-    if data is None:
-        if is_dataclass(cls):
-            raise TypeError(f"missing {cls.__name__} payload")
-        return None
-    if origin in (UnionType, Union):
-        return from_wire(data, get_args(cls)[0])
-    if origin in (tuple, frozenset):
-        return origin(from_wire(v, get_args(cls)[0]) for v in data)
-    if is_dataclass(cls) and not isinstance(data, cls):
-        if not isinstance(data, dict):
-            raise TypeError(f"invalid {cls.__name__} payload")
-        schema = get_type_hints(cls)
-        return cls(**{k: from_wire(v, schema[k]) for k, v in data.items()})
-    if isinstance(cls, type) and issubclass(cls, Enum):
-        return cls(data)
-    return data
-
-
-def _unpack_row(data, cls):
-    return from_wire(data, cls)
-
-
-def _unpack_plan(data):
-    return from_wire(data, PlanResult)
-
-
 class HybridRsiVllmExtension(SleepExtension):
     """vLLM worker_extension_cls mixin. No CUDA/NPU initialization on import."""
 
@@ -1994,11 +1963,7 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
             kwargs["flush_after"] = True
         rows = self._collect(self.route, op, envelope, *args, **kwargs)
         if op not in ("pause", "resume"):
-            cls = (
-                RankWitness
-                if op in ("arm", "post_apply", "active", "restored", "restart")
-                else RankReceipt
-            )
+            cls = RankWitness if op in WITNESS_OPS else RankReceipt
             try:
                 rows = [_unpack_row(r, cls) for r in rows]
             except (TypeError, KeyError, ValueError) as exc:
