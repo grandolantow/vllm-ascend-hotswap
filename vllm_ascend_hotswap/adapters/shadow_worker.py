@@ -179,6 +179,9 @@ def _compile_unit(spec, device):
             binding_digest=binding,
             regions=fx.regions,
             serialized_regions=fx.serialized_regions,
+            finalize_lowering=not bool(
+                getattr(sys.modules.get("vllm.envs"), "VLLM_USE_MEGA_AOT_ARTIFACT", False)
+            ),
             matches=fx.matches,
             nodes=fx.nodes,
             slots=fx.slots,

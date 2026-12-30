@@ -366,12 +366,15 @@ class Native(unittest.TestCase):
                 with self.assertRaisesRegex(ConsistencyError, "NATIVE_DSO_BUDGET_EXCEEDED"):
                     verifier.verify_static(other)
 
-    def test_failure_before_module_creation_does_not_charge(self):
+    def test_pyinit_failure_reserves_budget_before_module_creation(self):
         self.v.max_loaded_artifacts = 1
         meta = self.v.verify_static(self.ref)
         with patch("importlib.util.module_from_spec", side_effect=ImportError), self.assertRaises(ImportError):
             self.v.load(meta)
-        self.v.verify_static(publish(self.root, image(artifact_tag="0x2")))
+        with self.assertRaisesRegex(ConsistencyError, "NATIVE_DSO_BUDGET_EXCEEDED"):
+            self.v.verify_static(publish(self.root, image(artifact_tag="0x2")))
+        with self.assertRaisesRegex(ConsistencyError, "post-load"):
+            self.v.load(meta)
 
     def test_cann_versioned_root_and_cfg(self):
         from vllm_ascend_hotswap.adapters import native

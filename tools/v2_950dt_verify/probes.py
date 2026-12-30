@@ -261,7 +261,7 @@ def contamination(worker, case):
                 identity,
                 "boot-contamination",
                 path.read_bytes(),
-                dict(regions={"boot": sha}, nodes=[sha], matches={}),
+                dict(regions={"boot": sha}, serialized_regions={"boot": sha}, nodes=[sha], matches={}),
             )
             unit = store.root / key / "unit.aot"
             store.open(key, identity)

@@ -292,7 +292,6 @@ class TrialLifecycle:
                 else:
                     self._write_trial(tx, decision="abort", evidence_ref=None)
                     rst = await self._abort_and_verify_restore(t.context, RestorationMode.TRIAL_ABORT)
-                await self._call(t.context, self.adapter.resume)
                 state = "COMMITTED" if commit else "RESTORED"
                 result = dict(
                     tx_id=tx,
@@ -307,6 +306,7 @@ class TrialLifecycle:
                     if expired:
                         result["reason"] = "TTL_EXPIRED"
                 self.ledger.finish(tx, state, result, state=state, receipt=result)
+                await self._resume_finished(t.context)
                 self._forget()
                 self._reclaim_database()
                 return result

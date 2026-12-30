@@ -110,6 +110,40 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
             adapter.infer({})
 
+    async def check_finish_failure(self, action):
+        tx, adapter = self.serial()
+        if action in ("commit", "trial_abort"):
+            trial = (await tx.stage(self.f.intent))["tx_id"]
+            decision = tx.commit(trial, evidence_ref="gate") if action == "commit" else tx.abort(trial)
+        else:
+            if action == "abort":
+                self.f.w.fault = "activate"
+            decision = tx.apply(self.f.intent)
+
+        def fail(*args, **kwargs):
+            with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+                adapter.infer({})
+            raise sqlite3.OperationalError("finish failed")
+
+        with patch.object(tx.ledger, "finish", fail), self.assertRaisesRegex(RecoveryRequired, "finish failed"):
+            await decision
+        self.assertTrue(tx.pending)
+        self.assertTrue(tx.recovery_required)
+        with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+            adapter.infer({})
+
+    async def test_trial_commit_finish_failure(self):
+        await self.check_finish_failure("commit")
+
+    async def test_trial_abort_finish_failure(self):
+        await self.check_finish_failure("trial_abort")
+
+    async def test_apply_abort_finish_failure(self):
+        await self.check_finish_failure("abort")
+
+    async def test_apply_commit_finish_failure(self):
+        await self.check_finish_failure("apply")
+
     async def test_trial_admission_only_after_verified_transitions(self):
         tx, adapter = self.serial("trial_stop")
         tx_id = (await tx.stage(self.f.intent))["tx_id"]
@@ -128,7 +162,7 @@ class Validation(unittest.TestCase):
         for token, lp in ((-1, -22), (False, -21), (21, float("nan")), (21, float("-inf")), (21, 0.1)):
             with self.assertRaises(ConsistencyError):
                 numeric.ranked([NS(logprobs=[{token: NS(rank=21, logprob=lp), **row}])])
-        for token, lp in ((-3, -20), (20, float("nan")), (20, 1)):
+        for token, lp in ((-3, -20), (20, float("nan")), (20, 1), (20, -0.5)):
             tail = dict(row)
             del tail[20]
             tail[token] = NS(rank=20, logprob=lp)
@@ -169,12 +203,17 @@ class Validation(unittest.TestCase):
         self.assertNotEqual(key(), key((object(), 8)))
 
     def test_rotary_needs_two_distinct_norms_per_consumer(self):
-        def analyze(groups):
+        def analyze(groups, *, same_branch=False, separate_splits=False):
             nodes = []
             for count in groups:
                 consumer = NS(target="rotary", args=(), users=[])
-                for _ in range(count):
-                    norm = NS(target="npu_rms_norm", args=(), users=[])
+                for index in range(count):
+                    if index == 0 or separate_splits:
+                        split = NS(target="split", args=(), users=[])
+                        nodes.append(split)
+                    branch = NS(target="getitem", args=(split, 0 if same_branch else index), users=[])
+                    nodes.append(branch)
+                    norm = NS(target="npu_rms_norm", args=(branch,), users=[])
                     item = NS(target="getitem", args=(norm, 0), users=[consumer])
                     norm.users = [item]
                     consumer.args += (item,)
@@ -186,6 +225,9 @@ class Validation(unittest.TestCase):
 
         valid = analyze([2])
         compiler.validate_w8a8_fusions(valid)
+        for bad in (analyze([2], same_branch=True), analyze([2], separate_splits=True)):
+            with self.assertRaises(ConsistencyError):
+                compiler.validate_w8a8_fusions(bad)
         for groups in ([1], [1, 1], [3], [2, 1]):
             with self.assertRaises(ConsistencyError):
                 compiler.validate_w8a8_fusions(analyze(groups))
@@ -193,9 +235,14 @@ class Validation(unittest.TestCase):
             compiler.validate_w8a8_fusions(valid, analyze([2, 2]))
 
     def test_w8a8_uses_quantizer_metadata(self):
-        for q in ("ascend", "modelslim", "w8a8"):
-            self.assertTrue(compiler.is_w8a8(NS(model_config=NS(quantization=q))))
-            self.assertTrue(compiler.is_w8a8(NS(quant_config={"quant_method": q})))
+        for provider in ("ascend", "modelslim"):
+            model = NS(model="arbitrary/path", quantization=provider)
+            self.assertFalse(compiler.is_w8a8(NS(model_config=model)))
+            for precision in ("BF16", "W4A16", "W8A8_STATIC"):
+                quant = NS(quant_description={"layer.weight": precision})
+                cfg = NS(model_config=model, quant_config=quant)
+                self.assertEqual(compiler.is_w8a8(cfg), precision == "W8A8_STATIC")
+        self.assertTrue(compiler.is_w8a8(NS(quant_config={"quant_method": "w8a8"})))
         self.assertFalse(compiler.is_w8a8(NS(model_config=NS(quantization=None)), "Qwen3.8-27B"))
         self.assertFalse(compiler.is_w8a8(NS(model_config=NS(quantization="deepseek_v4_fp8"))))
         self.assertTrue(compiler.is_w8a8(NS(), "Qwen-W8A8"))

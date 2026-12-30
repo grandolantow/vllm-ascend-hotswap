@@ -31,6 +31,8 @@ def ranked(outputs):
             items = sorted(entries[-20:], key=lambda pair: pair[1].rank)
             if [v.rank for _, v in items] != list(range(1, 21)):
                 raise ConsistencyError(f"missing or duplicate Top-20 ranks: {ranks}")
+            if any(left.logprob < right.logprob for (_, left), (_, right) in zip(items, items[1:])):
+                raise ConsistencyError("Top-20 support or order mismatch")
             if len(entries) == 21:
                 sampled = entries[0]
                 if sampled[1].rank == 1 and sampled[1].logprob == items[0][1].logprob:

@@ -64,18 +64,22 @@ def _norm_consumers(items, rotary=None):
     return ends
 
 
-def _split_producer(node):
-    """A Q/K norm is fusible only when layout operations separate it from the split."""
+def _split_branch(node):
+    """Follow only layout operations to a concrete index of a split output."""
     for _ in range(9):
-        target = str(node.target).lower()
-        if re.search(r"(?:^|[. '])split(?:_with_sizes)?(?:$|[. '])", target):
-            return True
-        if not re.search(r"(?:^|[. '])(?:view|_unsafe_view|reshape|getitem)(?:$|[. '>])", target):
-            return False
-        if not node.args or not hasattr(node.args[0], "target"):
-            return False
-        node = node.args[0]
-    return False
+        target = str(getattr(node, "target", "")).lower()
+        args = getattr(node, "args", ())
+        if re.search(r"(?:^|[. '])getitem(?:$|[. '>])", target):
+            if len(args) != 2 or type(args[1]) is not int or args[1] < 0:
+                return None
+            producer = str(getattr(args[0], "target", "")).lower()
+            if re.search(r"(?:^|[. '])split(?:_with_sizes)?(?:$|[. '>])", producer):
+                return id(args[0]), args[1]
+            return None
+        if not args or not re.search(r"(?:^|[. '])(?:view|_unsafe_view|reshape)(?:$|[. '>])", target):
+            return None
+        node = args[0]
+    return None
 
 
 def _rotary_path(node):
@@ -191,11 +195,12 @@ def _analyze_fx_graph(gm, *, trace=None, slots=None, implementations=None):
         ends = _norm_consumers(items, rotary)
         add = group == "add_rmsnorm_quant"
         x = node.args[0] if node.args else kwargs.get("x")
-        if not add and ends == {"rotary"} and hasattr(x, "target") and not _split_producer(x):
+        branch = _split_branch(x) if not add and ends == {"rotary"} else None
+        if not add and ends == {"rotary"} and (branch is None or len(rotary) != 1):
             matches["unclassified_norms"] += 1
         elif ends == ({"quantize"} if add else {"rotary"}):
-            if not add and len(rotary) == 1:
-                rotary_inputs.setdefault(next(iter(rotary)), set()).add(id(node))
+            if not add:
+                rotary_inputs.setdefault(next(iter(rotary)), []).append(branch)
             matches[group + "_norms"] += 1
             matches["fusible_" + group + "_edges"] += 1
         elif ends == {"output"} or (not add and ends == {"quantize"}):
@@ -203,7 +208,10 @@ def _analyze_fx_graph(gm, *, trace=None, slots=None, implementations=None):
         else:
             matches["unclassified_norms"] += 1
     if rotary_inputs:
-        matches["qknorm_rope_pairs"] = sum(len(pair) == 2 for pair in rotary_inputs.values())
+        matches["qknorm_rope_pairs"] = sum(
+            len(pair) == 2 and pair[0][0] == pair[1][0] and pair[0][1] != pair[1][1]
+            for pair in rotary_inputs.values()
+        )
     if trace is not None:
         trace.extend(lines)
     return digest(lines), matches
@@ -213,28 +221,31 @@ def is_w8a8(config, model_ref=""):
     """Use the configured quantizer as well as the model path."""
     from collections.abc import Mapping
 
-    model = getattr(config, "model_config", config)
-    labels = []
-    for owner in (model, config, getattr(model, "hf_config", None)):
-        for field in ("quantization", "quant_config", "quantization_config"):
-            value = getattr(owner, field, None)
-            if isinstance(value, str):
-                labels.append(value.lower())
-            elif value is not None:
-                for key in ("quant_method", "quantization", "quant_type", "method"):
-                    label = value.get(key) if isinstance(value, Mapping) else getattr(value, key, None)
-                    if isinstance(label, str):
-                        labels.append(label.lower())
-                name = getattr(value, "get_name", None)
-                if callable(name) and isinstance(label := name(), str):
-                    labels.append(label.lower())
-    if any("fp8" in label for label in labels):
-        return False
-    return (
-        "w8a8" in str(model_ref).lower()
-        or "w8a8" in str(getattr(model, "model", "")).lower()
-        or any(label in ("ascend", "modelslim") or "w8a8" in label for label in labels)
-    )
+    def field(owner, key):
+        return owner.get(key) if isinstance(owner, Mapping) else getattr(owner, key, None)
+
+    def indicates_w8a8(value):
+        if isinstance(value, Mapping):
+            return any(indicates_w8a8(v) for v in value.values())
+        if isinstance(value, (list, tuple)):
+            return any(indicates_w8a8(v) for v in value)
+        return isinstance(value, str) and "w8a8" in value.lower()
+
+    model = field(config, "model_config") or config
+    if indicates_w8a8(model_ref) or indicates_w8a8(field(model, "model")):
+        return True
+    # Ascend and ModelSlim are providers, each supporting several precisions.
+    for owner in (model, config, field(model, "hf_config")):
+        for quant in (owner, field(owner, "quant_config"), field(owner, "quantization_config")):
+            if isinstance(quant, str) and indicates_w8a8(quant):
+                return True
+            for key in ("quant_description", "quant_method", "quantization", "quant_type", "method"):
+                if indicates_w8a8(field(quant, key)):
+                    return True
+            name = field(quant, "get_name")
+            if callable(name) and indicates_w8a8(name()):
+                return True
+    return False
 
 
 def validate_w8a8_fusions(counts, baseline=None):
@@ -659,14 +670,68 @@ def _cycle_objects():
                 yield obj
 
 
-def _break_compiler_cycles(refs, owners):
-    # Drop only the owning compiler's references to transient fake tensors.
-    # Never mutate graphs, SymNodes, aliased containers or symbolic constraints.
-    for token, (ref, caches) in refs.items():
-        owners[token] -= 1
-        if owners[token]:
+def _cycle_members(retired):
+    """Identify the specific cache -> fake -> mode -> env cycle, never arbitrary referrers."""
+    members = {}
+    internal = {}
+    fake_type = getattr(sys.modules.get("torch._subclasses.fake_tensor"), "FakeTensor", ())
+    for ref, caches in retired:
+        owner = ref()
+        if owner is None:
             continue
-        del owners[token]
+        members[id(owner)] = owner
+        internal[id(vars(owner))] = vars(owner)
+        for name, identity in caches.items():
+            cache = vars(owner).get(name)
+            if id(cache) != identity or type(cache) not in (dict, list):
+                continue
+            internal[id(cache)] = cache
+            for fake in cache.values() if type(cache) is dict else cache:
+                if not isinstance(fake, fake_type):
+                    continue
+                members[id(fake)] = fake
+                internal[id(vars(fake))] = vars(fake)
+                # Storage byte length may own a separate C++ symbolic node.
+                try:
+                    dims = (*fake.shape, *fake.stride(), fake.untyped_storage().nbytes())
+                except (RuntimeError, AttributeError, TypeError):
+                    return {}, {}  # Unsupported layout, ownership cannot be established.
+                for dim in dims:
+                    if type(dim).__name__ == "SymInt":
+                        internal[id(dim.node)] = dim.node
+    return members, internal
+
+
+def _exclusive_cycle(members, internal):
+    # Inspect the entire set before changing any owner. A retained FX node,
+    # foreign mode, or another bank's cache vetoes retirement of the group.
+    if any(
+        r is not members and id(r) not in internal and id(r) not in members
+        for r in gc.get_referrers(*members.values())
+    ):
+        return False
+    # CPython fast locals and C extensions need not show up in get_referrers.
+    # Count only known inbound edges plus members, the loop local and getrefcount.
+    edges = Counter()
+    for source in internal.values():
+        edges.update(id(x) for x in gc.get_referents(source) if id(x) in members)
+    for obj in members.values():
+        if sys.getrefcount(obj) != edges[id(obj)] + 3:
+            return False
+    return True
+
+
+def _break_compiler_cycles(refs, owners):
+    retired = []
+    for token, record in refs.items():
+        owners[token] -= 1
+        if not owners[token]:
+            del owners[token]
+            retired.append(record)
+    members, internal = _cycle_members(retired)
+    if not members or not _exclusive_cycle(members, internal):
+        return
+    for ref, caches in retired:
         owner = ref()
         if owner is None:
             continue
@@ -888,6 +953,8 @@ class NativeCompilerCacheHook:
         self.shadow_sha = ""
         self.expected_units = 0
         self._loader_guard = None
+        self._loading_thread = None
+        self._load_budget = 0
         self._last_targets = []
         self._boot_aot_allow = {}
         self._disabled_aot = set()
@@ -1032,7 +1099,10 @@ class NativeCompilerCacheHook:
                         or hashlib.sha256(payload).hexdigest() != manifest["artifact_sha256"]
                     ):
                         raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
+                    from .artifact_store import finalize_policy
+
                     fx = manifest["fx"]
+                    require_lowering = finalize_policy(fx, manifest)
                     self.observe.restore(
                         fx["regions"].copy(),
                         Counter(fx["matches"]),
@@ -1057,11 +1127,13 @@ class NativeCompilerCacheHook:
                         if hasattr(self.authorized, "disable_guard_check"):
                             self.authorized.disable_guard_check()
                         compiled_fn = self.authorized._artifacts.compiled_fn
-                        require_lowering = getattr(compiled_fn, "_fake_mode", None) is not None
+                        require_lowering = (
+                            require_lowering or getattr(compiled_fn, "_fake_mode", None) is not None
+                        )
                         with (
                             maybe_use_cudagraph_partition_wrapper(wrapper.vllm_config),
                             self.observe.shadow_finalize(
-                                fx.get("serialized_regions") or fx["regions"],
+                                fx["serialized_regions"],
                                 require_lowering=require_lowering,
                             ),
                         ):

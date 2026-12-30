@@ -361,6 +361,7 @@ class Trials(unittest.IsolatedAsyncioTestCase):
             )
         )
         fx = dict(FX, binding_digest=digest([]), regions={"0": region("fx_ir", "0", "b" * 64)})
+        fx.update(finalize_lowering=False, serialized_regions=fx["regions"].copy())
         f.cfg.engram_config={"cpu_offload":True,"dp_shared_memory":True}
         def compile_unit(spec,*args):
             self.assertEqual(spec["factory_config"]["engram_config"],f.cfg.engram_config)
@@ -519,7 +520,10 @@ class Trials(unittest.IsolatedAsyncioTestCase):
         await self.crash("resume")
 
 
-FX = dict(nodes={"0": [["op"]]}, regions={"0": "graph"}, matches={}, slots=[], slot_regions={})
+FX = dict(
+    nodes={"0": [["op"]]}, regions={"0": "graph"}, serialized_regions={"0": "graph"},
+    matches={}, slots=[], slot_regions={},
+)
 SPEC = dict(identity={"clean_flag": False}, aot=True, clean_pair=False, w8a8=False)
 
 
@@ -569,7 +573,7 @@ class ShadowFinalization(unittest.TestCase):
             compilation_mode="3",
             artifact_sha256=hashlib.sha256(payload).hexdigest(),
             canonical_fx_digest=digest(regions),
-            fx=dict(FX, nodes={"0": trace}, regions=regions, matches=matches),
+            fx=dict(FX, nodes={"0": trace}, regions=regions, serialized_regions=regions.copy(), matches=matches),
         )
         self.sealed = self.manifest, payload
         self.unit = Mock()
@@ -593,6 +597,23 @@ class ShadowFinalization(unittest.TestCase):
             self.load()
         self.assertIsNone(self.hook._loading_thread)
         self.assertFalse(hasattr(self.hook.observe._finalizing, "verify"))
+
+    def test_missing_fake_mode_does_not_authorize_empty_lowering(self):
+        del self.compiled._fake_mode
+        self.compiled.finalize_loading.side_effect = None
+        self.reject()
+
+    def test_fake_mode_overrides_packaged_flag(self):
+        self.manifest["finalize_lowering"] = False
+        self.compiled.finalize_loading.side_effect = None
+        self.reject()
+
+    def test_mismatched_serialized_region_set_rejected_before_load(self):
+        regions = self.manifest["fx"]["regions"]
+        regions["1"] = dict(regions["0"], region_key="1")
+        self.manifest["canonical_fx_digest"] = digest(regions)
+        self.reject()
+        self.torch.compiler.load_compiled_function.assert_not_called()
 
     def test_lowering_required_even_if_finalizer_silently_returns(self):
         self.compiled.finalize_loading.side_effect = None
@@ -709,6 +730,7 @@ class ShadowFinalization(unittest.TestCase):
         regions = self.manifest["fx"]["regions"]
         regions["1"] = dict(regions["0"], region_key="1")
         self.manifest["canonical_fx_digest"] = digest(regions)
+        self.manifest["fx"]["serialized_regions"] = regions.copy()
         self.reject()
 
     def test_extra_lowering_rejected(self):
@@ -1047,8 +1069,21 @@ class Artifacts(unittest.TestCase):
 
     def test_match(self):
         m, unit = self.store.open(self.key, self.identity)
+        self.assertTrue(m["finalize_lowering"])
         self.assertEqual(unit, b"unit")
         self.assertEqual(m["artifact_sha256"], hashlib.sha256(unit).hexdigest())
+
+    def test_publish_requires_complete_serialized_regions(self):
+        with self.assertRaises(CompiledOpBypassError):
+            self.store.publish(self.identity, "j", b"unit", dict(FX, regions={"0": "a", "1": "b"}))
+
+    def test_open_rechecks_serialized_regions_even_for_registered_manifest(self):
+        # Simulate a malformed artifact published by an older producer.
+        malformed = dict(FX, regions={"0": "a", "1": "b"})
+        with patch("vllm_ascend_hotswap.adapters.artifact_store.finalize_policy", return_value=True):
+            key = self.store.publish(self.identity, "j", b"unit", malformed)
+        with self.assertRaises(CompiledOpBypassError):
+            self.store.open(key, self.identity)
 
     def test_wrong_inputs(self):
         for key in self.identity:

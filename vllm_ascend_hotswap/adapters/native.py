@@ -282,9 +282,9 @@ class NativeArtifactVerifier:
                     spec = importlib.util.spec_from_file_location(name, ref.path)
                     # create_module can already run dlopen and PyInit.
                     check_path()
+                # PyInit can raise after dlopen, before a module object is returned.
+                self._quarantined[ref.sha256] = None
                 mod = importlib.util.module_from_spec(spec)
-                # create_module already executed dlopen. Never retry a partially
-                # initialized image or free its budget slot on a later failure.
                 self._quarantined[ref.sha256] = mod
                 if not proc_fd:
                     check_path()

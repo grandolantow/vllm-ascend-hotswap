@@ -236,6 +236,13 @@ class TxLedger:
             self._clear(tx)
         self._owned_tx = None
 
+    def fence_failed_resume(self, tx, kind, target):
+        """A lost resume ACK requires restart even after a durable terminal decision."""
+        with self.atomic():
+            self.db.execute("INSERT INTO pending VALUES(1,?,?,?,?)", (tx, kind, target, time()))
+            if self.record(tx):
+                self._put_trial(tx, state="RECOVERY_REQUIRED", receipt=None)
+
     def confirm_restart(self, tx, inspection_tx, rows, version, epoch, witness):
         with self.atomic(tx, restart=True):
             self._save(rows, head=version, epoch=epoch)

@@ -67,14 +67,51 @@ def real_symbolic_cycle():
     assert env.tracked_fakes and mode.dispatch_cache
     shared()
     assert not owners
-    assert not env.tracked_fakes and not env.fake_tensor_cache and not mode.dispatch_cache
+    assert env.tracked_fakes == [fake] and env.fake_tensor_cache["key"] is fake
+    assert mode.dispatch_cache["key"] is fake
     assert mode.shape_env is env and size.node.shape_env is env
     assert node.meta["val"] is fake and foreign.meta == {"external": True}
     assert mode.fake_tensor_converter is not None
     assert prior.guards == ["boot"] and later.guards == ["other bank"]
+    # Drop this caller-owned cycle explicitly, then retire an orphaned one.
+    env.tracked_fakes.clear()
+    env.fake_tensor_cache.clear()
+    mode.dispatch_cache.clear()
     del env, mode, size, fake, node, gm
     gc.collect()
     assert envref() is None and fakeref() is None
+
+    def orphan():
+        journal = compiler.CompileResources([], torch._dynamo, owners)
+        env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=env)
+        with mode:
+            fake = torch.empty((env.create_unbacked_symint(),))
+        env.tracked_fakes = [fake]
+        env.fake_tensor_cache["key"] = fake
+        mode.dispatch_cache = {"key": fake}
+        journal.track_graph(NS(graph=NS(nodes=[NS(meta={"val": fake})])))
+        journal.finish([])
+        return journal, weakref.ref(env), weakref.ref(mode), weakref.ref(fake)
+
+    for keep in ("env", "mode"):
+        journal, envref, moderef, fakeref = orphan()
+        held = envref() if keep == "env" else moderef()
+        gc.collect()
+        journal()
+        assert envref().tracked_fakes[0] is fakeref()
+        assert envref().fake_tensor_cache["key"] is fakeref()
+        assert moderef().dispatch_cache["key"] is fakeref()
+        moderef().dispatch_cache.clear()
+        envref().fake_tensor_cache.clear()
+        envref().tracked_fakes.clear()
+        del held
+
+    journal, envref, moderef, fakeref = orphan()
+    gc.collect()
+    assert envref() is not None and moderef() is not None and fakeref() is not None
+    journal()
+    assert envref() is None and moderef() is None and fakeref() is None
 
 
 class CycleOwnership(unittest.TestCase):

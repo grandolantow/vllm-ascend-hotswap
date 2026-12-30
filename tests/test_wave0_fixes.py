@@ -336,10 +336,11 @@ class Candidates(unittest.TestCase):
                     args[0].users.append(node)
                 return node
 
-            x = add("getitem", add("aten.split_with_sizes.default"), 0)
+            split = add("aten.split_with_sizes.default")
+            x = add("getitem", split, 0)
             x = add(producer, add("view", x))
             rotary = add("rotary", add("getitem", add("npu_rms_norm", x), 0))
-            k = add("getitem", add("aten.split_with_sizes.default"), 1)
+            k = add("getitem", split, 1)
             key = add("getitem", add("npu_rms_norm", k), 0)
             key.users.append(rotary)
             rotary.args += (key,)

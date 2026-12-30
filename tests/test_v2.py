@@ -1686,7 +1686,15 @@ class Hardening(unittest.TestCase):
         nodes = []
         for norm, consumer in [("add_rms_norm_bias", "quantize"), ("npu_rms_norm", "rotary")]:
             for index in range(128):
-                n = node(norm)
+                if consumer == "rotary":
+                    if index % 2 == 0:
+                        split = node("split")
+                        nodes.append(split)
+                    branch = node("getitem", split, index % 2)
+                    nodes.insert(len(nodes) - index % 2, branch)
+                    n = node(norm, branch)
+                else:
+                    n = node(norm)
                 view = node("getitem", n, 0)
                 q = node(consumer, view)
                 n.users = [view]
@@ -2565,8 +2573,8 @@ assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
 
         nodes = []
 
-        def norm(target, *path):
-            n = NS(target=target, args=(), users=[])
+        def norm(target, *path, source=None):
+            n = NS(target=target, args=() if source is None else (source,), users=[])
             view = NS(target="getitem", args=(n, 0), users=[])
             n.users = [view]
             nodes.extend([n, view])
@@ -2582,7 +2590,14 @@ assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
         qk = "npu_rms_norm"
         quant = [norm(add, "npu_quantize.default") for _ in range(127)]
         norm(add, "output")
-        rotary = [norm(qk, "view", "aten._unsafe_view.default", "npu_rotary_mul") for _ in range(128)]
+        rotary = []
+        for _ in range(64):
+            split = NS(target="split", args=(), users=[])
+            nodes.append(split)
+            for idx in (0, 1):
+                branch = NS(target="getitem", args=(split, idx), users=[])
+                nodes.append(branch)
+                rotary.append(norm(qk, "view", "aten._unsafe_view.default", "npu_rotary_mul", source=branch))
         for q, k in zip(rotary[::2], rotary[1::2]):
             q_view, k_view = q.users[0].users[0], k.users[0].users[0]
             shared = q_view.users[0]

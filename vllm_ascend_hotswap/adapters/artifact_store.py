@@ -14,6 +14,20 @@ def require(ok):
         raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
 
 
+def finalize_policy(fx, manifest=None):
+    """Every input region needs its own sealed post-lowering fingerprint."""
+    regions = fx.get("regions")
+    serialized = fx.get("serialized_regions")
+    require(isinstance(regions, dict) and regions and isinstance(serialized, dict))
+    require(serialized.keys() == regions.keys())
+    policy = fx.get("finalize_lowering", True)
+    if manifest is not None:
+        policy = manifest.get("finalize_lowering", policy)
+        require(fx.get("finalize_lowering", policy) is policy)
+    require(type(policy) is bool)
+    return policy
+
+
 class ArtifactStore:
     def __init__(self, root=None, capacity=2):
         self.temp = tempfile.TemporaryDirectory(prefix="vahs-shadow-", dir=root)
@@ -33,7 +47,8 @@ class ArtifactStore:
             shutil.rmtree(self.root / key, ignore_errors=True)
 
     def publish(self, identity, job, artifact, fx):
-        require(artifact and fx["regions"] and fx["nodes"])
+        policy = finalize_policy(fx)
+        require(artifact and fx["nodes"])
         sha = sha256(artifact).hexdigest()
         key = digest([identity, sha, fx])
         manifest = dict(
@@ -44,6 +59,7 @@ class ArtifactStore:
             canonical_fx_digest=digest(fx["regions"]),
             fusion_matches=fx["matches"],
             fx=fx,
+            finalize_lowering=policy,
             expected_load_units=1,
             builder_job_id=job,
             completion_status="complete",
@@ -99,6 +115,7 @@ class ArtifactStore:
         raw = read("manifest.json")
         require(sha256(raw).hexdigest() == self.registry[key])
         m = json.loads(raw)
+        require(m.get("finalize_lowering") is finalize_policy(m["fx"]))
         data = read("unit.aot")
         sha = sha256(data).hexdigest()
         require(
