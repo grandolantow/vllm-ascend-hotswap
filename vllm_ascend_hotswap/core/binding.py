@@ -334,8 +334,9 @@ def scan_references(
                 continue
             seen.add(cls)
             children.extend(cls.__subclasses__())
-            if any(id(v) == id(old) for v in vars(cls).values()):
-                raise EscapedReferenceError("subclass alias")
+            for v in vars(cls).values():
+                if v is old:
+                    raise EscapedReferenceError("subclass alias")
     for inst in {id(i): i for i in instances if i is not None}.values():
         for name in getattr(inst, "__dict__", {}):
             value = vars(inst)[name]
