@@ -419,11 +419,7 @@ class HotSwapTransactionController:
                     self._rows(done, "abort", base)
                     self._compare(done)
                     report = None
-                    verdict = (
-                        Verdict.RECOMPILED_VERIFIED
-                        if plan.requires_compiler_invalidation
-                        else Verdict.HOT_VERIFIED
-                    )
+                    verdict = Verdict.PREWARMED
                     decided = True
                 else:
                     activated = await timed(
@@ -466,6 +462,7 @@ class HotSwapTransactionController:
                             raise ConsistencyError("activation/witness mismatch")
                     phase["verify_ms"] = (monotonic_ns() - verify) / 1e6
                     if plan.recapture_clean_graph:
+                        marked = report
                         clean = await timed(
                             "clean_recapture_ms", self.adapter.transition, "clean", base, target
                         )
@@ -494,6 +491,11 @@ class HotSwapTransactionController:
                                 "INSERT OR IGNORE INTO versions VALUES(?,?)", (target, canonical(body))
                             )
                         self._save(report.ranks)
+                        if plan.recapture_clean_graph:
+                            self.db.execute(
+                                "INSERT INTO witnesses(tx,stage,body) VALUES(?,?,?)",
+                                (tx, "marked", canonical(marked)),
+                            )
                         self.db.execute(
                             "INSERT INTO witnesses(tx,stage,body) VALUES(?,?,?)",
                             (tx, "active", canonical(report)),
@@ -508,14 +510,30 @@ class HotSwapTransactionController:
                             raise RecoveryRequired("served graph changed after verification")
                 await self._call(self.adapter.resume)
                 with self.db:
-                    self._event("committed" if report else "prewarmed")
+                    self._event(
+                        "committed" if report else "prewarmed",
+                        dict(
+                            verdict=verdict.value,
+                            version=self.head,
+                            staged_version=target if not report else None,
+                        ),
+                    )
                     self.db.execute("DELETE FROM pending")
                 self._reclaim_database()
                 end = monotonic_ns()
                 timings = PhaseTimings(
                     **phase, pause_to_resume_ms=(end - pause) / 1e6, wall_ms=(end - start) / 1e6
                 )
-                return TxReceipt(tx, verdict, self.head, self.epoch, plan.effective_tier, timings, report)
+                return TxReceipt(
+                    tx,
+                    verdict,
+                    self.head,
+                    self.epoch,
+                    plan.effective_tier,
+                    timings,
+                    report,
+                    staged_version=target if kind == "prewarm" else None,
+                )
             except BaseException as exc:
                 uncertain = (
                     TimeoutError,

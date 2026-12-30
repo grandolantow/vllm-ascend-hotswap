@@ -131,12 +131,27 @@ def plan_patch(intent, caps, *, escaped_references=(), rollback_of=None):
         raise ConsistencyError("rollback is not the committed inverse")
     graph_edits = set()
     symbols, deleted, reasons = set(), set(), []
+    auxiliary, dependencies = set(), {}
     required = L1
     graph = bool(caps.captured_buckets) and not caps.enforce_eager
     for patch in intent.modules:
         changed, removed, startup = analyze_python_ast_diff(patch.original_source, patch.new_source)
         symbols.update(patch.module_name + "." + k for k in changed)
         deleted.update(patch.module_name + "." + k for k in removed)
+        prefix = patch.module_name + "."
+        definitions = _definitions(patch.new_source)
+        for name in changed:
+            if definitions[name][0].startswith(("Assign(", "AnnAssign(")):
+                auxiliary.add(prefix + name)
+        for node in ast.walk(ast.parse(patch.new_source)):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                deps = {
+                    prefix + n.id for n in ast.walk(node) if isinstance(n, ast.Name) and n.id in changed
+                }
+                if deps:
+                    dependencies[prefix + node.name] = sorted(deps)
+                    if deps & auxiliary and node.name in definitions:
+                        symbols.add(prefix + node.name)
         path = patch.rel_path
         if (
             any(
@@ -247,6 +262,39 @@ def plan_patch(intent, caps, *, escaped_references=(), rollback_of=None):
         reasons.append("deleted members")
     if compiled:
         reasons.append("lowered operator")
+    for patch in intent.modules:
+        body = ast.parse(patch.new_source).body
+        imports = {
+            alias.asname or alias.name: f"{node.module}.{alias.name}"
+            for node in body
+            if isinstance(node, ast.ImportFrom)
+            for alias in node.names
+        }
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                target = patch.module_name + "." + node.name
+                uses = {
+                    imports[n.id] for n in ast.walk(node) if isinstance(n, ast.Name) and n.id in imports
+                }
+                if uses & symbols:
+                    dependencies[target] = sorted(set(dependencies.get(target, ())) | (uses & symbols))
+    targets = sorted(symbols - auxiliary)
+    native = [r.target_symbol.replace(":", ".") for r in intent.native_artifacts]
+    if (
+        len(targets) > 16
+        or len(set(native)) != len(native)
+        or len({r.sha256 for r in intent.native_artifacts}) != len(native)
+    ):
+        raise ConsistencyError(
+            "excess or duplicate targets", server_untouched=True, needs_cold_restart=True
+        )
+    inventory = caps.descriptors or {str(n): [n, n] for n in caps.captured_buckets}
+    sizes = intent.launch_updates.get("cuda_graph_bs") if not rollback else None
+    excluded = set()
+    if sizes:
+        unit = 1 if set(sizes) <= {v[1] for v in inventory.values()} else 0
+        excluded = {k for k, v in inventory.items() if v[unit] not in sizes}
+    active = {v[0] for k, v in inventory.items() if k not in excluded}
     return PlanResult(
         required,
         requested,
@@ -262,6 +310,14 @@ def plan_patch(intent, caps, *, escaped_references=(), rollback_of=None):
         tuple(sorted(compiled)),
         tuple(escaped_references),
         reasons=tuple(reasons),
+        captured_buckets=caps.captured_buckets,
+        active_buckets=tuple(sorted(active)),
+        excluded_buckets=tuple(sorted(set(caps.captured_buckets) - active)),
+        descriptors=inventory,
+        excluded_descriptors=tuple(sorted(excluded)),
+        executable_targets=tuple(targets),
+        auxiliary_symbols=tuple(sorted(auxiliary)),
+        dependencies=dependencies,
         launch_updates=intent.launch_updates,
         rollback=rollback,
         recapture_clean_graph=intent.recapture_clean_graph,

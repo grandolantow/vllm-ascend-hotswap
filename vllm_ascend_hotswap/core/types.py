@@ -19,8 +19,9 @@ class HotSwapTier(IntEnum):
 
 
 class Verdict(str, Enum):
-    """7-state terminal lattice (#7 Axiom 1). Bare ok=True is NEVER a valid acceptance verdict."""
+    """Transaction terminal lattice (#7 Axiom 1). Bare ok=True is NEVER a valid acceptance verdict."""
 
+    PREWARMED = "PREWARMED"
     HOT_VERIFIED = "HOT_VERIFIED"
     RECOMPILED_VERIFIED = "RECOMPILED_VERIFIED"
     GENERATION_VERIFIED = "GENERATION_VERIFIED"
@@ -183,7 +184,7 @@ class PhaseTimings:
             + self.clean_verify_ms
             + self.recovery_ms
         )
-        return self.wall_ms >= 0.0 and total <= self.wall_ms * 1.01 + 1e-6
+        return all(t >= 0 for t in vars(self).values()) and total <= self.wall_ms * 1.01 + 1e-6
 
 
 @dataclass(frozen=True)
@@ -205,6 +206,12 @@ class CompilerWitness:
     aot_artifacts_loaded_delta: int = 0
     wrappers_reset_count: int = 0
     aot_compile_disabled_count: int = 0
+    compiler_source: str = "fresh_compile"
+    region_domain: str = ""
+    before_domain: str = ""
+    region_nodes: dict[str, list] = field(default_factory=dict)
+    executable_sha256: str = ""
+    marker_slots: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -263,6 +270,14 @@ class PlanResult:
     launch_updates: dict[str, Any] = field(default_factory=dict)
     rollback: bool = False
     min_replays: int = 2
+    captured_buckets: tuple[int, ...] = ()
+    active_buckets: tuple[int, ...] = ()
+    excluded_buckets: tuple[int, ...] = ()
+    executable_targets: tuple[str, ...] = ()
+    auxiliary_symbols: tuple[str, ...] = ()
+    dependencies: dict[str, list[str]] = field(default_factory=dict)
+    descriptors: dict[str, list[int]] = field(default_factory=dict)
+    excluded_descriptors: tuple[str, ...] = ()
     recapture_clean_graph: bool = False
 
 
@@ -280,18 +295,20 @@ class AdapterCapabilities:
     supports_l4_generation_swap: bool = False
     opaque_ops: tuple[str, ...] = ()
     compiled_lowered_ops: tuple[str, ...] = ()
-    max_banks: int = 3
+    max_banks: int = 2
     eviction_policy: Literal["deferred_on_commit"] = "deferred_on_commit"
-    evict_on_rollback: bool = False
+    evict_on_rollback: bool = True
+    descriptors: dict[str, list[int]] = field(default_factory=dict)
     prefix_cache: bool = False
 
     def __post_init__(self):
         if (
             type(self.max_banks) is not int
-            or self.max_banks < 2
+            or self.max_banks not in (2, 3)
+            or self.evict_on_rollback is not True
             or self.eviction_policy != "deferred_on_commit"
         ):
-            raise ValueError("need at least two committed banks and commit-time eviction")
+            raise ValueError("need two or three banks with rollback eviction")
 
 
 @dataclass(frozen=True)
@@ -359,6 +376,11 @@ class RankWitness:
     markerless: bool = False
     code_fingerprint: str = ""
     base_graph_map: dict[str, int] = field(default_factory=dict)
+    symbol_bucket_markers: dict[str, dict[str, int]] = field(default_factory=dict)
+    symbol_bucket_tags: dict[str, dict[str, int]] = field(default_factory=dict)
+    prefill_calls: int = 0
+    descriptor_graphs: dict[str, int] = field(default_factory=dict)
+    step_ms: tuple[float, ...] = ()
     bucket_replays: dict[str, int] = field(default_factory=dict)
     capture_hits: dict[str, int] = field(default_factory=dict)
     removed_symbols: tuple[str, ...] = ()
@@ -411,6 +433,16 @@ class ProbeOutcome:
     max_abs_logit_diff: float | None = None
     p99_abs_logprob_diff: float | None = None
     mean_kl: float | None = None
+    top20: tuple = ()
+    expected_top20: tuple = ()
+    topk_mismatch: int = 0
+    step_ms: tuple[float, ...] = ()
+    step_count: int = 0
+    spec_proposed_tokens: int | None = None
+    spec_accepted_tokens: int | None = None
+    spec_accept_rate: float | None = None
+    timing_source: str = ""
+    excluded_descriptor: str = ""
 
 
 @dataclass(frozen=True)
@@ -449,6 +481,16 @@ class TxReceipt:
     phase_timings: PhaseTimings
     witness: WitnessReport | None
     reasons: tuple[str, ...] = ()
+    staged_version: str | None = None
+
+    @property
+    def is_verified(self):
+        return (
+            self.verdict
+            in (Verdict.HOT_VERIFIED, Verdict.RECOMPILED_VERIFIED, Verdict.GENERATION_VERIFIED)
+            and self.witness is not None
+            and self.witness.ok is True
+        )
 
 
 class HotSwapError(RuntimeError): ...
@@ -482,6 +524,11 @@ class RecoveryRequired(HotSwapError): ...
 
 def to_wire(value):
     """Only msgpack primitives cross the default V1 executor boundary."""
+    if isinstance(value, TxReceipt):
+        return {
+            **{f.name: to_wire(getattr(value, f.name)) for f in fields(value)},
+            "is_verified": value.is_verified,
+        }
     if isinstance(value, Enum):
         return to_wire(value.value)
     if is_dataclass(value):

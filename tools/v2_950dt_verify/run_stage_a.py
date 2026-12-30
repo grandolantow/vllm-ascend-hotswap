@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -15,13 +16,26 @@ BF16 = "/models/Qwen3.8-27B"
 W8 = "/data/weight/z00963898/Qwen3-32B-W8A8"
 SMALL = "/data/weight/Qwen3.5-4B"
 TRACKS = {
-    "t1_lazy_plan_ab": ([0], BF16, ["vanilla", "lazy"], [2, 3, 5, 12, 13]),
-    "t2_w8a8_rmsnorm": ([1], W8, ["cold_norm", "norm"], [6, 8, 12]),
-    "t3_ascendc_so": ([2], BF16, ["cold_native", "native"], [3, 7, 17]),
-    "t4_l3_l4_escaped": ([3], BF16, ["nz", "runtime", "restart"], [4, 10, 11]),
+    "t1_lazy_plan_ab": ([0], BF16, ["vanilla", "reference0", "lazy"], [2, 3, 5, 12, 13]),
+    "t2_w8a8_rmsnorm": ([1], W8, ["reference3", "cold_norm", "norm"], [6, 8, 12]),
+    "t3_ascendc_so": ([2], BF16, ["reference0", "cold_native", "native"], [3, 7, 17]),
+    "t4_l3_l4_escaped": ([3], BF16, ["reference_runtime", "nz", "runtime", "restart"], [4, 10, 11]),
     "t5_hsb_v31_tp2": ([4, 5], SMALL, ["bench"], [6, 11, 14]),
-    "t6_tp2_27b_rss15": ([6, 7], BF16, ["soak", "cold_silu", "silu"], [6, 9, 11, 13]),
-    "t7_online_http": ([0], BF16, ["online"], [2, 11]),
+    "t6_tp2_27b_rss15": (
+        [6, 7],
+        BF16,
+        [
+            "reference0",
+            "reference3",
+            "soak",
+            "cold_silu",
+            "silu",
+            *(f"cold_silu_{i}" for i in range(10)),
+            "soak3",
+        ],
+        [6, 9, 11, 13],
+    ),
+    "t7_online_http": ([0], BF16, ["reference_runtime", "online"], [2, 11]),
 }
 TASKS = "GB05,GB07,GB08,GB09,GB11,GB13,BB02,BB07"
 
@@ -38,13 +52,18 @@ def plan(track, out, cards=None):
     name = "vahs_" + track + "_" + uuid.uuid4().hex[:12]
     work = Path(out).resolve() / name
     first = cards[0]
+    inject = int(
+        len(cards) > 1
+        and os.environ.get("VAHS_ALLOW_FAULT_INJECT") == "1"
+        and os.environ.get("HYBRIDRSI_ALLOW_FAULT_INJECT") == "1"
+    )
     env = dict(
         MASTER_PORT=32500 + first,
         VLLM_PORT=18100 + first,
         HCCL_IF_BASE_PORT=29600 + first * 16,
         VAHS_ENABLE_CANN_ALLGATHER_GUARD=int(len(cards) > 1),
-        HYBRIDRSI_ALLOW_FAULT_INJECT=int(len(cards) > 1),
-        VAHS_ALLOW_FAULT_INJECT=int(len(cards) > 1),
+        HYBRIDRSI_ALLOW_FAULT_INJECT=inject,
+        VAHS_ALLOW_FAULT_INJECT=inject,
         VAHS_ENABLE_SCHED_HOOK=int(track.startswith(("t5", "t6", "t7"))),
         OPEN_RSI_SPIKE_ENABLE_SCHED_HOOK=int(track.startswith(("t5", "t6", "t7"))),
     )
@@ -56,6 +75,12 @@ def plan(track, out, cards=None):
         model=model,
         arms=arms,
         mode=3 if model == W8 else 0,
+        arm_modes={
+            arm: 3
+            if arm in ("reference3", "soak3", "norm", "cold_norm", "silu") or arm.startswith("cold_silu")
+            else 0
+            for arm in arms
+        },
         image=IMAGE,
         name=name,
         work=str(work),
@@ -77,6 +102,11 @@ def run(p, out, dry):
             idle(result["before"])
             (work / "cache").mkdir(parents=True)
             cid = subprocess.check_output(p["docker"], text=True).strip()
+            image = subprocess.check_output(
+                ["docker", "inspect", "--format", "{{.Image}}", cid], text=True
+            ).strip()
+            require(image.startswith("sha256:") and len(image) == 71, "unknown container image ID")
+            result["image_id"] = image
             wait = subprocess.Popen(["docker", "wait", cid], stdout=subprocess.PIPE, text=True)
             try:
                 while True:

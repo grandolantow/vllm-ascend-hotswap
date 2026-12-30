@@ -32,11 +32,34 @@ def _graph_uid(graph):
     return uid
 
 
+def descriptor_key(desc):
+    if isinstance(desc, (str, int)):
+        return str(desc)
+    fields = dict(getattr(desc, "__dict__", {}))
+    for key in (
+        *getattr(desc, "__slots__", ()),
+        *getattr(desc, "_fields", ()),
+        "num_tokens",
+        "num_reqs",
+        "uniform_query_len",
+        "cg_mode",
+        "cudagraph_mode",
+        "num_ubatches",
+        "has_lora",
+        "num_active_loras",
+    ):
+        if hasattr(desc, key):
+            fields[key] = getattr(desc, key)
+    return str(desc.num_tokens) + ":" + digest({k: getattr(v, "name", v) for k, v in fields.items()})
+
+
 def graph_identity_map(items):
     """Include every descriptor, even when several query lengths share one bucket."""
     grouped = {}
     for key, graph in items:
-        grouped.setdefault(str(getattr(key, "num_tokens", key)), []).append((repr(key), _graph_uid(graph)))
+        grouped.setdefault(str(getattr(key, "num_tokens", key)), []).append(
+            (repr(key), _graph_uid(graph))
+        )
     return {
         k: ids[0][1] if len(ids) == 1 else int(digest(sorted(ids))[:15], 16) for k, ids in grouped.items()
     }
@@ -74,6 +97,14 @@ class Bank:
     borrowed: bool = False
     aux: list = field(default_factory=list)
     native_tag: int | None = None
+    symbol_bucket_markers: dict = field(default_factory=dict)
+    symbol_bucket_tags: dict = field(default_factory=dict)
+    compiler_snapshot: Any = None
+
+    @property
+    def descriptor_graphs(self):
+        return {descriptor_key(d): _graph_uid(lease.graph) for d, lease in self.descriptors.items()}
+
     manager: Any = None
     params: Any = None
     artifact: Any = None
@@ -149,9 +180,9 @@ def _param_tables(params):
 
 
 class GraphBankPool:
-    def __init__(self, baseline, max_banks=3, device=None):
-        if type(max_banks) is not int or max_banks < 2:
-            raise ValueError("max_banks must be >= 2")
+    def __init__(self, baseline, max_banks=2, device=None):
+        if type(max_banks) is not int or max_banks not in (2, 3):
+            raise ValueError("max_banks must be 2 or 3")
         self.max_banks, self.device = max_banks, device
         self.baseline = self.active = baseline
         self.committed_banks, self.staged_banks = {}, {}
@@ -311,6 +342,9 @@ class GraphBankPool:
                 manager.graphs = {}
                 manager.hidden_states = manager.pool = manager.intermediate_tensors = None
                 manager.aux_hidden_states = []
+        bank.compiler_snapshot = None
+        bank.symbol_bucket_markers.clear()
+        bank.symbol_bucket_tags.clear()
         bank.aux.clear()
         bank.manager = bank.params = bank.artifact = None
         # Drop the bound release method and the last auxiliary graph before GC.

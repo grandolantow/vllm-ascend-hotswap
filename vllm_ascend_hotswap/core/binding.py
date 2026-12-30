@@ -677,7 +677,15 @@ class HotBinder:
     def prepare(self, tx_id, staged):
         if self._active_tx_id is not None:
             raise ConsistencyError("transaction_already_pending", server_untouched=True)
-        self.staged = list(staged)
+        items = list(staged)
+        locations = {}
+        for item in items:
+            for owner, key, value in item.changes:
+                location = (id(owner), key)
+                if location in locations and locations[location] is not value:
+                    _cold("conflicting candidate aliases: " + key)
+                locations[location] = value
+        self.staged = items
         self.previous = (
             [(o, k, vars(o).get(k, _DELETE)) for item in self.staged for o, k, _ in item.changes],
             [pair for item in self.staged for pair in item.instances],

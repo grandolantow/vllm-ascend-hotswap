@@ -43,7 +43,26 @@ DESC = GraphBankKey("FULL", 1)
 
 class Scalar:
     def __init__(self, *args, **kwargs):
+        import ctypes
+
+        self.width = args[0] if args else 1
+        self.storage = ctypes.create_string_buffer(64)
+        self.dtype = "torch.int64"
         self.value = 0
+
+    def data_ptr(self):
+        import ctypes
+
+        return (ctypes.addressof(self.storage) + 31) // 32 * 32
+
+    def element_size(self):
+        return 8
+
+    def is_contiguous(self):
+        return True
+
+    def numel(self):
+        return self.width
 
     def add_(self, n):
         self.value += n
@@ -110,7 +129,28 @@ class Adapter(SerialAdapter):
             for _ in range(2):
                 w.runner.cudagraph_manager.run_fullgraph(DESC)
         tokens = ((2 if self.fail_clean and stage == "active" and self.workers[0].clean else 1,),)
-        return [ProbeOutcome("p", 1, tokens, digest(tokens), digest(tokens), True, 0)]
+        rows = [ProbeOutcome("p", 1, tokens, digest(tokens), digest(tokens), True, 0)]
+        plan = self.workers[0].plan
+        if plan and (plan.recapture_clean_graph or plan.requires_compiler_invalidation):
+            # Fixed simulated cold reference for the numeric protocol.
+            ids = ((1,) * 16,) * 16
+            top = ((tuple((k, -float(k)) for k in range(1, 21)),) * 16,) * 16
+            rows.append(
+                ProbeOutcome(
+                    "top20",
+                    16,
+                    ids,
+                    digest(ids),
+                    digest(ids),
+                    True,
+                    0,
+                    top20=top,
+                    expected_top20=top,
+                    mean_kl=0,
+                    p99_abs_logprob_diff=0,
+                )
+            )
+        return rows
 
 
 class Simulation:

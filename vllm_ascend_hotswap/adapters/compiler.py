@@ -1,3 +1,5 @@
+from .build_cache import BuildCache
+from .fingerprint import Semantic, comparable, region, cache_key
 from .hooks import HookStack
 from ..core.types import (
     RecoveryRequired,
@@ -14,9 +16,8 @@ from pathlib import Path
 from typing import Callable, Any
 import os
 import re
-from types import CodeType, FunctionType
+from types import CodeType
 import tempfile
-import marshal
 import hashlib
 from collections import Counter, deque
 
@@ -75,77 +76,51 @@ def _rotary_path(node):
     return _norm_consumers([node]) == {"rotary"}
 
 
-def _analyze_fx_graph(gm):
-    nodes = list(gm.graph.nodes)
+def verify_slots(slots, required):
+    if set(slots) != set(required):
+        raise CompiledOpBypassError("missing or residual FX witness")
+
+
+def marker_slot(node):
+    schema = getattr(node.target, "_schema", None)
+    if str(schema) != "vahs_witness::mark_slot(int slot_id) -> ()":
+        return None
+    from .markers import compiled_touch
+
+    if (
+        node.target is not compiled_touch()
+        or node.op != "call_function"
+        or node.kwargs
+        or node.users
+        or len(node.args) != 1
+        or type(node.args[0]) is not int
+        or not 0 <= node.args[0] < 32
+    ):
+        raise ConsistencyError("invalid witness schema or slot")
+    return node.args[0]
+
+
+def _analyze_fx_graph(gm, *, trace=None, slots=None):
+    nodes = []
     matches = Counter()
-    touches = {
-        id(n): n.args[0]
-        for n in nodes
-        if getattr(n, "op", "call_function") == "call_function"
-        and _is_touch(n.target)
-        and len(n.args) == 1
-        and not getattr(n, "kwargs", {})
-    }
-    nodes = [n for n in nodes if id(n) not in touches]
-    # Topological operands preserve dataflow and constants without FX's unstable SSA names.
+    for node in gm.graph.nodes:
+        slot = marker_slot(node)
+        if slot is None:
+            nodes.append(node)
+        elif slots is not None:
+            slots.append(slot)
     positions = {id(n): i for i, n in enumerate(nodes)}
-    symbols = {}
-    objects = {}
-    functions = {}
-
-    def symbol(match):
-        name = match[0]
-        return symbols.setdefault(name, f"{name[0]}_{len(symbols)}")
-
-    def captured(value):
-        # Never format tensors or arbitrary device objects while observing FX.
-        # Unknown captures must retain their identity within this worker.
-        if type(value) in (int, float, bool, str, bytes, type(None)):
-            return repr(value)
-        return (type(value).__qualname__, id(value))
-
-    def literal(value, *, target=False):
-        # Dynamo allocates new symbol numbers on reset. Alpha-rename only
-        # symbolic expressions, never user strings, constants or attribute paths.
-        cls = type(value)
-        if cls.__name__ in ("SymInt", "SymFloat", "SymBool") or cls.__module__.startswith("sympy."):
-            return (cls.__name__, re.sub(r"\b[suf]\d+\b", symbol, str(value)))
-        if isinstance(value, FunctionType):
-            # Fresh Python function objects can have the same implementation.
-            # Keep code, captured values and defaults, not the function address.
-            if value not in functions:
-                functions[value] = (
-                    value.__module__,
-                    value.__qualname__,
-                    hashlib.sha256(marshal.dumps(value.__code__)).hexdigest(),
-                    tuple(captured(v) for v in value.__defaults__ or ()),
-                    {k: captured(v) for k, v in (value.__kwdefaults__ or {}).items()},
-                    tuple(captured(c.cell_contents) for c in value.__closure__ or ()),
-                    {
-                        k: captured(value.__globals__[k])
-                        for k in value.__code__.co_names
-                        if k in value.__globals__
-                    },
-                )
-            return functions[value]
-        text = str(value) if target else repr(value)
-        # Only canonicalize address-only metadata with no opaque state.
-        # Keep aliasing (two references to one object vs two distinct objects).
-        if cls is object:
-            return ("object", objects.setdefault(id(value), len(objects)))
-        if text.startswith("<built-in method ") and " of type object at " in text:
-            return re.sub(r" at 0x[0-9a-fA-F]+>$", ">", text)
-        return text
+    literal = Semantic()
 
     def operand(x):
-        if id(x) in touches:
-            return operand(touches[id(x)])
+        if isinstance(x, slice):
+            return ("slice", operand(x.start), operand(x.stop), operand(x.step))
         if id(x) in positions:
             return ("node", positions[id(x)])
         if isinstance(x, (list, tuple)):
             return (type(x).__name__, [operand(v) for v in x])
         if isinstance(x, dict):
-            return {str(k): operand(v) for k, v in x.items()}
+            return [(literal(k), operand(v)) for k, v in x.items()]
         return literal(x)
 
     lines = []
@@ -160,6 +135,14 @@ def _analyze_fx_graph(gm):
             key = "placeholder"
             if type(example).__name__ in ("SymInt", "SymFloat", "SymBool"):
                 key = ("placeholder", literal(example))
+            elif hasattr(example, "shape") and callable(getattr(example, "stride", None)):
+                key = (
+                    "tensor",
+                    operand(tuple(example.shape)),
+                    operand(tuple(example.stride())),
+                    str(example.dtype),
+                    str(example.device),
+                )
         elif op == "get_attr" and type(vars(gm).get(target)).__name__ in (
             "SymInt",
             "SymFloat",
@@ -169,8 +152,14 @@ def _analyze_fx_graph(gm):
             # paths remain part of the IR even if their shapes are identical.
             key = literal(vars(gm)[target])
         else:
-            key = literal(node.target, target=True)
-        lines.append((op, key, operand(node.args), operand(getattr(node, "kwargs", {}))))
+            key = literal(node.target)
+        kwargs = dict(getattr(node, "kwargs", {}))
+        if "triton_kernel_wrapper" in target:
+            from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+
+            kwargs["kernel_idx"] = kernel_side_table.get_kernel(kwargs["kernel_idx"])
+            kwargs["constant_args_idx"] = kernel_side_table.get_constant_args(kwargs["constant_args_idx"])
+        lines.append((op, key, operand(node.args), operand(kwargs)))
         if "add_rms_norm_bias" in target:
             group = "add_rmsnorm_quant"
         elif "npu_rms_norm" in target:
@@ -191,6 +180,8 @@ def _analyze_fx_graph(gm):
             matches[group + "_boundaries"] += 1
         else:
             matches["unclassified_norms"] += 1
+    if trace is not None:
+        trace.extend(lines)
     return digest(lines), matches
 
 
@@ -218,15 +209,21 @@ def _boot_region(module, i):
             if code is None:
                 code = getattr(getattr(obj, "__call__", None), "__code__", None)
             if isinstance(code, (CodeType, bytes)):
-                parts.append((name, hashlib.sha256(marshal.dumps(code)).hexdigest()))
+                parts.append((name, digest(Semantic()(code))))
     path = getattr(module, "_aot_compilation_path", None)
     if isinstance(path, (str, os.PathLike)) and path:
         try:
             with Path(path).open("rb") as f:
                 parts.append(("aot", hashlib.file_digest(f, "sha256").hexdigest()))
+        except IsADirectoryError:
+            pass  # A directory is not executable content. Base FX is sampled under the fence.
         except OSError:
-            parts.append(("path", str(path)))
-    return digest(parts or ("boot", i, id(module)))
+            raise ConsistencyError("unreadable boot AOT")
+    return region(
+        "boot_aot" if path or getattr(module, "aot_compiled_fn", None) is not None else "boot_bytecode",
+        i,
+        digest(parts),
+    )
 
 
 class ScopedVllmBackendObserver:
@@ -234,9 +231,13 @@ class ScopedVllmBackendObserver:
         self.runner = runner
         self.regions = {}
         self.matches = Counter()
+        self.nodes, self.slots = {}, []
+        self.slot_regions = {}
 
-    def restore(self, regions, matches):
+    def restore(self, regions, matches, nodes=None, slots=()):
+        self.nodes, self.slots = nodes or {}, list(slots)
         self.regions, self.matches = regions, matches
+        self.slot_regions = {}
 
     def attach(self, stack):
         from vllm.compilation.backends import VllmBackend
@@ -244,10 +245,18 @@ class ScopedVllmBackendObserver:
         original = VllmBackend.__call__
         self.regions.clear()
         self.matches.clear()
+        self.nodes, self.slots = {}, []
+        self.slot_regions = {}
 
         def traced(backend, graph, *args, **kw):
-            fingerprint, matches = _analyze_fx_graph(graph)
-            self.regions[str(len(self.regions))] = fingerprint
+            key = str(len(self.regions))
+            first_slot = len(self.slots)
+            fingerprint, matches = _analyze_fx_graph(
+                graph, trace=self.nodes.setdefault(key, []), slots=self.slots
+            )
+            for slot in self.slots[first_slot:]:
+                self.slot_regions.setdefault(slot, set()).add(key)
+            self.regions[key] = region("fx_ir", key, fingerprint)
             self.matches.update(matches)
             return original(backend, graph, *args, **kw)
 
@@ -341,10 +350,15 @@ class NativeCompilerCacheHook:
         self.last_invalidation = None
         self._undo = ExitStack()
         self._policy_undo = None
+        self._loader_guard = None
         self._last_targets = []
         self._boot_aot_allow = {}
         self._disabled_aot = set()
-        self._history = {}
+        self._versions = []
+        self.cache_context = {}
+        self.build_cache = None
+        self.capacity = 2
+        self.rank_key = ()
         self.invalidate_ms = self.recompile_ms = 0.0
 
     def fingerprint_regions(self):
@@ -374,6 +388,9 @@ class NativeCompilerCacheHook:
         except TypeError:  # A plain mock may expose a non-iterable modules() result.
             iterator = iter(())
         modules = {id(m): m for m in chain((model,), iterator)}.values()
+        draft = getattr(getattr(self.runner, "speculator", None), "model", None)
+        if draft is not None and callable(getattr(type(draft), "modules", None)):
+            modules = {id(m): m for m in chain(modules, (draft,), draft.modules())}.values()
         wrappers = [m for m in modules if isinstance(m, TorchCompileWithNoGuardsWrapper)]
         targets = list(wrappers)
         if not isinstance(model, TorchCompileWithNoGuardsWrapper) and hasattr(
@@ -387,6 +404,7 @@ class NativeCompilerCacheHook:
         keys = (
             "_compiled_callable",
             "_compiled_bytecode",
+            "compiled_codes",
             "compiled",
             "first_compile",
             "_allow_aot_compile",
@@ -395,15 +413,30 @@ class NativeCompilerCacheHook:
             "_aot_compilation_path",
             "_aot_cache_dir",
         )
-        self.saved = [(m, {k: vars(m).get(k, _MISSING) for k in keys}) for m in targets]
+        self.saved = [
+            (
+                m,
+                {
+                    k: (v.copy() if isinstance(v, (dict, list, set)) else v)
+                    for k in keys
+                    for v in [vars(m).get(k, _MISSING)]
+                },
+            )
+            for m in targets
+        ]
         for m, attrs in self.saved:
             self._boot_aot_allow.setdefault(id(m), (m, attrs["_allow_aot_compile"]))
         self.prior_dir = vars(self.config).get("cache_dir", _MISSING)
         self.prior_local_dir = vars(self.config).get("local_cache_dir", _MISSING)
-        cache_dir = str(
-            self.root / digest([affected_modules, affected_symbols, self.mode, self.epoch + 1, clean])
+        key = cache_key(
+            affected_modules, [self.mode, affected_symbols, clean, self.cache_context], self.rank_key
         )
-        local_dir = str(Path(cache_dir) / f"worker_{os.getpid()}")
+        cache_dir = str(self.root / "vahs-content-v1" / key)
+        if isinstance(self.observe, ScopedVllmBackendObserver):
+            if self.build_cache is None:
+                self.build_cache = BuildCache(self.capacity)
+            cache_dir = str(self.build_cache.begin(key))
+        local_dir = str(Path(cache_dir) / "private")
         inductor_dir = str(Path(local_dir) / "inductor")
         overrides = {
             "VLLM_DISABLE_COMPILE_CACHE": ("1", True),
@@ -418,7 +451,12 @@ class NativeCompilerCacheHook:
         self._policy_undo = self._undo.enter_context(HookStack())
         try:
             if isinstance(self.observe, ScopedVllmBackendObserver):
-                prior = self.observe.regions.copy(), self.observe.matches.copy()
+                prior = (
+                    self.observe.regions.copy(),
+                    self.observe.matches.copy(),
+                    self.observe.nodes,
+                    self.observe.slots,
+                )
                 self._undo.callback(self.observe.restore, *prior)
                 self.observe.attach(self._policy_undo)
             self.restore_envs = _patch_vllm_envs(overrides)
@@ -452,6 +490,7 @@ class NativeCompilerCacheHook:
                     after_reset()
                 self.counters = torch._dynamo.utils.counters
                 self.before = self._counts()
+                self.guard_loaders(self._policy_undo)
                 self.aot_loaded_before = self._loaded()
                 middle = monotonic_ns()
                 self.runner._dummy_run(32)
@@ -468,16 +507,46 @@ class NativeCompilerCacheHook:
             "wrappers_reset_count": len(wrappers),
             "aot_compile_disabled_count": len(targets),
             "cache_dir": self.config.cache_dir,
+            "cache_key": key,
             "invalidate_ms": self.invalidate_ms,
             "recompile_ms": self.recompile_ms,
         }
         return self.last_invalidation.copy()
 
-    @staticmethod
-    def _loaded():
+    def guard_loaders(self, stack):
         from vllm.compilation.counter import compilation_counter
 
-        return int(getattr(compilation_counter, "num_aot_artifacts_loaded", 0))
+        if hasattr(compilation_counter, "num_aot_artifacts_loaded"):
+            return
+        import torch
+
+        compiler = getattr(torch, "compiler", None)
+        if not callable(getattr(compiler, "load_compiled_function", None)):
+            raise CompilerInvalidationError("missing AOT load telemetry")
+        guard = [0]
+        self._loader_guard = guard
+        stack.callback(setattr, self, "_loader_guard", None)
+
+        def block(*args, **kwargs):
+            guard[0] += 1
+            raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
+
+        for module, name in (
+            (compiler, "load_compiled_function"),
+            (getattr(torch, "_inductor", None), "aoti_load_package"),
+        ):
+            if callable(getattr(module, name, None)):
+                stack.patch(module, name, block)
+
+    def _loaded(self):
+        from vllm.compilation.counter import compilation_counter
+
+        value = getattr(compilation_counter, "num_aot_artifacts_loaded", None)
+        if value is None and self._loader_guard is not None:
+            return self._loader_guard[0]
+        if type(value) is not int or value < 0:
+            raise CompilerInvalidationError("missing AOT load telemetry")
+        return value
 
     def assert_no_aot_bypass(self, targets=None) -> int:
         delta = self._loaded() - self.aot_loaded_before
@@ -491,7 +560,7 @@ class NativeCompilerCacheHook:
         return delta
 
     def has_snapshot(self, version):
-        return version in self._history
+        return version in self._versions
 
     def _counts(self):
         return self.counters.get("stats", {}).get("unique_graphs", 0), sum(
@@ -502,6 +571,8 @@ class NativeCompilerCacheHook:
         after = self.observe()
         graphs, breaks = (b - a if b >= a else b for a, b in zip(self.before, self._counts()))
         mode = _compilation_mode(self.config.mode)
+        scoped = isinstance(self.observe, ScopedVllmBackendObserver)
+        same = comparable(before_fingerprints, after["regions"]) if scoped else True
         w = CompilerWitness(
             self.mode,
             mode,
@@ -517,12 +588,24 @@ class NativeCompilerCacheHook:
             after.get("fusion_matches", {}),
             aot_artifacts_loaded_delta=self._loaded() - self.aot_loaded_before,
             wrappers_reset_count=self.last_invalidation["wrappers_reset_count"],
+            before_domain="fx_ir" if same else "incomparable",
+            region_domain="fx_ir",
+            region_nodes=self.observe.nodes.copy() if scoped else {},
+            marker_slots=tuple(self.observe.slots) if scoped else (),
             aot_compile_disabled_count=self.last_invalidation["aot_compile_disabled_count"],
         )
         return bool(
             before_fingerprints
             and after["regions"]
+            and same
             and before_fingerprints != after["regions"]
+            and (
+                not scoped
+                or all(
+                    any(before_fingerprints.get(k) != after["regions"][k] for k in keys)
+                    for keys in self.observe.slot_regions.values()
+                )
+            )
             and w.production_compatible
             and not w.aot_artifacts_loaded_delta
             and not w.compile_cache_hit
@@ -540,12 +623,15 @@ class NativeCompilerCacheHook:
 
     def restore(self):
         self._undo.close()
+        if self.build_cache:
+            self.build_cache.finish(False)
+        self.restore_envs = None
         self._policy_undo = None
         self.saved = []
 
     def aot_policy_clean(self, at_base):
         # A per-transaction snapshot can already contain the hot override.
-        if at_base and (self._history or self._disabled_aot):
+        if at_base and (self._versions or self._disabled_aot):
             return False
         return all(
             vars(module).get("_allow_aot_compile", _MISSING)
@@ -554,7 +640,7 @@ class NativeCompilerCacheHook:
         )
 
     def restore_boot_policy(self):
-        if self._history:
+        if self._versions:
             raise RecoveryRequired("committed compiler history remains at Base")
         for key in self._disabled_aot:
             module, boot = self._boot_aot_allow[key]
@@ -565,11 +651,14 @@ class NativeCompilerCacheHook:
         # Preserve the canary's callable and cleared stale AOT handle. Only an
         # abort may rewind wrapper state. Only Base may load boot artifacts.
         self.close_policy()
+        if self.build_cache:
+            self.build_cache.finish(True)
+        self.restore_envs = None
         self._disabled_aot.update(map(id, self._last_targets))
         if rollback_of is None:
-            self._history[version] = True
+            self._versions = [*self._versions[-1:], version]
         else:
-            self._history.pop(rollback_of)
+            self._versions.remove(rollback_of)
             if version == "Base":
                 self.restore_boot_policy()
         self._undo = ExitStack()

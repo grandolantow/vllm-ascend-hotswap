@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 from collections import deque
 from ..core.types import RecoveryRequired
+from ..core.graph_bank import descriptor_key
 
 MISSING = object()
 
@@ -69,13 +70,51 @@ def observe(worker):
     with HookStack() as stack:
         if worker.bank:
             manager = worker.bank.manager
+            import torch
+
             run = manager.run_fullgraph
+            worker.decode_events = []
+            worker.prefill_calls = 0
+            if getattr(worker, "snapshot_restore", False):
+                # Decode replay bypasses the model entry point. A successful
+                # non-captured model call proves that the restored wrapper ran.
+                from vllm.compilation.backends import VllmBackend
+                from importlib import import_module
+
+                compile_wrapper = import_module("vllm.compilation.wrapper")
+
+                def unexpected(*args, **kwargs):
+                    raise RecoveryRequired("compilation during snapshot restore")
+
+                stack.patch(VllmBackend, "__call__", unexpected)
+                stack.patch(compile_wrapper, "reset_compile_wrapper", unexpected)
+                stack.patch(torch._dynamo, "reset", unexpected)
+                worker.hook.guard_loaders(stack)
+                worker.restore_loads = worker.hook._loaded()
+                worker.restore_counts = worker.hook._counts()
+                model = worker.model
+
+                def prefill(module, inputs, output):
+                    if not worker.stats.capturing():
+                        worker.prefill_calls += 1
+
+                register = getattr(model, "register_forward_hook", None)
+                if not callable(register):
+                    raise RecoveryRequired("missing non-captured model observer")
+                stack.callback(register(prefill).remove)
+            event = getattr(type(torch.npu), "Event", None) or vars(torch.npu).get("Event")
             worker.dispatch = deque(maxlen=128)
 
             def counted(desc, *args, **kw):
+                if event:
+                    start, end = event(enable_timing=True), event(enable_timing=True)
+                    start.record()
                 result = run(desc, *args, **kw)
+                if event:
+                    end.record()
+                    worker.decode_events.append((start, end))
                 worker.replays += 1
-                worker.bucket_replays[str(desc.num_tokens)] += 1
+                worker.bucket_replays[descriptor_key(desc)] += 1
                 worker.dispatch.append(desc.num_tokens)
                 return result
 

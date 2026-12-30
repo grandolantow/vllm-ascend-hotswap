@@ -18,6 +18,8 @@ from ..core.types import (
     digest,
 )
 from ..core.witness import parity
+from .numeric import numeric, with_steps, speculation, spec_totals, with_spec
+from inspect import isawaitable
 from .runtime import SCHEDULER_KEYS
 from .vllm_ascend import to_wire, from_wire, assigned_devices
 
@@ -239,6 +241,11 @@ class AsyncVllmAscendHotSwapAdapter:
         if stage in ("active", "restored", "restart") and probes is not None:
             from vllm import SamplingParams
 
+            async def counters():
+                readings = speculation(self.client, probes)
+                return spec_totals(await readings if isawaitable(readings) else readings)
+
+            before = await counters()
             for p in probes:
                 start = monotonic_ns()
 
@@ -246,16 +253,22 @@ class AsyncVllmAscendHotSwapAdapter:
                     output = None
                     async for result in self.client.generate(
                         prompt,
-                        SamplingParams(temperature=0, max_tokens=p["max_tokens"], ignore_eos=True),
+                        SamplingParams(
+                            temperature=0,
+                            max_tokens=p["max_tokens"],
+                            ignore_eos=True,
+                            logprobs=20 if "expected_top20" in p else None,
+                        ),
                         uuid4().hex,
                     ):
                         output = result
                     tokens = tuple(output.outputs[0].token_ids) if output and output.outputs else ()
                     if len(tokens) != p["max_tokens"] or not tokens:
                         raise ConsistencyError("incomplete canary")
-                    return tokens
+                    return output.outputs[0]
 
-                tokens = tuple(await asyncio.gather(*(generate(q) for q in p["prompts"])))
+                outputs = await asyncio.gather(*(generate(q) for q in p["prompts"]))
+                tokens = tuple(tuple(o.token_ids) for o in outputs)
                 expected = p["expected_digest"]
                 outcomes.append(
                     ProbeOutcome(
@@ -266,11 +279,15 @@ class AsyncVllmAscendHotSwapAdapter:
                         expected,
                         bool(tokens) and digest(tokens) == expected,
                         (monotonic_ns() - start) / 1e6,
+                        excluded_descriptor=p.get("excluded_descriptor", ""),
                     )
                 )
+                outcomes[-1] = numeric(outcomes[-1], p, outputs, stage == "restored" or plan.rollback)
+            outcomes = with_spec(outcomes, before, await counters())
             if self.prefix_cache:
                 await self.flush_cache()
         ranks = await self.rpc(stage, env)
+        outcomes = with_steps(outcomes, ranks)
         return WitnessReport(
             env.tx_id,
             stage,

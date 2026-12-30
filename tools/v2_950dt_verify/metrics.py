@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+from vllm_ascend_hotswap.core.cold_verify import tax_ok, top20_metrics
 from .common import require, smi
 from .run_stage_a import TASKS
 
@@ -29,7 +30,7 @@ def w8_fusions(counts):
 
 def native_parity(diff, parity, restored, tokens, base_tokens, exact_diff=None):
     return restored == 0 and (
-        tokens == base_tokens and diff <= 0.25
+        tokens == base_tokens and 0 <= diff <= 1e-3
         if exact_diff is None
         else parity == 0 and diff > exact_diff
     )
@@ -51,6 +52,14 @@ def difference(left, right):
 
 def qt01(base, restored):
     require(len(base) == len(restored) == 16, "QT01 prompts")
+
+    def pairs(batch):
+        return [[[(int(k), v) for k, v in row.items()] for row in prompt] for prompt in batch]
+
+    try:
+        top20_metrics(pairs(base), pairs(restored), strict=True)
+    except ValueError as exc:
+        raise RuntimeError("QT01 drift") from exc
     mismatches = 0
     kls = []
     for a, b in zip(base, restored):
@@ -70,11 +79,11 @@ def qt01(base, restored):
 
 
 def tpot_ok(ratio, noise):
-    return 0.95 <= ratio <= 1 + max(0.01, noise)
+    return tax_ok(0, ratio, noise)
 
 
 def check_w8_tax(dk, ratio, noise):
-    require(-0.5 <= dk <= 1.5 and tpot_ok(ratio, noise), f"W8A8 tax: dk={dk}, TPOT={ratio}, AA={noise}")
+    require(tax_ok(dk, ratio, noise, "plan_a"), f"W8A8 tax: dk={dk}, TPOT={ratio}, AA={noise}")
 
 
 def compare(base, row, marker=False):
@@ -84,7 +93,7 @@ def compare(base, row, marker=False):
     dk = row["kernels"] - base["kernels"]
     require(row["tokens"] == base["tokens"] and len(row["tokens"]) == 256, "256-token drift")
     require(tpot_ok(ratio, noise), f"TPOT ratio {ratio} outside bounds, AA {noise}")
-    require(dk == 0 or marker and dk == 1, f"unexpected kernel delta {dk}")
+    require(tax_ok(dk, ratio, noise, "plan_a" if marker else "lazy"), f"unexpected kernel delta {dk}")
     return dict(dk=dk, tpot_ratio=ratio, aa_noise=noise)
 
 
@@ -275,3 +284,42 @@ def bench(model):
             "GB11 resource drift",
         )
     return dict(catalog_sha256=before, catalog_files=31, runs=runs)
+
+
+def compiled_convergence(rows):
+    require(
+        len(rows) == 10 and len({r["candidate"] for r in rows}) == 10,
+        "ten distinct compiled candidates required",
+    )
+    base = rows[0]
+    keys = {"worker0", "worker1", "engine_core", "driver"}
+    rss = []
+    for r in rows:
+        require(
+            set(r["processes"]) == keys and len(r["devices"]) == 2 and r["rollback_diff"] == 0,
+            "incomplete compiled soak",
+        )
+        for name in keys:
+            p, q = r["processes"][name], base["processes"][name]
+            require(
+                p["pid"] == q["pid"]
+                and p["fd"] == q["fd"]
+                and p["maps"] - q["maps"] <= (0 if name.startswith("worker") else 2),
+                "process drift",
+            )
+            require(p["RssAnon"] >= 0 and p["smaps_rollup"], "missing RSS detail")
+            if name.startswith("worker"):
+                require(
+                    p["anatomy"]["mallinfo2"] and p["anatomy"]["gc_objects_count"] > 0,
+                    "missing allocator detail",
+                )
+        for d, q in zip(r["devices"], base["devices"]):
+            require(
+                all(d[k] == q[k] for k in ("pid", "device", "allocated_mb", "reserved_mb"))
+                and d["device_mb"] - q["device_mb"] <= 16,
+                "allocator drift",
+            )
+        rss.append(sum(r["processes"][k]["VmRSS"] for k in keys))
+    slope = linear_regression(range(10), rss).slope
+    require(slope <= 512 and rss[-1] - rss[0] <= 8192, "compiled RSS drift")
+    return dict(slope_kib=slope, net_kib=rss[-1] - rss[0])

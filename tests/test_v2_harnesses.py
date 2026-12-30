@@ -136,7 +136,7 @@ class Launchers(Temporary):
         with (
             patch.object(run_stage_a, "lease", return_value="active"),
             patch.object(run_stage_a, "smi", return_value={"0": "No process in device."}),
-            patch("subprocess.check_output", return_value="cid"),
+            patch("subprocess.check_output", side_effect=["cid", "sha256:" + "a" * 64]),
             patch("subprocess.Popen") as child,
             patch("subprocess.run") as run,
         ):
@@ -599,12 +599,13 @@ class Metrics(unittest.TestCase):
                 metrics.convergence(bad)
         for row in rows[10:]:
             row["tpot_ms"] = 0.96
-        metrics.convergence(rows)
+        with self.assertRaises(RuntimeError):
+            metrics.convergence(rows)
         for row in rows[10:]:
             row["tpot_ms"] = 1.02
         with self.assertRaises(RuntimeError):
             metrics.convergence(rows)
-        rows[6]["tpot_ms"] = rows[8]["tpot_ms"] = 1.04
+        rows[6]["tpot_ms"] = rows[8]["tpot_ms"] = 1.025
         self.assertGreater(metrics.convergence(rows)["aa_noise"], 0.02)
         for i, row in enumerate(rows):
             row["processes"]["worker1"]["VmRSS"] += 513 * i
@@ -663,7 +664,14 @@ class LiveFixes(Temporary):
                     collective_rpc=record,
                 ),
             )
-            with patch.object(probes, "kernels", side_effect=[{"count": 1}, {"count": 17}]):
+            with patch.object(
+                probes,
+                "kernels",
+                side_effect=[
+                    {"count": 1, "sequences": [["p"]]},
+                    {"count": 17, "sequences": [["p"] + ["k"] * 16]},
+                ],
+            ):
                 self.assertEqual(live.Session.profile(s)["kernels"], 1)
             self.assertEqual(events, ["start", "stop", "detach"] * 2)
 
@@ -732,8 +740,8 @@ class LiveFixes(Temporary):
                 metrics.w8_fusions(counts | extra)
 
     def test_native_tolerance(self):
-        self.assertTrue(metrics.native_parity(0.25, 0.25, 0, [1], [1]))
-        self.assertFalse(metrics.native_parity(0.251, 0.251, 0, [1], [1]))
+        self.assertTrue(metrics.native_parity(0.001, 0.001, 0, [1], [1]))
+        self.assertFalse(metrics.native_parity(0.00101, 0.00101, 0, [1], [1]))
         self.assertFalse(metrics.native_parity(0.01, 0.01, 0, [2], [1]))
         self.assertFalse(metrics.native_parity(0, 0, 0.0001, [1], [1]))
         self.assertTrue(metrics.native_parity(0.3, 0, 0, [2], [1], 0.25))
@@ -970,17 +978,20 @@ class StopIterationProbe(Exception):
 class WaveA1(Temporary):
     def test_tpot_bounds(self):
         base = dict(tpot_ms=[1.00026, 1, 1.00026, 1, 1], kernels=20, tokens=[1] * 256)
-        for ratio in (0.95, 0.9893, 1.01):
+        for ratio in (0.99, 1.0, 1.01):
             metrics.compare(base, dict(base, tpot_ms=[ratio] * 5))
-        for ratio in (0.9499, 1.0101):
+        for ratio in (0.9499, 0.95, 0.9893, 1.0101):
             with self.assertRaises(RuntimeError):
                 metrics.compare(base, dict(base, tpot_ms=[ratio] * 5))
         self.assertTrue(metrics.tpot_ok(1.02, 0.02))
         self.assertFalse(metrics.tpot_ok(0.94, 0.08))
 
     def test_w8_profiler_jitter(self):
+        for delta in (0, 1):
+            metrics.check_w8_tax(delta, 0.99, 0.00026)
         for delta in (-0.5, -0.0625, 1.25, 1.5):
-            metrics.check_w8_tax(delta, 0.9893, 0.00026)
+            with self.assertRaises(RuntimeError):
+                metrics.check_w8_tax(delta, 1, 0.00026)
         for delta, ratio in ((-0.51, 1), (1.51, 1), (76, 1), (0, 0.94), (1, 1.02)):
             with self.assertRaises(RuntimeError):
                 metrics.check_w8_tax(delta, ratio, 0.00026)
@@ -1045,7 +1056,12 @@ class WaveA1(Temporary):
         self.assertEqual(read(), [])
 
     def test_runtime_error_reports_actual(self):
-        s = NS(rpc=Mock(return_value=[{"cuda_graph_bs": [4]}]), switch=AsyncMock(), base=[])
+        s = NS(
+            rpc=Mock(return_value=[{"cuda_graph_bs": [4]}]),
+            switch=AsyncMock(),
+            base=[{"request": {"batch": b}} for b in (1, 2, 4, 16)],
+            tx=NS(inspect=AsyncMock(return_value=[NS(capabilities=NS(descriptors={"4": [4, 4]}))])),
+        )
         with self.assertRaisesRegex(RuntimeError, r"reconfig not visible: .*cuda_graph_bs.*4"):
             asyncio.run(live.Session.runtime(s))
 

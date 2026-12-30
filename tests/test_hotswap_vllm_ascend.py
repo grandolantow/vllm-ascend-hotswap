@@ -90,8 +90,9 @@ class NativeInvalidation(unittest.TestCase):
             self.hook.invalidate_regions(["same"], ["forward"], clean=clean)
             paths.append((self.config.cache_dir, os.environ["ASCEND_CACHE_PATH"]))
             self.hook.restore()
-        self.assertEqual(len(set(paths)), 3)
-        self.assertEqual(len({p[1] for p in paths}), 3)
+        self.assertEqual(paths[0], paths[2])
+        self.assertEqual(len(set(paths)), 2)
+        self.assertEqual(len({p[1] for p in paths}), 2)
 
     def test_qwen_nested_wrappers_cannot_reload_unchanged_disk_source(self):
         outer = SimpleNamespace(language_model=SimpleNamespace(model=Wrapper()), visual=Wrapper())

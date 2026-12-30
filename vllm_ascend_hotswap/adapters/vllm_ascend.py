@@ -17,12 +17,16 @@ import sys
 from time import monotonic_ns
 from uuid import uuid4
 
+from .numeric import numeric, speculation, spec_totals, with_spec
+from .compiler_bank import CompilerSnapshotBank, configuration, executable, state
+from .fingerprint import Semantic, comparable
+from .markers import ROUTES, CaptureDescriptors, KernelLaunch, compiled_touch, validate_storage
 from .native import NativeArtifactVerifier, native_binding, resolve_symbol, native_locations
-from .compiler import ScopedVllmBackendObserver
+from .compiler import ScopedVllmBackendObserver, verify_slots
 from .worker import SerialAdapter, Worker
 from .runtime import SleepExtension, VllmRuntimeController, rss_anatomy, allow_nz2
 from ..core.binding import build_slot, stage_module_patch
-from ..core.graph_bank import graph_identity_map, reset_graph, reclaim_memory
+from ..core.graph_bank import descriptor_key, graph_identity_map, reset_graph, reclaim_memory
 from ..core.types import (
     to_wire,
     AdapterCapabilities,
@@ -98,55 +102,6 @@ def slot_digest(slots):
     return digest(
         {key: hashlib.sha256(marshal.dumps(fn.__code__)).hexdigest() for key, fn in slots.items()}
     )
-
-
-# One assigned device per worker. The compiled graph owns the tensor lifetime.
-_TOUCH_BUFFERS = weakref.WeakValueDictionary()
-_COMPILED_MARK_STATE = None
-
-
-def _compiled_norm_witness(self, *args, **kwargs):
-    fn, touch, _ = _COMPILED_MARK_STATE
-    out = fn(self, *args, **kwargs)
-    if isinstance(out, tuple):
-        return (touch(out[0]), *out[1:])
-    return touch(out)
-
-
-def _compiled_owner_witness(*args, **kwargs):
-    fn, touch, selected_id = _COMPILED_MARK_STATE
-    out = fn(*args, **kwargs)
-    if id(args[0]) != selected_id:
-        return out
-    if isinstance(out, tuple):
-        return (touch(out[0]), *out[1:])
-    return touch(out)
-
-
-def _compiled_fn_witness(*args, **kwargs):
-    fn, touch, _ = _COMPILED_MARK_STATE
-    out = fn(*args, **kwargs)
-    if isinstance(out, tuple):
-        return (touch(out[0]), *out[1:])
-    return touch(out)
-
-
-def compiled_touch():
-    import torch
-
-    if not hasattr(torch.ops.vahs_witness, "touch"):
-
-        @torch.library.custom_op("vahs_witness::touch", mutates_args=())
-        def touch(x: torch.Tensor) -> torch.Tensor:
-            _TOUCH_BUFFERS[("touch", x.device)].add_(1)
-            return x.clone()
-
-        @touch.register_fake
-        def fake(x):
-            return torch.empty_like(x)
-
-        compiled_touch.op = touch
-    return torch.ops.vahs_witness.touch.default
 
 
 class _SilentMarker:
@@ -570,6 +525,12 @@ class VllmWorker(Worker):
             max_banks=max_banks,
             evict_on_rollback=evict_on_rollback,
             prefix_cache=self.prefix_cache,
+            descriptors={
+                descriptor_key(d): [d.num_tokens, getattr(d, "num_reqs", None) or d.num_tokens]
+                for d in manager.graphs
+            }
+            if not eager
+            else {},
             opaque_ops=tuple(getattr(compiler, "opaque_ops", ())),
         )
         weights, ptrs = _sample_weights(self.model, torch)
@@ -611,6 +572,9 @@ class VllmWorker(Worker):
             caps, ident, logical, range(pc.data_parallel_size * pc.tensor_parallel_size), torch.npu
         )
         self.hook = compiler
+        self.supports_compiled_snapshots = isinstance(compiler, NativeCompilerCacheHook) and isinstance(
+            compiler.observe, ScopedVllmBackendObserver
+        )
         self.runtime = getattr(worker, "hybridrsi_runtime", None)
         self.stats.capturing = torch.npu.is_current_stream_capturing
         self.slots = {}
@@ -620,9 +584,9 @@ class VllmWorker(Worker):
         self.verify_stack = None
         self.bucket_replays = Counter()
         self.capture_hits = {}
+        self.native_meta = ()
         self.native_tag = None
-        self.compiled_marker = None
-        self._compiled_buffer = self._prior_buffer = self._deferred = None
+        self._deferred = None
         self.boot_map = {} if eager else graph_identity_map(manager.graphs.items())
 
     def attention(self):
@@ -689,6 +653,7 @@ class VllmWorker(Worker):
             # the previous manager only after the pointer flip has succeeded.
             stock.borrowed = False
             borrowed.release_bank(borrowed.committed_banks.pop("Base"))
+        self.snapshots = CompilerSnapshotBank(self.banks)
         self.attached = True
 
     def _hook_state(self):
@@ -729,6 +694,7 @@ class VllmWorker(Worker):
         if self.verify_stack:
             self.verify_stack.close()
             self.verify_stack = None
+        self.decode_events = []
         self.stats.freeze_stats()
         self.native_verifier.buffers.clear()
 
@@ -772,10 +738,19 @@ class VllmWorker(Worker):
     def snapshot(self, *, include_memory=False):
         self._check_serving_graphs()
         row = super().snapshot(include_memory=include_memory)
+        if getattr(self, "decode_events", None):
+            self.decode_events[-1][1].synchronize()
+            row = replace(row, step_ms=tuple(float(a.elapsed_time(b)) for a, b in self.decode_events))
         if not self.bank:
             row = replace(
                 row,
                 graph_map=self.boot_map,
+                descriptor_graphs={
+                    descriptor_key(d): graph_identity_map([(d, g)])[str(d.num_tokens)]
+                    for d, g in self.runner.cudagraph_manager.graphs.items()
+                }
+                if self.boot_map
+                else {},
                 bank_states={"Base": "active"} if self.boot_map else {},
                 active_bank_count=int(bool(self.boot_map)),
             )
@@ -785,25 +760,48 @@ class VllmWorker(Worker):
             markerless=not self.bank or self.bank.artifact is None,
             code_fingerprint=self.fingerprint() if self._active_tx_id and self.activated else "",
             bucket_replays=dict(self.bucket_replays),
+            prefill_calls=getattr(self, "prefill_calls", 0),
             capture_hits=dict(self.capture_hits),
         )
         if self.bank:
-            counts = {}
-            for desc, lease in self.bank.descriptors.items():
-                n = getattr(desc, "num_tokens", desc)
-                if lease.artifact is not None:
-                    buf = lease.artifact[n]
-                    counts[str(n)] = int(buf[0].item())
-                    tag = getattr(self.bank, "native_tag", None)
-                    if tag is not None and counts[str(n)] and int(buf[1].item()) % (1 << 64) != tag:
+            counts, tags = {}, self.bank.symbol_bucket_tags
+            for symbol, cells in self.bank.symbol_bucket_markers.items():
+                counts[symbol] = {}
+                for key, buf in cells.items():
+                    count = int(buf[0].item())
+                    counts[symbol][key] = count
+                    tag = tags.get(symbol, {}).get(key)
+                    if tag is not None and count and int(buf[1].item()) % (1 << 64) != tag:
                         raise ConsistencyError("wrong device artifact")
-            row = replace(row, bucket_markers=counts)
+            totals = {
+                symbol: sum(values.values()) for symbol, values in counts.items() if symbol != "attention"
+            }
+            buckets = {}
+            for cells in counts.values():
+                for key, value in cells.items():
+                    n = key.partition(":")[0]
+                    buckets[n] = buckets.get(n, 0) + value
+            row = replace(
+                row,
+                bucket_markers=buckets,
+                symbol_bucket_markers=counts,
+                symbol_bucket_tags=tags,
+                descriptor_graphs=self.bank.descriptor_graphs,
+                device_markers={**row.device_markers, **totals},
+            )
         if self._active_tx_id and self.activated:
-            if self.plan.affected_symbols and self.plan.recapture_decode_graph and not row.markerless:
-                hits = {
-                    s: row.device_markers.get(self.bank.version, 0) for s in self.plan.affected_symbols
-                }
-                row = replace(row, device_markers={**row.device_markers, **hits})
+            if self._paired_graph():
+                if self.recompiled:
+                    self.hook.assert_no_aot_bypass()
+                if self.snapshot_restore and self.hook._counts() != self.restore_counts:
+                    raise CompiledOpBypassError("Dynamo activity during snapshot restore")
+                if self.snapshot_restore and self.hook._loaded() != self.restore_loads:
+                    raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
+                snap, modules = self.snapshots.validate(
+                    self, self.bank, self.bank.compiler_snapshot.code_sha256
+                )
+                if executable(state(modules)) != snap.artifact_sha256:
+                    raise ConsistencyError("post-probe compiler drift")
             if self.plan.deleted_members:
                 absent = []
                 for patch in self.intent.modules:
@@ -903,18 +901,61 @@ class VllmWorker(Worker):
         if shadow.pool == self.boot_pool or shadow.pool in self.banks.pools:
             raise RecoveryRequired("allocator reused live pool")
         shadow.aux_hidden_states = []
-        native = bool(getattr(self, "native_meta", ()))
-        self.target_marker = bool(getattr(self, "plan", None) and self.plan.affected_symbols)
-        width = 4 if native else 1
-        self.bucket_markers = (
-            {}
-            if self.clean
-            else dict.fromkeys(sizes, self.compiled_marker)
-            if self.compiled_marker is not None
-            else dict.fromkeys(sizes, torch.zeros(width, device="npu", dtype=torch.int64))
-            if self.target_marker
-            else {n: torch.zeros(width, device="npu", dtype=torch.int64) for n in sizes}
+        targets = getattr(
+            self.plan, "executable_targets", self.plan.affected_symbols if self.plan else ()
         )
+        self.target_marker = bool(targets)
+        draft_slots = self._draft_slots(targets)
+        native_tags = {
+            m.ref.target_symbol: int(str(m.note["artifact_tag_u64"]), 0) for m in self.native_meta
+        }
+        descriptors = {descriptor_key(d): d.num_tokens for d in old.graphs if d.num_tokens in sizes}
+        matrix, tags = {}, {}
+        if not self.clean:
+            symbols = [*targets, *draft_slots.values()]
+            if not targets or any(key.startswith("attention@") for key in slots):
+                symbols.append("attention")
+            for symbol in symbols:
+                width = 4 if symbol in native_tags else 1
+                matrix[symbol] = {
+                    key: torch.zeros(width, device="npu", dtype=torch.int64) for key in descriptors
+                }
+                if width == 4:
+                    tags[symbol] = {k: native_tags[symbol] for k in descriptors}
+            validate_storage(
+                (matrix, tags),
+                *(
+                    (b.symbol_bucket_markers, b.symbol_bucket_tags)
+                    for b in self.banks.committed_banks.values()
+                ),
+            )
+        self.bucket_markers = (
+            {
+                n: (matrix.get("attention") or next(iter(matrix.values())))[key]
+                for key, n in descriptors.items()
+            }
+            if matrix
+            else {}
+        )
+
+        def select(key):
+            if not matrix:
+                return
+            self.bucket_markers[descriptors[key]] = (
+                matrix.get("attention") or next(iter(matrix.values()))
+            )[key]
+            for i, symbol in enumerate(targets):
+                ROUTES[i] = matrix[symbol][key]
+            for i, symbol in draft_slots.items():
+                ROUTES[i] = matrix[symbol][key]
+            for meta in self.native_meta:
+                self.native_verifier.buffers[meta.ref.sha256] = matrix[meta.ref.target_symbol][key]
+
+        if len(descriptors) == 1:
+            select(next(iter(descriptors)))
+        shadow._capture_descs = {
+            mode: CaptureDescriptors(group, select) for mode, group in shadow._capture_descs.items()
+        }
         self.capture_window, self.capturing_slots = True, slots
         before = self.stats.capture_call_counts.copy()
         aux = []
@@ -935,13 +976,7 @@ class VllmWorker(Worker):
                 if not (self.target_marker and self.plan.requires_compiler_invalidation):
                     owner = self.attention()
                     stack.patch(owner, "forward", self.wrap(owner.forward))
-                if native:
-                    # One buffer is shared across the target's capture buckets.
-                    if not self.clean:
-                        buf = next(iter(self.bucket_markers.values()))
-                        self.native_verifier.buffers[self.native_meta[0].ref.sha256] = buf
-                        self.bucket_markers = dict.fromkeys(sizes, buf)
-                elif self.target_marker and not self.plan.requires_compiler_invalidation:
+                if self.target_marker and not self.plan.requires_compiler_invalidation:
                     self.patch_target(stack, sizes)
                 with (
                     _capture_pool(current_platform, self.backend, shadow.pool),
@@ -984,9 +1019,8 @@ class VllmWorker(Worker):
             )
             bank = self.banks.staged_banks[tx]
             bank.aux = aux
-            bank.native_tag = (
-                int(str(self.native_meta[0].note["artifact_tag_u64"]), 0) if native else None
-            )
+            bank.symbol_bucket_markers, bank.symbol_bucket_tags = matrix, tags
+            bank.native_tag = next(iter(native_tags.values()), None)
         except BaseException:
             torch.npu.synchronize()
             shared = {id(g) for _, _, m in managers(self.runner) for g in m.graphs.values()}
@@ -998,87 +1032,106 @@ class VllmWorker(Worker):
                 m.pool = m.hidden_states = m.intermediate_tensors = None
             raise
         finally:
+            ROUTES.clear()
             self.capture_window = False
             self.bucket_markers = self.capturing_slots = None
             self.native_verifier.buffers.clear()
 
-    def _detach_buffer(self):
-        if self._compiled_buffer is not None:
-            key, marker = self._compiled_buffer
-            if _TOUCH_BUFFERS.get(key) is not marker:
-                raise RecoveryRequired("compiled witness buffer changed")
-            del _TOUCH_BUFFERS[key]
-            self._compiled_buffer = None
-
-    def _restore_buffer(self):
-        self._detach_buffer()
-        if self._prior_buffer is not None:
-            key, marker = self._prior_buffer
-            _TOUCH_BUFFERS[key] = marker
-            self._compiled_buffer = self._prior_buffer
-
     def patch_target(self, stack, sizes):
-        # No interpolation between norm and quant. Only one selected invocation
-        # emits a side effect on an independent scalar.
-        (symbol,) = self.plan.affected_symbols
+        targets = getattr(self.plan, "executable_targets", self.plan.affected_symbols)
+        native = {m.ref.target_symbol for m in self.native_meta}
+        for slot, symbol in enumerate(targets):
+            if symbol not in native:
+                self._patch_one(stack, symbol, slot)
+
+    def _operator_groups(self, owner):
+        draft = getattr(getattr(self.runner, "speculator", None), "model", None)
+        groups = []
+        for model in (self.model, draft):
+            if model is None:
+                continue
+            named = getattr(model, "named_modules", None)
+            rows = named() if callable(named) else (("", m) for m in model.modules())
+            instances = [(p, m) for p, m in rows if isinstance(m, owner)]
+            if instances:
+                groups.append(instances)
+        return groups
+
+    def _draft_slots(self, targets):
+        # The low 16 slots identify targets. The second lane proves that a
+        # shared class also ran in the draft, independently of the main model.
+        if not targets or getattr(getattr(self.runner, "speculator", None), "model", None) is None:
+            return {}
+        native = {m.ref.target_symbol for m in self.native_meta}
+        slots = {}
+        for i, symbol in enumerate(targets):
+            if symbol in native:
+                continue
+            owner, key = resolve_symbol(symbol)
+            if (
+                isinstance(owner, type)
+                and not isinstance(vars(owner)[key], (staticmethod, classmethod))
+                and len(self._operator_groups(owner)) == 2
+            ):
+                slots[16 + i] = "draft:" + symbol
+        return slots
+
+    def _patch_one(self, stack, symbol, slot):
         owner, key = resolve_symbol(symbol)
-        fn = vars(owner)[key]
-        if not self.clean:
-            marker = next(iter(self.bucket_markers.values()))
-            self.bucket_markers = dict.fromkeys(sizes, marker)
-        instances = [
-            (path, m)
-            for path, m in self.model.named_modules()
-            if isinstance(owner, type) and isinstance(m, owner)
-        ]
+        raw = vars(owner)[key]
+        descriptor = type(raw) if isinstance(raw, (staticmethod, classmethod)) else None
+        fn = raw.__func__ if descriptor else raw
+        groups = []
+        if isinstance(owner, type) and not descriptor:
+            groups = self._operator_groups(owner)
+            if not groups:
+                raise ConsistencyError("missing live operator")
+        instances = [row for group in groups for row in group]
+        if not callable(fn) and not hasattr(fn, "__getitem__"):
+            raise ConsistencyError("non-callable target")
+
+        def representative(group):
+            return next(
+                (m for p, m in group if p == "model.norm" or p.endswith(".model.norm")),
+                group[0][1],
+            )
+
+        selected = representative(groups[0]) if groups else None
+        draft = representative(groups[1]) if len(groups) == 2 else None
+        if draft is not None and draft is selected:
+            raise ConsistencyError("ambiguous shared draft operator")
         compiled = self.plan.requires_compiler_invalidation
-        selected = next(
-            (m for path, m in instances if path == "model.norm" or path.endswith(".model.norm")),
-            instances[0][1] if instances else None,
-        )
-        if isinstance(owner, type) and selected is None:
-            raise ConsistencyError("missing live operator")
-
-        if compiled:
-            if isinstance(owner, ModuleType) and not callable(fn):
-                raise ConsistencyError("non-callable compiled target")
-            if self.clean:
-                return
-            touch = compiled_touch()
-            registry_key = ("touch", marker.device)
-            if registry_key in _TOUCH_BUFFERS:
-                raise ConsistencyError("occupied compiled witness device")
-            _TOUCH_BUFFERS[registry_key] = marker
-            self._compiled_buffer = (registry_key, marker)
-            global _COMPILED_MARK_STATE
-            prev_state = _COMPILED_MARK_STATE
-            _COMPILED_MARK_STATE = (fn, touch, id(selected))
-            stack.callback(lambda s=prev_state: globals().__setitem__("_COMPILED_MARK_STATE", s))
-            if isinstance(owner, ModuleType):
-                stack.patch(owner, key, _compiled_fn_witness)
-                # activate() clears staged. previous retains the exact rebound locations.
-                for mod, alias, _ in self.binder.previous[0]:
-                    if isinstance(mod, ModuleType) and vars(mod).get(alias) is fn:
-                        stack.patch(mod, alias, _compiled_fn_witness)
-            elif getattr(getattr(selected, "_forward_method", None), "__func__", None) is fn:
-                stack.patch(selected, "_forward_method", MethodType(_compiled_norm_witness, selected))
-            else:
-                stack.patch(owner, key, _compiled_owner_witness)
+        if compiled and self.clean:
             return
-        else:
+        mark_op = compiled_touch() if compiled else None
 
-            def marked(*args, **kwargs):
-                if selected is None or args[0] is selected:
-                    if not self.clean:
-                        marker.add_(1)
-                    if self.stats.capturing():
-                        self.stats.capture_call_counts[symbol] += 1
-                return fn(*args, **kwargs)
+        def mark(index=slot):
+            if mark_op is not None:
+                mark_op(index)
+            else:
+                if not self.clean and index in ROUTES:
+                    ROUTES[index].add_(1)
+                if self.stats.capturing():
+                    self.stats.capture_call_counts[symbol if index == slot else "draft:" + symbol] += 1
 
-        stack.patch(owner, key, marked)
+        def marked(*args, **kwargs):
+            out = fn(*args, **kwargs)
+            if selected is None or args[0] is selected:
+                mark()
+            elif draft is not None and args[0] is draft:
+                mark(16 + slot)
+            return out
+
+        wrapper = marked
+        if type(fn).__name__ in ("JITFunction", "Autotuner", "Heuristics"):
+            wrapper = KernelLaunch(fn, mark)
+        stack.patch(owner, key, descriptor(wrapper) if descriptor else wrapper)
+        for mod, alias, _ in (getattr(self.binder, "previous", None) or ([],))[0]:
+            if isinstance(mod, ModuleType) and vars(mod).get(alias) is fn:
+                stack.patch(mod, alias, wrapper)
         for _, inst in instances:
             if getattr(getattr(inst, "_forward_method", None), "__func__", None) is fn:
-                stack.patch(inst, "_forward_method", getattr(inst, key))
+                stack.patch(inst, "_forward_method", MethodType(wrapper, inst))
 
     def fingerprint(self):
         codes = []
@@ -1109,22 +1162,31 @@ class VllmWorker(Worker):
             spec,
         )
 
+    def _paired_graph(self):
+        return self.plan.recapture_decode_graph and (
+            self.supports_compiled_snapshots
+            or (
+                self.plan.requires_compiler_invalidation
+                and isinstance(self.hook, NativeCompilerCacheHook)
+            )
+        )
+
     def stage(self):
         self._hook_baseline = self._hook_state()
         self.clean = False
-        self._prior_buffer = self._compiled_buffer
         self._deferred = None
+        self.binding_digest = ""
         self.saved_sampler = self.runner.sampler
         self.saved_slots = self.slots
         self.recompiled = False
         self.runtime_before = None
-        if (
-            self.plan.rollback
-            and self.plan.requires_compiler_invalidation
-            and isinstance(self.hook, NativeCompilerCacheHook)
-            and not self.hook.has_snapshot(self.intent.base_version)
-        ):
-            raise CompilerInvalidationError("missing committed compiler snapshot")
+        self.snapshot_restore = False
+        if self._paired_graph():
+            self.snapshots.reserve(self.target)
+            if self.plan.rollback and self.target == self.banks.baseline and self.strategy != "reuse":
+                raise CompilerInvalidationError("resident Base missing")
+            if self.strategy == "reuse" and not self.banks.committed_banks[self.target].compiler_snapshot:
+                raise CompilerInvalidationError("missing committed compiler snapshot")
         if self.intent.launch_updates or self.intent.env_updates:
             if self.runtime is None:
                 self.runtime = VllmRuntimeController(self.raw_worker, defer_dispatch=True)
@@ -1167,10 +1229,6 @@ class VllmWorker(Worker):
             )
         if self.plan.recapture_clean_graph and self.baseline_mode != "adopt_stock":
             raise ConsistencyError("clean graphs cannot be externally marked", server_untouched=True)
-        if self.plan.recapture_decode_graph and len(self.plan.affected_symbols) > 1:
-            raise ConsistencyError(
-                "one graph target per proof required", server_untouched=True, needs_cold_restart=True
-            )
         checks = [] if self.plan.requires_compiler_invalidation else None
 
         def prepare_bindings(staged):
@@ -1181,7 +1239,8 @@ class VllmWorker(Worker):
                 self.binder.prepare(self._active_tx_id, staged)
 
         if self.native_meta and not self.plan.rollback:
-            native_locations(self, self.native_meta[0], deferred_checks=checks)
+            for meta in self.native_meta:
+                native_locations(self, meta, deferred_checks=checks)
         self.next_slots = self.slots.copy()
         if self.manifest["kind"] == "rollback":
             self.next_slots = self._parent_slots()
@@ -1221,6 +1280,14 @@ class VllmWorker(Worker):
             )
             for m in self.intent.modules
         ]
+        if isinstance(self.hook, NativeCompilerCacheHook) and self.plan.requires_compiler_invalidation:
+            self.binding_digest = digest(
+                [
+                    (k, Semantic()(getattr(v, "__func__", v)))
+                    for item in staged
+                    for _, k, v in item.changes
+                ]
+            )
         prepare_bindings(staged)
 
     def _parent_slots(self):
@@ -1234,16 +1301,93 @@ class VllmWorker(Worker):
             self.binder.prepare(self._active_tx_id, staged)
             self._deferred = None
         if getattr(self, "native_meta", ()) and not self.plan.rollback:
-            self.binder.staged = [native_binding(self, self.native_meta[0])]
-            item = self.binder.staged[0]
-            self.binder.previous = (
-                [(o, k, vars(o)[k]) for o, k, _ in item.changes],
-                item.instances,
-                [(inst, inst._forward_method) for inst, _ in item.instances],
-            )
+            items = [native_binding(self, m) for m in self.native_meta]
+            self.binder.staged.extend(items)
+            for item in items:
+                self.binder.previous[0].extend((o, k, vars(o)[k]) for o, k, _ in item.changes)
+                self.binder.previous[1].extend(item.instances)
+                self.binder.previous[2].extend((inst, inst._forward_method) for inst, _ in item.instances)
         self.binder.activate(self._active_tx_id)
 
+    def _compiler_identity(self):
+        modules = [
+            Semantic()(compile(m.new_source, "<candidate>", "exec", dont_inherit=True))
+            for m in self.intent.modules
+        ]
+        slots = {
+            k: Semantic()(compile(v, "<slot>", "exec", dont_inherit=True))
+            for k, v in self.manifest["slots"].items()
+        }
+        return digest(
+            [
+                modules,
+                self.binding_digest,
+                slots,
+                [m.ref.sha256 for m in self.native_meta],
+                self.plan.executable_targets,
+            ]
+        )
+
+    def _compiler_base(self):
+        hook = self.hook
+        hook.capacity = self.banks.max_banks
+        hook.cache_context = [configuration(self), self.plan.executable_targets]
+        hook.rank_key = (self.identity.rank, self.identity.tp_rank, self.identity.dp_rank)
+        current = self.bank.compiler_snapshot
+        if current is not None:
+            _, modules = self.snapshots.validate(self, self.bank, current.code_sha256)
+            if executable(state(modules)) != current.artifact_sha256:
+                raise ConsistencyError("serving compiler state drift")
+        if current is None or (
+            self.plan.requires_compiler_invalidation and not comparable(current.regions, current.regions)
+        ):
+            before = hook.fingerprint_regions()
+            if (
+                self.plan.requires_compiler_invalidation
+                and isinstance(hook.observe, ScopedVllmBackendObserver)
+                and not comparable(before, before)
+            ):
+                # Sample only under the transaction fence, with the original bindings.
+                hook.invalidate_regions([digest(before)], (), clean=True)
+                try:
+                    before = hook.fingerprint_regions()
+                    if not comparable(before, before):
+                        raise CompiledOpBypassError("missing Base FX reference")
+                finally:
+                    hook.restore()
+                hook.observe.restore(before.copy(), Counter())
+            self.snapshots.save(
+                self,
+                self.bank,
+                current.code_sha256 if current else self.bank.version,
+                current.parent_version if current else "",
+                before,
+            )
+
     def build(self):
+        if isinstance(self, VllmWorker) and self._paired_graph():
+            self._compiler_base()
+            if self.strategy == "reuse":
+                bank = self.banks.committed_banks[self.target]
+                code = (
+                    bank.compiler_snapshot.code_sha256
+                    if self.plan.rollback
+                    else self._compiler_identity()
+                )
+                snap, _ = self.snapshots.validate(self, bank, code)
+                if not self.plan.requires_compiler_invalidation:
+                    # Opaque/L3 edits share the already active executable.
+                    if snap.artifact_sha256 != self.bank.compiler_snapshot.artifact_sha256:
+                        raise ConsistencyError("graph-only reuse changed compiler state")
+                else:
+                    self._activate_bindings()
+                    self.snapshot_restore = True
+                    self.compiler = self.snapshots.restore(self, bank, code)
+                    if self.runtime_before is not None and not strict_rpc_ok(
+                        self.runtime.reconfigure(self.runtime_expected, self.manifest["kind"])
+                    ):
+                        raise ConsistencyError("runtime update failed")
+                    return
         if getattr(self, "_deferred", None) is None:
             VllmWorker._activate_bindings(self)
         if self.runtime_before is not None:
@@ -1261,15 +1405,8 @@ class VllmWorker(Worker):
                     isinstance(self, VllmWorker)
                     and self.buckets
                     and self.plan.affected_symbols
-                    and not self.native_meta
                     and not self.clean
                 ):
-                    import torch
-
-                    self.compiled_marker = torch.zeros(1, device="npu", dtype=torch.int64)
-                    stack.callback(setattr, self, "compiled_marker", None)
-                    stack.callback(setattr, self, "bucket_markers", None)
-                    self.bucket_markers = dict.fromkeys(self.buckets, self.compiled_marker)
                     self.patch_target(stack, self.buckets)
 
             if self.plan.requires_compiler_invalidation:
@@ -1279,11 +1416,11 @@ class VllmWorker(Worker):
                     else self.before_regions
                 )
                 self.before_regions = before
-                if isinstance(self, VllmWorker):
-                    self._detach_buffer()
                 self.recompiled = True
                 self.hook.invalidate_regions(
-                    [self.target, *[m.new_source for m in self.intent.modules]],
+                    [self._compiler_identity()]
+                    if isinstance(self, VllmWorker) and isinstance(self.hook, NativeCompilerCacheHook)
+                    else [self.target, *[m.new_source for m in self.intent.modules]],
                     self.plan.affected_symbols,
                     **(
                         {"clean": getattr(self, "clean", False), "after_reset": after_reset}
@@ -1311,7 +1448,7 @@ class VllmWorker(Worker):
                 if self.compiler.aot_artifacts_loaded_delta:
                     raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
                 if not ok:
-                    raise ConsistencyError("invalid recompile")
+                    raise CompiledOpBypassError("invalid recompile")
                 if (
                     any("AscendRMSNorm" in name for name in self.plan.affected_symbols)
                     and "w8a8" in str(self.cfg.model_config.model).lower()
@@ -1319,7 +1456,36 @@ class VllmWorker(Worker):
                     validate_w8a8_fusions(self.compiler.fx_fusion_pass_matches)
 
             if self.buckets:
-                self.banks.staged_banks[self._active_tx_id].captured_digest = slot_digest(self.next_slots)
+                bank = self.banks.staged_banks[self._active_tx_id]
+                bank.captured_digest = slot_digest(self.next_slots)
+                if isinstance(self, VllmWorker) and self._paired_graph():
+                    if not self.plan.requires_compiler_invalidation:
+                        self.snapshots.save(
+                            self, bank, self._compiler_identity(), self.intent.base_version
+                        )
+                        if (
+                            bank.compiler_snapshot.artifact_sha256
+                            != self.bank.compiler_snapshot.artifact_sha256
+                        ):
+                            raise ConsistencyError("graph-only capture changed compiler state")
+                        return
+                    if isinstance(self.hook.observe, ScopedVllmBackendObserver):
+                        required = (
+                            set()
+                            if self.clean
+                            else {
+                                i
+                                for i, t in enumerate(self.plan.executable_targets)
+                                if t not in {m.ref.target_symbol for m in self.native_meta}
+                            }
+                        )
+                        if not self.clean:
+                            required.update(self._draft_slots(self.plan.executable_targets))
+                        verify_slots(self.compiler.marker_slots, required)
+                    self.snapshots.save(self, bank, self._compiler_identity(), self.intent.base_version)
+                    self.compiler = replace(
+                        self.compiler, executable_sha256=bank.compiler_snapshot.artifact_sha256
+                    )
 
     def recapture_clean(self):
         self.strip()
@@ -1328,7 +1494,6 @@ class VllmWorker(Worker):
         self._select()
         if self.recompiled:
             self.hook.restore()
-        self._detach_buffer()
         self.banks.abort(self._active_tx_id)
         self.clean = True
         self.materialize_graph()
@@ -1359,9 +1524,10 @@ class VllmWorker(Worker):
             self.runtime.restore(self.runtime_before)
         ):
             raise RecoveryRequired("runtime restoration failed")
+        if self.snapshot_restore:
+            self.snapshots.restore(self, self.bank, self.bank.compiler_snapshot.code_sha256)
         if self.recompiled:
             self.hook.restore()
-            self._restore_buffer()
         self.slots = self.saved_slots
         self.runner.sampler = self.saved_sampler
         if self.plan.recapture_decode_graph:
@@ -1380,9 +1546,18 @@ class VllmWorker(Worker):
     def finish(self, commit):
         if getattr(self, "_deferred", None) is not None:
             self.binder.rollback_of = None
-        self._deferred = self._prior_buffer = None
+        self._deferred = None
         self.saved_slots = self.next_slots = None
-        if commit and self.recompiled and isinstance(self.hook, NativeCompilerCacheHook):
+        if commit and getattr(self, "snapshot_restore", False):
+            if self.target == self.banks.baseline:
+                self.hook._versions.clear()
+                self.hook._disabled_aot.clear()
+            elif self.plan.rollback:
+                self.hook._versions.remove(self.intent.base_version)
+            else:
+                self.hook._versions.append(self.target)
+                self.hook._disabled_aot.update(self.hook._boot_aot_allow)
+        elif commit and self.recompiled and isinstance(self.hook, NativeCompilerCacheHook):
             self.hook.commit(self.target, self.intent.base_version if self.plan.rollback else None)
         elif commit and self.target == "Base" and isinstance(self.hook, NativeCompilerCacheHook):
             # The final parent can be a non-compiled policy-only transaction.
@@ -1393,6 +1568,13 @@ class VllmWorker(Worker):
             else:
                 self.runtime_history[self.target] = self._runtime_values(self.runtime_before)
         self.saved_sampler = None
+        self.snapshot_restore = False
+        if isinstance(self.hook, NativeCompilerCacheHook) and isinstance(
+            self.hook.observe, ScopedVllmBackendObserver
+        ):
+            self.hook.observe.nodes = {}
+        if getattr(self, "compiler", None) and getattr(self.compiler, "region_nodes", None):
+            self.compiler = replace(self.compiler, region_nodes={})
 
 
 def from_wire(data, cls):
@@ -1538,8 +1720,8 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
         max_banks=2,
         preserve_boot_freeze: bool = True,
     ):
-        if type(max_banks) is not int or max_banks < 2:
-            raise ValueError("max_banks must be >= 2")
+        if type(max_banks) is not int or max_banks not in (2, 3):
+            raise ValueError("max_banks must be 2 or 3")
         self.max_banks = max_banks
         self.preserve_boot_freeze = preserve_boot_freeze
         self.llm, self._ranks, self.generate, self.route = llm, frozenset(ranks), generate, route
@@ -1691,9 +1873,16 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
             before = {r.rank: r.post_apply_witness for r in self.last["activate"]}
             if any(row is None for row in before.values()):
                 before = {row.rank: row for row, _, _ in self.snapshots()}
+        samples = []
+        initial = spec_totals(speculation(self.llm, probes))
         for p in probes:
             start = monotonic_ns()
-            tokens = self.generate(p["request"])
+            outputs = ()
+            if "expected_top20" in p:
+                outputs = self.generate(dict(p["request"], logprobs=20))
+                tokens = [list(o.token_ids) for o in outputs]
+            else:
+                tokens = self.generate(p["request"])
             if record_dispatch:
                 dispatch = {}
                 for r, buckets, _ in self.snapshots():
@@ -1710,7 +1899,7 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
                 expected = None if valid else expected
             else:
                 valid = digest(tokens) == expected
-            yield ProbeOutcome(
+            row = ProbeOutcome(
                 p.get("id", "canary"),
                 len(tokens),
                 tuple(map(tuple, tokens)),
@@ -1718,7 +1907,10 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
                 expected,
                 valid,
                 (monotonic_ns() - start) / 1e6,
+                excluded_descriptor=p.get("excluded_descriptor", ""),
             )
+            samples.append(numeric(row, p, outputs, strict=stage == "restored" or p.get("strict", False)))
+        yield from with_spec(samples, initial, spec_totals(speculation(self.llm, probes)))
 
 
 VllmAscendAdapter = VllmAscendHotSwapAdapter

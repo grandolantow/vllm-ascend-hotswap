@@ -36,15 +36,28 @@ def intent(**kwargs):
     return PatchIntent("Base", state_compatibility=StateCompatibility.IDENTICAL, **kwargs)
 
 
+def canary_prompts(batch):
+    return [
+        "Continue counting by one. Use only numbers separated by commas.\n"
+        + ", ".join(str(n) for n in range(100 + i, 110 + i))
+        + ","
+        for i in range(batch)
+    ]
+
+
 class Session:
     def __init__(self, track, arm):
         from vllm import LLM
 
         cards, model, _, _ = TRACKS[track]
+        if arm.startswith("cold_silu_"):
+            arm = "cold_silu"
         self.arm = arm
+        if arm == "reference_runtime":
+            arm = "runtime"
         self.tp = len(cards)
         self.sizes = [1, 2] if self.tp == 2 else [1, 2, 4] if arm in ("runtime", "restart", "nz") else [1]
-        mode = 3 if arm.removeprefix("cold_") in ("norm", "silu") else 0
+        mode = 3 if arm.removeprefix("cold_") in ("norm", "silu", "soak3", "reference3") else 0
         comp = dict(
             mode=mode, cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=self.sizes.copy()
         )
@@ -82,7 +95,9 @@ class Session:
             kw["profiler_config"] = dict(
                 profiler="torch", torch_profiler_dir=str(self.trace), torch_profiler_with_stack=False
             )
-        if arm != "vanilla":
+        if arm == "vanilla":
+            kw["worker_extension_cls"] = probes.__name__ + ".ProfileOnly"
+        else:
             kw["worker_extension_cls"] = probes.__name__ + (
                 ".Cold" if arm.startswith("cold_") else ".Measured"
             )
@@ -96,12 +111,7 @@ class Session:
     def outputs(self, n=4, batch=1, top=None):
         from vllm import SamplingParams
 
-        prompts = [
-            "Continue counting by one. Use only numbers separated by commas.\n"
-            + ", ".join(str(n) for n in range(100 + i, 110 + i))
-            + ","
-            for i in range(batch)
-        ]
+        prompts = canary_prompts(batch)
         params = SamplingParams(
             temperature=0, max_tokens=n, ignore_eos=True, detokenize=False, logprobs=top
         )
@@ -114,13 +124,29 @@ class Session:
         return rows
 
     def tokens(self, request):
+        if "logprobs" in request:
+            request = dict(request)
+            return self.outputs(top=request.pop("logprobs"), **request)
         return [list(x.token_ids) for x in self.outputs(**request)]
 
     def canaries(self):
-        return [
+        from vllm_ascend_hotswap.adapters.numeric import ranked
+
+        probes = [
             dict(id=f"bs{n}", request=dict(batch=n), expected=self.tokens(dict(batch=n)))
             for n in self.sizes
         ]
+        outputs = self.outputs(16, 16, 20)
+        probes.append(
+            dict(
+                id="top20",
+                request=dict(n=16, batch=16),
+                expected=[list(o.token_ids) for o in outputs],
+                expected_top20=ranked(outputs),
+                strict=True,
+            )
+        )
+        return probes
 
     def logits(self, name):
         self.rpc("logits_begin")
@@ -159,7 +185,7 @@ class Session:
             finally:
                 self.llm.stop_profile()
                 if self.arm == "vanilla":
-                    rows = self.llm.collective_rpc(probes.profile_detach, timeout=180)
+                    rows = self.llm.collective_rpc("vahs_detach_profiler", timeout=180)
                 else:
                     rows = self.rpc("profile_detach")
                 require(len(rows) == self.tp and all(rows), "profiler detach failed")
@@ -169,8 +195,12 @@ class Session:
                 )
             )
         dk = (traces[1]["count"] - traces[0]["count"]) / 16
-        require(dk > 0, "no decode kernels")
-        return dict(kernels=dk, traces=traces)
+        per_rank = probes.decode_kernels(*(r.pop("sequences") for r in traces))
+        require(
+            len(per_rank) == self.tp and dk > 0 and all(seq == per_rank[0] for seq in per_rank),
+            "incomplete or asymmetric decode trace",
+        )
+        return dict(kernels=per_rank[0][0], steps=per_rank, aggregate_delta=dk, traces=traces)
 
     def steady(self):
         tokens = self.tokens(dict(n=256))[0]
@@ -187,7 +217,9 @@ class Session:
 
     async def switch(self, change=None, expected=None, restore=None):
         args = dict(probes=expected or self.base, restore_probes=restore or self.base)
+        started = time.perf_counter_ns()
         receipt = await (self.tx.apply(change, **args) if change else self.tx.rollback(**args))
+        elapsed_ms = (time.perf_counter_ns() - started) / 1e6
         require(
             receipt.verdict in (Verdict.HOT_VERIFIED, Verdict.RECOMPILED_VERIFIED)
             and receipt.witness.ok
@@ -196,9 +228,19 @@ class Session:
             f"unverified switch {receipt.reasons}",
         )
         require(change or self.tx.head == "Base", "wrong rollback head")
+        if not change and self.arm in ("silu", "norm", "soak3"):
+            require(
+                0 <= receipt.phase_timings.wall_ms <= elapsed_ms < 600
+                and all(
+                    r.compiler_witness.compiler_source == "snapshot_restore"
+                    for r in receipt.witness.ranks
+                ),
+                "Base rollback budget or compiler source",
+            )
         clean = self.check_cleanliness(self.arm if (change and self.arm != "lazy") else None)
         return dict(
             receipt=to_wire(receipt),
+            elapsed_ms=elapsed_ms,
             cleanliness=clean,
             capture_profile_ms=[r.capture_profile_ms for r in self.link.last["materialize"]],
         )
@@ -319,6 +361,32 @@ class Session:
             ratio = median(result["active"]["tpot_ms"]) / median(result["before"]["tpot_ms"])
             metrics.check_w8_tax(dk, ratio, result["rollback_delta"]["aa_noise"])
             result.update(dk=dk, tpot_ratio=ratio)
+        clean = await self.switch(replace(change, recapture_clean_graph=True), cold["canaries"])
+        proof = clean["receipt"]["witness"]
+        require(
+            proof["clean_graph_verified"]
+            and proof["plan_b_ir_equivalent"]
+            and all(r["markerless"] for r in proof["ranks"]),
+            "compiled Plan B was not verified",
+        )
+        result["planB"] = dict(apply=clean)
+        if norm:
+            serving = self.steady()
+            require(
+                serving["tokens"] == result["active"]["tokens"]
+                and serving["kernels"] == result["before"]["kernels"]
+                and metrics.tpot_ok(
+                    median(serving["tpot_ms"]) / median(result["before"]["tpot_ms"]),
+                    result["rollback_delta"]["aa_noise"],
+                ),
+                "compiled clean graph tax or output drift",
+            )
+            result["planB"]["serving"] = serving
+        result["planB"]["rollback"] = await self.switch(restore=cold["canaries"])
+        require(
+            metrics.difference(self.logits(self.arm + "_clean_rollback"), self.original) == 0,
+            "Plan B rollback drift",
+        )
         return result
 
     async def native(self):
@@ -326,9 +394,7 @@ class Session:
         cold = read("cold_native")
         ref = refs["v1_exact"]
         out = dict(negatives=negatives(NativeArtifactVerifier(), ref), base=self.profile())
-        out["duplicate"] = await self.negative(
-            intent(native_artifacts=(ref, ref)), "one isolated native target"
-        )
+        out["duplicate"] = await self.negative(intent(native_artifacts=(ref, ref)), "duplicate targets")
         for name in ("v1_exact", "v2_causal_scale"):
             scaled = name == "v2_causal_scale"
             expected = cold["canaries"] if scaled else self.base
@@ -379,8 +445,15 @@ class Session:
     async def runtime(self):
         result = dict(layout=self.rpc("layout"), escaped={})
         boot = self.rpc("runtime")
+        caps = (await self.tx.inspect())[0].capabilities
+        requests = {p["request"]["batch"]: p for p in self.base if "request" in p}
+        negative = [
+            dict(requests[v[1]], id="excluded-" + k, excluded_descriptor=k)
+            for k, v in caps.descriptors.items()
+            if v[1] not in (1, 2)
+        ]
         result["apply"] = await self.switch(
-            intent(launch_updates={"cuda_graph_bs": [1, 2]}), self.base[:2]
+            intent(launch_updates={"cuda_graph_bs": [1, 2]}), [*self.base[:2], *negative, self.base[-1]]
         )
         got = self.rpc("runtime")
         require(got == [{"cuda_graph_bs": [1, 2]}], f"reconfig not visible: {got}")
@@ -440,9 +513,17 @@ class Session:
         self.rpc("trim")
         baseline = self.link.memory()
         atomic("soak_base.json", baseline)
-        for i in range(15):
-            apply = await self.switch(change)
-            rb = await self.switch()
+        compiled = self.arm == "soak3"
+        for i in range(10 if compiled else 15):
+            if compiled:
+                module = probes.source(False)[2]
+                module = replace(
+                    module, new_source=module.new_source.replace(" * 0.99)", f" * {0.99 - i * 0.001})")
+                )
+                change = intent(modules=(module,))
+            expected = read(f"cold_silu_{i}")["canaries"] if compiled else self.base
+            apply = await self.switch(change, expected)
+            rb = await self.switch(restore=expected)
             atomic(f"cycle_{i + 1}.json", dict(apply=apply, rollback=rb))
             delta = metrics.difference(self.logits("rollback"), self.original)
             require(delta == 0, "rollback drift")
@@ -464,7 +545,11 @@ class Session:
             rows.append(
                 dict(cycle=i + 1, processes=processes, devices=devices, tpot_ms=tpot, rollback_diff=delta)
             )
-            atomic("rss15.json", rows)
+            if compiled:
+                rows[-1]["candidate"] = apply["receipt"]["version"]
+            atomic("rss10.json" if compiled else "rss15.json", rows)
+        if compiled:
+            return dict(rounds=rows, convergence=metrics.compiled_convergence(rows))
         before = [x.graph_map for x, _, _ in self.link.snapshots()]
         self.link.inject_once("activate", 1)
         fault = await self.negative(change, "injected activate")
@@ -487,6 +572,8 @@ class Session:
         if self.arm == "vanilla":
             self.canaries()
             return dict(N0=self.steady())
+        if self.arm.startswith("reference"):
+            return dict(canaries=self.canaries())
         if self.arm.startswith("cold_"):
             return dict(canaries=self.canaries(), logits=self.logits(self.arm))
         self.rpc("before", self.arm)
@@ -508,7 +595,14 @@ class Session:
                     "unsafe NZ sleep accepted",
                 )
                 return dict(rejections=checks)
-            self.base = self.canaries()
+            name = (
+                "reference3"
+                if self.arm in ("norm", "silu", "soak3")
+                else "reference_runtime"
+                if self.arm == "runtime"
+                else "reference0"
+            )
+            self.base = read(name)["canaries"]
             if self.arm != "lazy":
                 self.original = self.logits(self.arm + "_base")
             handler = {
@@ -518,6 +612,7 @@ class Session:
                 "runtime": self.runtime,
                 "lazy": self.lazy,
                 "soak": self.soak,
+                "soak3": self.soak,
             }[self.arm]
             return dict(lazy_cleanliness=phase0, **await handler())
         finally:
@@ -531,8 +626,6 @@ def main(track, arm=None):
             subprocess.run(["bash", str(ROOT / "va_ascendc_hotswap/build.sh"), "native"], check=True)
         for name in arms:
             env = dict(os.environ, VAHS_ARM=name)
-            if name == "vanilla":
-                env["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
             for key in (
                 "VLLM_CACHE_ROOT",
                 "TORCHINDUCTOR_CACHE_DIR",

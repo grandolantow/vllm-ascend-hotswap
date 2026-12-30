@@ -75,6 +75,9 @@ class Cold(HybridRsiVllmExtension):
             AscendSiluAndMul.forward_oot = lambda self, x: run(x, None)
         else:
             cls, method, _ = source(os.environ["VAHS_ARM"] == "cold_norm")
+            if os.environ["VAHS_ARM"].startswith("cold_silu_"):
+                index = int(os.environ["VAHS_ARM"].rsplit("_", 1)[1])
+                method = method.replace(" * 0.99)", f" * {0.99 - index * 0.001})")
             ns = vars(inspect.getmodule(cls)).copy()
             exec(textwrap.dedent(method), ns)
             cls.forward_oot = ns["forward_oot"]
@@ -121,7 +124,14 @@ def attention(model):
 
 def profile_detach(worker):
     worker.profiler = None
-    return True
+    return worker.profiler is None
+
+
+class ProfileOnly:
+    """Expose only the post-profile cleanup RPC on the stock baseline."""
+
+    def vahs_detach_profiler(self):
+        return profile_detach(self)
 
 
 def identities(worker):
@@ -329,10 +339,12 @@ def kernels(files):
     files = sorted(files)
     durations = Counter()
     count = 0
+    sequences = []
     for source in ("kernel_details.csv", "trace_view.json"):
         for file in files:
             if file.name != source:
                 continue
+            sequence = []
             with file.open(encoding="utf-8-sig", newline="") as f:
                 rows = (
                     ((r["Name"], r["Duration(us)"]) for r in csv.DictReader(f, skipinitialspace=True))
@@ -342,11 +354,18 @@ def kernels(files):
                 for name, value in rows:
                     us = float(value)
                     require(math.isfinite(us) and us >= 0, "invalid kernel duration")
+                    sequence.append(name)
                     durations[name] += us
                     count += 1
+            if sequence:
+                sequences.append(sequence)
         if count:
             return dict(
-                count=count, duration_us=dict(durations), source=source, trace=list(map(str, files))
+                count=count,
+                sequences=sequences,
+                duration_us=dict(durations),
+                source=source,
+                trace=list(map(str, files)),
             )
     raise RuntimeError("missing device profiler rows")
 
@@ -354,3 +373,18 @@ def kernels(files):
 class Measured(HybridRsiVllmExtension):
     def vahs_measure(self, op, value=None):
         return probe(self, op, value)
+
+
+def decode_kernels(prefill, full, steps=16):
+    """Accept the inferred segmentation only for exact repeated launch sequences."""
+    require(prefill and len(prefill) == len(full), "missing rank trace")
+    counts = []
+    for start, trace in zip(prefill, full):
+        require(trace[: len(start)] == start, "prefill trace changed")
+        launches = trace[len(start) :]
+        width, remain = divmod(len(launches), steps)
+        require(
+            width and not remain and launches == launches[:width] * steps, "unresolved step boundaries"
+        )
+        counts.append([len(launches[i : i + width]) for i in range(0, len(launches), width)])
+    return counts

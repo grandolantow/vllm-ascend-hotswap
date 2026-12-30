@@ -244,6 +244,11 @@ def cold_verify(pairs, control, gates=None):
         for j, r in enumerate(p)
     ):
         raise ValueError("alternating cold AB/BA pairs required")
+    if len(pairs) < 6 or any(len(p) != 2 for p in pairs):
+        raise ValueError("six independent cold pairs required")
+    processes = [r.get("process_key") for pair in pairs for r in pair]
+    if not all(processes) or len(set(processes)) != len(processes):
+        raise ValueError("missing or repeated cold process")
     result = evaluate(pairs, {"max_p95_growth": 0.10, **(gates or {})})
     rows = [(load_metrics(a), load_metrics(b)) for a, b in pairs]
     critical = _critical(len(pairs) - 1)
@@ -253,13 +258,24 @@ def cold_verify(pairs, control, gates=None):
         logs = [math.log(b["tpot_ms"] / a["tpot_ms"]) for a, b in samples]
         radius = critical * stdev(logs) / math.sqrt(len(logs))
         case["ratio_ci95"] = [math.exp(mean(logs) + s * radius) for s in (-1, 1)]
+        steps = [step_pair(a, b) for a, b in samples]
+        spread = critical * stdev(steps) / math.sqrt(len(steps))
+        case["step_ratio_ci95"] = [math.exp(mean(steps) + s * spread) for s in (-1, 1)]
         case["pareto"] = all(
             b["tput"] >= 0.98 * a["tput"] > 0
             and b["tpot_ms"] <= 1.05 * a["tpot_ms"]
             and b["p95_ms"] <= 1.10 * a["p95_ms"]
             for a, b in samples
         )
-        result["accepted"] &= case["pareto"] and case["ratio_ci95"][1] < 1
+        for name, ok in (
+            ("pareto", case["pareto"]),
+            ("tpot_ci", case["ratio_ci95"][1] < 1),
+            ("device_step_ci", case["step_ratio_ci95"][1] <= 1),
+        ):
+            if not ok:
+                case["rejections"].append(name)
+        case["passed"] = not case["rejections"]
+        result["accepted"] &= case["passed"]
     result["accepted"] &= (
         control["identity"] == result["identity"]
         and control["cold_parity"]
@@ -268,7 +284,7 @@ def cold_verify(pairs, control, gates=None):
     return result
 
 
-def check_zero_tax(baseline, repeat, phases, *, w8a8=False):
+def check_zero_tax(baseline, repeat, phases, *, w8a8=False, plan="plan_b"):
     """Check one workload against an independent A/A repeat, never extrapolate missing phases."""
     if set(phases) != {"unattached", "committed", "rolled_back"}:
         raise ValueError("all three steady states required")
@@ -293,8 +309,12 @@ def check_zero_tax(baseline, repeat, phases, *, w8a8=False):
                 raise ValueError("invalid trace count or token ID")
         if (
             tuple(row["token_ids"]) != tokens
-            or row["kernels"] != baseline["kernels"]
-            or abs(_number(row, "tpot_ms") - reference) / reference > limit
+            or not tax_ok(
+                row["kernels"] - baseline["kernels"],
+                _number(row, "tpot_ms") / reference,
+                noise,
+                plan if label == "committed" else "lazy",
+            )
             or (
                 w8a8
                 and (
@@ -306,3 +326,116 @@ def check_zero_tax(baseline, repeat, phases, *, w8a8=False):
         ):
             failures.append(label)
     return dict(accepted=not failures, failed_phases=failures, aa_noise=noise, tpot_limit=limit)
+
+
+def top20_metrics(reference, actual, *, strict=False, minimum=16):
+    """Ordered (token id, logprob) pairs preserve duplicate IDs across the wire."""
+    if len(reference) != len(actual) or len(actual) < minimum:
+        raise ValueError("missing prompt coverage")
+    errors, kls = [], []
+    for left, right in zip(reference, actual, strict=True):
+        if len(left) != len(right) or len(left) < minimum:
+            raise ValueError("missing decode positions")
+        for a, b in zip(left, right, strict=True):
+            for row in (a, b):
+                if (
+                    len(row) != 20
+                    or len({k for k, _ in row}) != 20
+                    or any(
+                        type(k) is not int
+                        or k < 0
+                        or type(v) not in (float, int)
+                        or not math.isfinite(v)
+                        or v > 0
+                        for k, v in row
+                    )
+                    or not any(v < 0 for _, v in row)
+                ):
+                    raise ValueError("invalid Top-20")
+            if [k for k, _ in a] != [k for k, _ in b]:
+                raise ValueError("Top-20 support or order mismatch")
+            x, y = [[v for _, v in row] for row in (a, b)]
+            errors.extend(abs(p - q) for p, q in zip(x, y))
+
+            def normalize(values):
+                peak = max(values)
+                z = math.log(math.fsum(math.exp(v - peak) for v in values))
+                return [v - peak - z for v in values]
+
+            kl = math.fsum(math.exp(p) * (p - q) for p, q in zip(normalize(x), normalize(y)))
+            if not math.isfinite(kl):
+                raise ValueError("nonfinite KL")
+            kls.append(max(0.0, kl))
+    p99 = sorted(errors)[math.ceil(0.99 * len(errors)) - 1]
+    avg = mean(kls)
+    if (strict and max(errors) != 0) or avg > 1e-4 or p99 > 0.02:
+        raise ValueError(f"Top-20 drift KL={avg} p99={p99}")
+    return dict(mean_kl=avg, p99_abs_logprob_diff=p99, topk_mismatch=0)
+
+
+def step_metrics(row):
+    values = row["step_ms"]
+    if (
+        row["timing_source"] != "device_event"
+        or not values
+        or type(row["step_count"]) is not int
+        or row["step_count"] != len(values)
+        or any(type(x) not in (int, float) or x <= 0 or not math.isfinite(x) for x in values)
+    ):
+        raise ValueError("missing device events")
+    proposed, accepted = row.get("spec_proposed_tokens"), row.get("spec_accepted_tokens")
+    rate = row.get("spec_accept_rate")
+    if any(x is not None for x in (proposed, accepted, rate)):
+        if (
+            type(proposed) is not int
+            or type(accepted) is not int
+            or not 0 <= accepted <= proposed
+            or not proposed
+            or type(rate) not in (int, float)
+            or not math.isclose(rate, accepted / proposed, abs_tol=1e-12)
+        ):
+            raise ValueError("invalid acceptance counters")
+    return mean(values), rate
+
+
+def step_pair(a, b):
+    x, p = step_metrics(a)
+    y, q = step_metrics(b)
+    if (p is None) != (q is None) or p is not None and abs(p - q) > 0.02 + 1e-12:
+        raise ValueError("incomparable speculation")
+    if (
+        a["token_ids"] != b["token_ids"]
+        or len(a["token_ids"]) < 16
+        or any(len(row) < 16 or any(type(t) is not int or t < 0 for t in row) for row in a["token_ids"])
+    ):
+        raise ValueError("greedy drift or missing samples")
+    for row in (a, b):
+        if (
+            type(row["nonfinite_count"]) is not int
+            or row["nonfinite_count"] != 0
+            or (
+                row.get("spec_accept_rate") is None
+                and row["step_count"] < max(map(len, row["token_ids"])) - 1
+            )
+            or len(row["token_ids"]) != len(row["top20"])
+            or any(len(t) != len(v) for t, v in zip(row["token_ids"], row["top20"]))
+        ):
+            raise ValueError("invalid numeric coverage")
+        if (
+            "max_abs_logit_diff" in row
+            and not 0 <= _number(row, "max_abs_logit_diff", positive=False) <= 1e-3
+        ):
+            raise ValueError("logit drift")
+    top20_metrics(a["top20"], b["top20"])
+    return math.log(y / x)
+
+
+def tax_ok(dk, ratio, noise, phase="lazy"):
+    if phase not in {"native", "lazy", "plan_a", "plan_b", "rollback", "ascendc"}:
+        raise ValueError("unknown steady state")
+    return (
+        type(dk) in (float, int)
+        and dk in ((0, 1) if phase == "plan_a" else (0,))
+        and 0 <= noise <= 0.03 + 1e-12
+        and abs(ratio - 1) <= max(0.01, noise) + 1e-12
+    )

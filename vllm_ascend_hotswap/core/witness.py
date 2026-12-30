@@ -1,6 +1,7 @@
 """Evaluate baseline, post-capture and inference windows independently on every rank."""
 
 from dataclasses import replace
+from .cold_verify import top20_metrics
 import math
 import re
 from .types import (
@@ -42,16 +43,45 @@ def fresh(old, new):
         raise IdentityNotRefreshedError("partial or fake restart")
 
 
+def numeric_coverage(probes, strict=False):
+    samples = [p for p in probes if p.top20]
+    if not samples:
+        return False
+    for p in samples:
+        if (
+            p.expected_digest is None
+            or p.mean_kl is None
+            or p.p99_abs_logprob_diff is None
+            or len(p.token_ids) != p.batch_size
+            or len(p.top20) != p.batch_size
+            or any(len(t) != len(v) for t, v in zip(p.token_ids, p.top20))
+            or strict
+            and (p.mean_kl != 0 or p.p99_abs_logprob_diff != 0 or p.max_abs_logit_diff not in (None, 0))
+        ):
+            return False
+        try:
+            observed = top20_metrics(p.expected_top20, p.top20, strict=strict)
+            if (
+                any(getattr(p, k) != v for k, v in observed.items())
+                or digest(p.token_ids) != p.output_digest
+            ):
+                return False
+        except (ValueError, TypeError, OverflowError):
+            return False
+    return True
+
+
 def parity(probes):
     return bool(probes) and all(
         p.parity_ok is True
         and p.output_digest
         and p.nonfinite_count == 0
+        and p.topk_mismatch == 0
         and (p.expected_digest is None or p.output_digest == p.expected_digest)
         and (
             p.max_abs_logit_diff is None
             or math.isfinite(p.max_abs_logit_diff)
-            and p.max_abs_logit_diff == 0
+            and 0 <= p.max_abs_logit_diff <= (1e-3 if p.top20 else 0)
         )
         and (p.p99_abs_logprob_diff is None or 0 <= p.p99_abs_logprob_diff <= 0.02)
         and (p.mean_kl is None or 0 <= p.mean_kl <= 1e-4)
@@ -126,11 +156,100 @@ def execution_unit(
 HOST_SLOTS = {"policy", "sampler", "logits_processor"}
 
 
-def required_replay_buckets(plan, probes):
-    targets = {key.partition("@")[2] for key in plan.affected_slots if key.startswith("attention@")}
-    if plan.recapture_clean_graph and len({p.batch_size for p in probes}) > 1:
-        targets.update(map(str, plan.affected_buckets))
-    return targets
+def required_replay_buckets(plan, probes=()):
+    return (
+        {
+            k
+            for k, v in plan.descriptors.items()
+            if v[0] in (plan.affected_buckets or ()) and k not in plan.excluded_descriptors
+        }
+        if plan.descriptors
+        else set(map(str, plan.affected_buckets or ()))
+    )
+
+
+def bucket_proof(plan, before, after, probes):
+    minimum = max(2, plan.min_replays)
+    required = required_replay_buckets(plan)
+    excluded = set(plan.excluded_descriptors)
+
+    def delta(x, y, k):
+        a, b = x.get(k, 0), y.get(k, 0)
+        if type(a) is not int or type(b) is not int or not 0 <= a <= b:
+            raise WitnessRejectedError("invalid bucket counter")
+        return b - a
+
+    if not required or before.descriptor_graphs != after.descriptor_graphs:
+        return False
+    if not all(after.descriptor_graphs.get(k) for k in required | excluded):
+        return False
+    if before.symbol_bucket_tags != after.symbol_bucket_tags or before.markerless != after.markerless:
+        return False
+    if before.symbol_bucket_markers.keys() != after.symbol_bucket_markers.keys():
+        return False
+    if after.markerless and after.symbol_bucket_markers:
+        return False
+    if len({p.probe_id for p in probes if p.excluded_descriptor}) != sum(
+        bool(p.excluded_descriptor) for p in probes
+    ):
+        return False
+    if (
+        sum(
+            delta(before.bucket_replays, after.bucket_replays, k)
+            for k in before.bucket_replays.keys() | after.bucket_replays.keys()
+        )
+        != after.graph_replays - before.graph_replays
+    ):
+        return False
+    for key in required | excluded:
+        count = delta(before.bucket_replays, after.bucket_replays, key)
+        if key in excluded:
+            if count or not any(
+                p.excluded_descriptor == key
+                and p.parity_ok
+                and p.token_ids
+                and len(p.token_ids) == plan.descriptors[key][1]
+                for p in probes
+            ):
+                return False
+        elif count < minimum:
+            return False
+        if after.markerless:
+            continue
+        symbols = set(plan.executable_targets or ("attention",))
+        symbols.update(s for s in after.symbol_bucket_markers if s.startswith("draft:"))
+        if key in excluded:
+            symbols.update(after.symbol_bucket_markers)
+        if (
+            plan.executable_targets
+            and "attention@" + str(plan.descriptors[key][0]) in plan.affected_slots
+        ):
+            symbols = {*symbols, "attention"}
+        for symbol in symbols:
+            a, b = (
+                before.symbol_bucket_markers.get(symbol, {}),
+                after.symbol_bucket_markers.get(symbol, {}),
+            )
+            if key not in a or key not in b:
+                return False
+            value = delta(a, b, key)
+            if key in excluded:
+                if value:
+                    return False
+            elif value < minimum:
+                return False
+    return True
+
+
+def first_difference(rank, left, right):
+    for region in sorted(left.keys() | right.keys()):
+        a, b = left.get(region, []), right.get(region, [])
+        for index in range(max(len(a), len(b))):
+            x = a[index] if index < len(a) else None
+            y = b[index] if index < len(b) else None
+            if x != y:
+                return f"rank={rank} region={region} node={index} lengths={len(a)},{len(b)} left={x!r} right={y!r}"
+    return ""
 
 
 class WitnessGate:
@@ -206,6 +325,26 @@ class WitnessGate:
                     or not cw.compiler_artifact_digest_after
                     or not cw.compiler_artifact_digest_before
                     or cw.compiler_artifact_digest_after == cw.compiler_artifact_digest_before
+                    or cw != b.compiler_witness
+                    or cw.compiler_source not in ("fresh_compile", "snapshot_restore")
+                    or (
+                        cw.compiler_source == "snapshot_restore"
+                        and (
+                            cw.backend_compilations_delta
+                            or cw.wrappers_reset_count
+                            or c.prefill_calls <= b.prefill_calls
+                            or not cw.executable_sha256
+                        )
+                    )
+                    or (
+                        cw.compiler_source == "fresh_compile"
+                        and (
+                            cw.backend_compilations_delta < 1
+                            or cw.compile_cache_hit
+                            or cw.before_domain != "fx_ir"
+                            or cw.region_domain != "fx_ir"
+                        )
+                    )
                     or str(cw.compilation_mode_after).upper() in ("0", "NONE", "")
                 ):
                     errors.append("unchanged or missing compiler artifact")
@@ -249,11 +388,13 @@ class WitnessGate:
                     ):
                         errors.append("unproved markerless rollback")
                     evidence.append(1)
-                for symbol in () if c.markerless else plan.affected_symbols:
+                for symbol in () if c.markerless else plan.executable_targets:
                     evidence.append(c.device_markers.get(symbol, 0) - b.device_markers.get(symbol, 0))
                 for slot in () if c.markerless else plan.affected_slots:
                     if "@" in slot:
                         bucket = slot.rsplit("@", 1)[1]
+                        if int(bucket) in plan.excluded_buckets:
+                            continue
                         evidence.append(c.bucket_markers.get(bucket, 0) - b.bucket_markers.get(bucket, 0))
                     elif slot in ("policy", "sampler", "logits_processor"):
                         evidence.append(
@@ -263,7 +404,8 @@ class WitnessGate:
                         key = slot if slot in c.device_markers else c.version
                         evidence.append(c.device_markers.get(key, 0) - b.device_markers.get(key, 0))
                 if (
-                    type(c.graph_replays) is not int
+                    not bucket_proof(plan, b, c, active.probes)
+                    or type(c.graph_replays) is not int
                     or type(b.graph_replays) is not int
                     or c.graph_replays - b.graph_replays < max(2, plan.min_replays)
                     or c.decode_python_calls != b.decode_python_calls
@@ -299,6 +441,8 @@ class WitnessGate:
         if fallback:
             errors.append("GRAPH_DISCONTINUITY")
         accurate = parity(active.probes)
+        if plan.requires_compiler_invalidation or plan.recapture_clean_graph:
+            accurate &= numeric_coverage(active.probes, plan.rollback)
         if not accurate:
             errors.append(f"candidate parity missing or failed: {_failed_probes(active.probes)}")
         compiled = plan.requires_compiler_invalidation
@@ -341,7 +485,9 @@ class WitnessGate:
         ]
 
         def outputs(report):
-            return [(p.probe_id, p.batch_size, p.token_ids, p.output_digest) for p in report.probes]
+            return [
+                (p.probe_id, p.batch_size, p.token_ids, p.output_digest, p.top20) for p in report.probes
+            ]
 
         if not (
             arm.tx_id == verified.tx_id == post.tx_id == active.tx_id
@@ -350,8 +496,13 @@ class WitnessGate:
             and verified.expected_version == post.expected_version == active.expected_version
             and active.production_compatible
             and parity(active.probes)
+            and numeric_coverage(active.probes)
             and outputs(active) == outputs(verified)
-            and all(p.mean_kl in (None, 0) and p.p99_abs_logprob_diff in (None, 0) for p in active.probes)
+            and all(
+                a.max_abs_logit_diff == b.max_abs_logit_diff
+                for a, b in zip(active.probes, verified.probes, strict=True)
+            )
+            and all(p.nonfinite_count == 0 for p in active.probes)
         ):
             raise WitnessRejectedError(
                 f"clean probe or transaction drift: {_failed_probes(active.probes)}", report=active
@@ -366,6 +517,14 @@ class WitnessGate:
                 and b.graph_map == c.graph_map
                 and b.markerless
                 and c.markerless
+                and not b.symbol_bucket_markers
+                and not c.symbol_bucket_markers
+                and bucket_proof(plan, b, c, active.probes)
+                and all(
+                    c.descriptor_graphs.get(k)
+                    not in (a.descriptor_graphs.get(k), v.descriptor_graphs.get(k))
+                    for k in required_replay_buckets(plan)
+                )
                 and not b.bucket_markers
                 and not c.bucket_markers
                 and c.graph_replays - b.graph_replays >= max(2, plan.min_replays)
@@ -411,6 +570,21 @@ class WitnessGate:
                 if c.dynamo_graph_breaks_delta:
                     reasons.append(f"rank_breaks={c.dynamo_graph_breaks_delta}")
                 if y:
+                    if x and (
+                        x.fx_fusion_pass_matches != y.fx_fusion_pass_matches
+                        or x.region_nodes != y.region_nodes
+                    ):
+                        reasons.append(
+                            "fusion or IR changed "
+                            + first_difference(rank, x.region_nodes, y.region_nodes)
+                        )
+                    if (
+                        y.marker_slots
+                        or y.compiler_source != "fresh_compile"
+                        or y.compilation_mode_before != y.compilation_mode_after
+                        or (x and x.compilation_mode_after != y.compilation_mode_after)
+                    ):
+                        reasons.append("clean compiler identity or marker drift")
                     if not y.production_compatible:
                         reasons.append("production_compatible=False")
                     if y.aot_artifacts_loaded_delta:
@@ -436,7 +610,7 @@ class WitnessGate:
                     )
             elif not all(
                 c.capture_hits.get(s, 0) > 0
-                for s in (*plan.affected_symbols, *plan.affected_slots)
+                for s in (*plan.executable_targets, *plan.affected_slots)
                 if s not in HOST_SLOTS
             ):
                 raise WitnessRejectedError("clean capture bypass")

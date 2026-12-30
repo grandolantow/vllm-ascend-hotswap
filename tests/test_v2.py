@@ -50,7 +50,26 @@ DESC = GraphBankKey("FULL", 1)
 
 class Scalar:
     def __init__(self, *args, **kwargs):
+        import ctypes
+
+        self.width = args[0] if args else 1
+        self.storage = ctypes.create_string_buffer(64)
+        self.dtype = "torch.int64"
         self.value = 0
+
+    def data_ptr(self):
+        import ctypes
+
+        return (ctypes.addressof(self.storage) + 31) // 32 * 32
+
+    def element_size(self):
+        return 8
+
+    def is_contiguous(self):
+        return True
+
+    def numel(self):
+        return self.width
 
     def add_(self, n):
         self.value += n
@@ -117,7 +136,28 @@ class Adapter(SerialAdapter):
             for _ in range(2):
                 w.runner.cudagraph_manager.run_fullgraph(DESC)
         tokens = ((2 if self.fail_clean and stage == "active" and self.workers[0].clean else 1,),)
-        return [ProbeOutcome("p", 1, tokens, digest(tokens), digest(tokens), True, 0)]
+        rows = [ProbeOutcome("p", 1, tokens, digest(tokens), digest(tokens), True, 0)]
+        plan = self.workers[0].plan
+        if plan and (plan.recapture_clean_graph or plan.requires_compiler_invalidation):
+            # Fixed simulated cold reference for the numeric protocol.
+            ids = ((1,) * 16,) * 16
+            top = ((tuple((k, -float(k)) for k in range(1, 21)),) * 16,) * 16
+            rows.append(
+                ProbeOutcome(
+                    "top20",
+                    16,
+                    ids,
+                    digest(ids),
+                    digest(ids),
+                    True,
+                    0,
+                    top20=top,
+                    expected_top20=top,
+                    mean_kl=0,
+                    p99_abs_logprob_diff=0,
+                )
+            )
+        return rows
 
 
 class Transactions(unittest.IsolatedAsyncioTestCase):
@@ -286,6 +326,8 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
 
     async def test_prewarm_keeps_base_then_verifies_reuse(self):
         result = await self.tx.prewarm(self.intent)
+        self.assertEqual(result.verdict.value, "PREWARMED")
+        self.assertFalse(result.is_verified)
         self.assertIsNone(result.witness)
         self.assertIs(self.runner.cudagraph_manager, self.boot)
         self.assertEqual(len(self.captures), 1)
@@ -1130,6 +1172,26 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             intent = replace(self.intent, slots={}, launch_updates={"cuda_graph_bs": [1]})
             self.boot._candidates = {(1, 0): [DESC], (2, 0): [second]}
             self.assertIsNone(self.w.runtime)
+            probe = self.link.probe
+
+            def full(stage, probes):
+                rows = probe(stage, probes)
+                if self.w.plan.rollback:
+                    for _ in range(2):
+                        self.runner.cudagraph_manager.run_fullgraph(second)
+                elif self.w.plan.excluded_descriptors:
+                    rows.append(
+                        replace(
+                            rows[0],
+                            probe_id="excluded",
+                            batch_size=2,
+                            token_ids=((1,), (1,)),
+                            excluded_descriptor=va.descriptor_key(second),
+                        )
+                    )
+                return rows
+
+            self.link.probe = full
             result = await self.tx.apply(intent)
             self.assertTrue(result.witness.ok)
             self.assertEqual(set(result.witness.ranks[0].graph_map), {"1", "2"})
@@ -1164,11 +1226,8 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
 
         with patch.dict(sys.modules, {mod.__name__: mod}), patch.object(va, "_capture_model", capture):
             for clean in (False, True):
-                result = await self.tx.apply(replace(intent, recapture_clean_graph=clean))
-                self.assertTrue(result.witness.ok)
-                self.assertEqual(result.witness.clean_graph_verified, clean)
-                self.assertNotIn("2", result.witness.ranks[0].bucket_replays)
-                await self.tx.rollback()
+                with self.assertRaisesRegex(WitnessRejectedError, "GRAPH_DISCONTINUITY"):
+                    await self.tx.apply(replace(intent, recapture_clean_graph=clean))
                 self.clean()
             probe = self.link.probe
 
@@ -1199,9 +1258,24 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             return {}
 
         def probe(*args):
-            for d in descs[:2]:
-                self.runner.cudagraph_manager.run_fullgraph(d)
-            return [ProbeOutcome("decode", 1, ((1,),), "ok", "ok", True, 0)]
+            for d in descs if self.w.plan.rollback else descs[:2]:
+                for _ in range(2):
+                    self.runner.cudagraph_manager.run_fullgraph(d)
+            row = ProbeOutcome("decode", 1, ((1,),), "ok", "ok", True, 0)
+            return (
+                [row]
+                if self.w.plan.rollback
+                else [
+                    row,
+                    replace(
+                        row,
+                        probe_id="excluded",
+                        batch_size=3,
+                        token_ids=((1,),) * 3,
+                        excluded_descriptor=va.descriptor_key(descs[2]),
+                    ),
+                ]
+            )
 
         self.link.probe = probe
         with patch.object(va, "_capture_model", capture):
@@ -1351,22 +1425,12 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
                 events.append("clone")
                 return Tensor()
 
-        def register(name, mutates_args):
-            self.assertEqual((name, mutates_args), ("vahs_witness::touch", ()))
+        def mark(slot):
+            self.assertEqual(slot, 0)
+            va.ROUTES[slot].add_(1)
 
-            def decorate(fn):
-                self.torch.ops.vahs_witness.touch = NS(default=fn)
-                fn.register_fake = lambda fake: setattr(fn, "fake", fake)
-                return fn
-
-            return decorate
-
-        self.torch.library = NS(custom_op=register)
-        self.torch.ops = NS(vahs_witness=NS())
-        self.torch.Tensor = Tensor
-        self.torch.empty_like = Mock(return_value="fake")
-        self.stack.enter_context(patch.object(va.compiled_touch, "op", None, create=True))
-        self.stack.enter_context(patch.object(va, "_TOUCH_BUFFERS", {}))
+        self.stack.enter_context(patch.object(va, "compiled_touch", return_value=mark))
+        self.stack.enter_context(patch.dict(va.ROUTES, {}))
         layer, other = Norm(), Norm()
         original = Norm.forward_oot
         layer._forward_method = layer.forward_oot
@@ -1378,6 +1442,7 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         )
         old = Scalar()
         old.device = Tensor.device
+        va.ROUTES[0] = old
         self.w.bucket_markers = {1: old}
         x, residual = Tensor(), object()
         self.stack.enter_context(patch.object(va, "resolve_symbol", return_value=(Norm, "forward_oot")))
@@ -1389,42 +1454,28 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
                 layer._forward_method(None)
             self.assertEqual(old.value, 0)
             out = layer._forward_method((x, residual))
-            self.assertIsNot(out[0], x)
+            self.assertIs(out[0], x)
             self.assertIs(out[1], residual)
-            self.assertIsNot(layer._forward_method(x), x)
-            self.assertEqual(events, ["norm", "norm", "norm", "clone", "norm", "clone"])
+            self.assertIs(layer._forward_method(x), x)
+            self.assertEqual(events, ["norm", "norm", "norm", "norm"])
         self.assertIs(Norm.forward_oot, original)
         self.assertFalse(hasattr(layer, "_vahs_witness_buf"))
-        touch = va.compiled_touch()
-        self.assertEqual(touch.fake(x), "fake")
         self.assertEqual(old.value, 2)
-        self.w.recompiled = True
-        self.w.runtime_before = None
-        self.w.hook = Mock()
-        self.w.finish(True)
-        touch(x)
-        self.assertEqual(old.value, 3)
-        self.w._prior_buffer = self.w._compiled_buffer
-        self.w._detach_buffer()
         new = Scalar()
-        new.device = x.device
-        self.w.bucket_markers = {1: new}
-        with HookStack() as stack:
+        with patch.dict(va.ROUTES, {0: new}), HookStack() as stack:
             self.w.patch_target(stack, (1,))
-        touch(x)
-        self.assertEqual(new.value, 1)
-        self.w.saved_slots = {}
-        self.w.saved_sampler = self.sampler
-        self.w.restore()
-        touch(x)
-        self.assertEqual((old.value, new.value), (4, 1))
-        self.w._prior_buffer = None
+            layer._forward_method(x)
+        mark(0)
+        self.assertEqual((old.value, new.value), (3, 1))
+        va.ROUTES.clear()
+        self.w.recompiled = True
+        self.w.hook = Mock()
         self.w.old = (None, None, None)
         self.w._active_tx_id = "tx"
         self.w.target = "test"
 
         def clean_recompile():
-            self.assertFalse(va._TOUCH_BUFFERS)
+            self.assertFalse(va.ROUTES)
             self.assertTrue(self.w.clean)
 
         with (
@@ -1479,8 +1530,8 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         self.w.bucket_markers = {3: marker}
         with (
             patch.dict(sys.modules, {mod.__name__: mod, caller.__name__: caller}),
-            patch.object(va, "_TOUCH_BUFFERS", {}),
-            patch.object(va, "compiled_touch", return_value=lambda x: ("touched", x)),
+            patch.dict(va.ROUTES, {0: marker}),
+            patch.object(va, "compiled_touch", return_value=lambda slot: va.ROUTES[slot].add_(1)),
         ):
             gc.freeze()
             try:
@@ -1494,10 +1545,9 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
                 self.w._activate_bindings()
                 with HookStack() as stack:
                     self.w.patch_target(stack, (3,))
-                    self.assertIsNone(va._compiled_fn_witness.__closure__)
-                    self.assertIs(caller.alias, va._compiled_fn_witness)
                     self.assertIs(mod.muls_add_triton, caller.alias)
-                    self.assertEqual(caller.alias(5), (("touched", 5), 2))
+                    self.assertEqual(caller.alias(5), (5, 2))
+                    self.assertEqual(marker.value, 1)
                 self.assertIs(mod.muls_add_triton, caller.alias)
                 self.assertEqual(caller.alias(5), (5, 2))
                 self.w.binder.finish("x", False)
@@ -2387,7 +2437,7 @@ assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
             NS(_schema=NS(name="vahs_witness::touch", overload_name="")),
         ):
             self.assertTrue(_is_touch(target))
-            self.assertEqual(_analyze_fx_graph(graph("s0", "s1", target))[0], expected)
+            self.assertNotEqual(_analyze_fx_graph(graph("s0", "s1", target))[0], expected)
         for different in (
             graph("s0", "s0"),
             graph("s0", "s1", alpha=3),
@@ -2405,11 +2455,13 @@ assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
         hook.mode, hook.counters, hook.before, hook.aot_loaded_before = "3", {}, (0, 0), 0
         hook.last_invalidation = dict(wrappers_reset_count=1, aot_compile_disabled_count=1)
         hook._loaded = lambda: 0
-        boot = {"0": "boot"}
+        from vllm_ascend_hotswap.adapters.fingerprint import region
+
+        boot = {"0": region("fx_ir", 0, "a" * 64)}
         observer.regions = boot.copy()
         results = []
         with patch.dict(sys.modules, {"vllm.compilation.backends": NS(VllmBackend=Backend)}):
-            for gm in (graph("s0", "s1", "vahs_witness::touch"), clean):
+            for gm in (graph("s0", "s1"), clean):
                 prior = observer.regions.copy(), observer.matches.copy()
                 with HookStack() as stack:
                     observer.attach(stack)
@@ -2451,7 +2503,7 @@ assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
             return NS(graph=NS(nodes=nodes))
 
         first, matches = _analyze_fx_graph(graph("a", with_witness=True))
-        self.assertEqual(_analyze_fx_graph(graph("b"))[0], first)
+        self.assertNotEqual(_analyze_fx_graph(graph("b"))[0], first)
         validate_w8a8_fusions(matches)
         for op in ("mul", "opaque", "add"):
             fingerprint, broken = _analyze_fx_graph(graph("a", op))

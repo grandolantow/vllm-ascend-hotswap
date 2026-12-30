@@ -23,6 +23,7 @@ from ..core.types import (
     strict_rpc_ok,
 )
 from ..core.witness import parity
+from .numeric import with_steps
 
 
 # Failures of pure staging are negative votes. Transport, device and fencing
@@ -93,7 +94,12 @@ class Worker:
         stage = self.banks.staged_banks.get(env.tx_id)
         if op == "materialize" and stage:
             kw["capture_profile_ms"] = getattr(self, "capture_profile_ms", {})
-        if op == "materialize" and self.plan and self.plan.requires_compiler_invalidation:
+        if (
+            op == "materialize"
+            and self.plan
+            and self.plan.requires_compiler_invalidation
+            and self.strategy != "reuse"
+        ):
             hook = getattr(self, "hook", None)
             kw.update(
                 invalidate_ms=getattr(hook, "invalidate_ms", 0.0),
@@ -149,16 +155,16 @@ class Worker:
             ):
                 raise ConsistencyError("rollback manifest mismatch", server_untouched=True)
         if manifest["kind"] == "prewarm":
+            if plan.requires_compiler_invalidation and not getattr(
+                self, "supports_compiled_snapshots", False
+            ):
+                raise ConsistencyError("unpaired compiler prewarm", server_untouched=True)
             self.banks.eviction_candidate(env.manifest_digest, prewarm=True)
         self.native_meta = ()
         if intent.native_artifacts:
-            if (
-                len(intent.native_artifacts) != 1
-                or intent.modules
-                or not getattr(self, "native_verifier", None)
-            ):
+            if intent.modules or not getattr(self, "native_verifier", None):
                 raise ConsistencyError(
-                    "requires one isolated native target", server_untouched=True, needs_cold_restart=True
+                    "requires isolated native targets", server_untouched=True, needs_cold_restart=True
                 )
             self.native_meta = tuple(
                 self.native_verifier.verify_static(r) for r in intent.native_artifacts
@@ -446,6 +452,7 @@ class SerialAdapter:
         if stage in ("active", "restored", "restart") and probes is not None:
             outcomes = tuple(self.probe(stage, probes))
         ranks = self.rpc(envelope, stage)
+        outcomes = with_steps(outcomes, ranks)
         return WitnessReport(
             envelope.tx_id,
             stage,

@@ -490,7 +490,7 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(pool.select("other", "new").state, BankState.PREWARMED)
 
     def test_rollback_victim_is_deferred_and_protects_prewarm_and_baseline(self):
-        self.assertFalse(CAPS.evict_on_rollback)
+        self.assertTrue(CAPS.evict_on_rollback)
         pool = GraphBankPool("Base", 3)
         for version in ("Base", "candidate", "warm"):
             pool.begin(version, version)
@@ -519,7 +519,7 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse(parity([replace(probe, nonfinite_count=1)]))
 
     def test_evict_fewest_private_leases_then_oldest(self):
-        pool = GraphBankPool("Base")
+        pool = GraphBankPool("Base", 3)
 
         def publish(name, partial=False):
             pool.begin(name, name)
@@ -699,10 +699,19 @@ class Lifecycle(unittest.TestCase):
         else:
             from test_replays import reports
 
-        pairs = reports()
-        for pair in pairs:
-            for r in pair:
-                r["results"][0]["tput"] = 100
+        pairs = reports() + reports()[:2]
+        for i, pair in enumerate(pairs):
+            for j, r in enumerate(pair):
+                r.update(rep=i, process_key=f"cold-{i}-{j}")
+                r["results"][0].update(
+                    tput=100,
+                    step_ms=[1.0] * 16,
+                    step_count=16,
+                    timing_source="device_event",
+                    nonfinite_count=0,
+                    token_ids=[[1] * 16] * 16,
+                    top20=[[[(k, -float(k + 1)) for k in range(20)]] * 16] * 16,
+                )
         a, b = pairs[0]
         check = controls(a, a, b, a, b)
         self.assertNotIn("accepted", screen(pairs))

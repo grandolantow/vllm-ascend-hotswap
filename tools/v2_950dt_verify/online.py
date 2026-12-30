@@ -105,8 +105,19 @@ class Client:
 
 def traffic(client):
     prompt = "List the prime numbers from two to one hundred."
-    expected = client.completion(prompt, 8)
-    canary = [dict(id="online", prompts=[prompt], max_tokens=8, expected_digest=digest([expected]))]
+    from .live import canary_prompts
+
+    refs = json.loads(Path("reference_runtime.json").read_text())["canaries"]
+    canary = [
+        dict(
+            id=p["id"],
+            prompts=canary_prompts(p["request"]["batch"]),
+            max_tokens=p["request"].get("n", 4),
+            expected_digest=digest(p["expected"]),
+            **({"expected_top20": p["expected_top20"]} if "expected_top20" in p else {}),
+        )
+        for p in refs
+    ]
     change = dict(base_version="Base", slots={"attention@1": MARKER}, state_compatibility="identical")
     require(client.control("tx_status") == dict(head="Base", pending=False), "dirty boot")
     output = {}
