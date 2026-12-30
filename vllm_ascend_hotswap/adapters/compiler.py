@@ -22,8 +22,9 @@ from time import monotonic_ns
 from pathlib import Path
 import os
 import re
-from types import CodeType
+from types import CodeType, FunctionType, MethodType
 import tempfile
+import linecache
 import hashlib
 from collections import Counter, deque
 
@@ -54,6 +55,20 @@ def _norm_consumers(items):
             else:
                 return set()
     return ends
+
+
+def _split_producer(node):
+    """A Q/K norm is fusible only when layout operations separate it from the split."""
+    for _ in range(9):
+        target = str(node.target).lower()
+        if re.search(r"(?:^|[. '])split(?:_with_sizes)?(?:$|[. '])", target):
+            return True
+        if not re.search(r"(?:^|[. '])(?:view|_unsafe_view|reshape|getitem)(?:$|[. '>])", target):
+            return False
+        if not node.args or not hasattr(node.args[0], "target"):
+            return False
+        node = node.args[0]
+    return False
 
 
 def _rotary_path(node):
@@ -166,7 +181,10 @@ def _analyze_fx_graph(gm, *, trace=None, slots=None, implementations=None):
         ]
         ends = _norm_consumers(items)
         add = group == "add_rmsnorm_quant"
-        if ends == ({"quantize"} if add else {"rotary"}):
+        x = node.args[0] if node.args else kwargs.get("x")
+        if not add and ends == {"rotary"} and hasattr(x, "target") and not _split_producer(x):
+            matches["unclassified_norms"] += 1
+        elif ends == ({"quantize"} if add else {"rotary"}):
             matches[group + "_norms"] += 1
             matches["fusible_" + group + "_edges"] += 1
         elif ends == {"output"} or (not add and ends == {"quantize"}):
@@ -184,7 +202,7 @@ def validate_w8a8_fusions(counts):
         or counts.get("add_rmsnorm_quant_boundaries", 0) > 1
         or counts.get("qknorm_rope_boundaries", 0) > 2
     ):
-        raise ConsistencyError("unclassified or excess W8A8 norm boundaries")
+        raise ConsistencyError("W8A8 edge changed: unclassified or excess W8A8 norm boundaries")
     for group in ("add_rmsnorm_quant", "qknorm_rope"):
         total = counts.get(group + "_norms", 0)
         if total <= 0 or total != counts.get("fusible_" + group + "_edges", 0):
@@ -308,6 +326,130 @@ def _restore_attributes(owner, attrs):
         raise RecoveryRequired("attribute restoration failed")
 
 
+class CompileResources:
+    """Keys created inside one exclusive Dynamo compile window.
+
+    The hook owns the first reference. A staged bank takes another before
+    restore can run (prewarm deliberately restores the serving wrappers).
+    """
+
+    def __init__(self, wrappers, dynamo, owners):
+        self.owners = owners
+        self.refs = 1
+        self.entries = []
+        namespaces = {}
+        for wrapper in wrappers:
+            ns = getattr(getattr(wrapper, "forward", None), "__globals__", None)
+            if isinstance(ns, dict):
+                namespaces[id(ns)] = ns
+        self.before = [(ns, set(ns), True) for ns in namespaces.values()]
+        self.before.append((linecache.cache, set(linecache.cache), False))
+        guards = getattr(getattr(dynamo, "guards", None), "_CLOSURE_VARS", None)
+        if isinstance(guards, dict):
+            self.before.append((guards, set(guards), False))
+        self.diagnostics = []
+        for table in (
+            getattr(dynamo.utils, "compilation_time_metrics", None),
+            getattr(getattr(dynamo, "funcname_cache", None), "cache", None),
+        ):
+            if isinstance(table, dict):
+                self.diagnostics.append(
+                    (
+                        table,
+                        {k: (id(v), len(v)) if isinstance(v, list) else None for k, v in table.items()},
+                    )
+                )
+
+    def finish(self, wrappers):
+        # Diagnostic caches are never needed to execute a resident snapshot.
+        for table, prior in self.diagnostics:
+            for key in table.keys() - prior.keys():
+                table.pop(key, None)
+            for key, size in prior.items():
+                if size and id(table.get(key)) == size[0]:
+                    del table[key][size[1] :]
+        self.diagnostics.clear()
+        # New bytecode can also load an older bank's generated function.
+        # Only keys already in the ownership journal are eligible for sharing.
+        pending = []
+        for wrapper in wrappers:
+            for name in ("_compiled_bytecode", "_compiled_callable", "compiled_codes"):
+                value = vars(wrapper).get(name)
+                for item in value if isinstance(value, (tuple, list)) else (value,):
+                    if isinstance(item, (FunctionType, MethodType)):
+                        item = item.__code__
+                    if isinstance(item, CodeType):
+                        pending.append(item)
+        referenced = set()
+        while pending:
+            code = pending.pop()
+            referenced.update(code.co_names)
+            referenced.add(code.co_filename)
+            pending.extend(c for c in code.co_consts if isinstance(c, CodeType))
+        for table, prior, namespace in self.before:
+            added = table.keys() - prior
+            for key in added | (referenced & table.keys()):
+                token = (id(table), key, id(table[key]))
+                if key in prior and token not in self.owners:
+                    continue  # Boot or externally owned.
+                if namespace and not (
+                    isinstance(key, str)
+                    and key.startswith(("__compiled_fn_", "__builtins_dict___", "__resume_at_"))
+                ):
+                    continue
+                self.entries.append((table, token))
+                self.owners[token] += 1
+        self.before.clear()
+
+    def attach(self, bank):
+        if self not in bank.release_hooks:
+            self.refs += 1
+            bank.release_hooks.append(self)
+
+    def __call__(self):
+        self.refs -= 1
+        if self.refs:
+            return
+        for table, token in self.entries:
+            self.owners[token] -= 1
+            if not self.owners[token]:
+                del self.owners[token]
+                _, key, identity = token
+                if id(table.get(key)) == identity:
+                    table.pop(key, None)
+        self.entries.clear()
+
+
+def _detach_bytecode_hook(wrapper, dynamo, undo):
+    """Remove the old registration before reset, restoring its exact slot on abort."""
+    name = "_bytecode_hook_handle"
+    old = vars(wrapper).get(name, _MISSING)
+    registry = getattr(getattr(dynamo, "convert_frame", None), "_bytecode_hooks", None)
+    if old is not _MISSING and old is not None:
+        registry_ref = getattr(old, "hooks_dict_ref", None)
+        if callable(registry_ref):
+            registry = registry_ref()
+        if not isinstance(registry, dict) or not hasattr(old, "id"):
+            raise CompilerInvalidationError("cannot journal Dynamo bytecode hook")
+        order = tuple(registry)
+        callback = registry.get(old.id, _MISSING)
+
+    def restore():
+        current = vars(wrapper).get(name)
+        if current is not None and current is not old:
+            current.remove()
+        if old is not _MISSING and old is not None and callback is not _MISSING:
+            registry[old.id] = callback
+            for key in order:
+                if key in registry:
+                    registry[key] = registry.pop(key)
+        _restore_attributes(wrapper, {name: old})
+
+    undo.callback(restore)
+    if old is not _MISSING and old is not None:
+        old.remove()
+
+
 class NativeCompilerCacheHook:
     """Invalidate a wrapper tree. The observer must fingerprint actual lowered IR, never source."""
 
@@ -331,6 +473,8 @@ class NativeCompilerCacheHook:
         self._boot_aot_allow = {}
         self._disabled_aot = set()
         self._versions = []
+        self._key_owners = Counter()
+        self._resources = self._unbanked = None
         self.cache_context = {}
         self.build_cache = None
         self.capacity = 2
@@ -393,6 +537,8 @@ class NativeCompilerCacheHook:
         self._last_targets = targets
         self._undo = ExitStack()
         self._undo.callback(setattr, self, "epoch", self.epoch)
+        resources = CompileResources(wrappers, torch._dynamo, self._key_owners)
+        self._resources = resources
         self._policy_undo = self._undo.enter_context(HookStack())
         try:
             if isinstance(self.observe, ScopedVllmBackendObserver):
@@ -419,6 +565,7 @@ class NativeCompilerCacheHook:
                     module._allow_aot_compile = False
                 for wrapper in wrappers:
                     wrapper._allow_aot_compile = False
+                    _detach_bytecode_hook(wrapper, torch._dynamo, self._undo)
                     reset_compile_wrapper(wrapper)
                     wrapper._allow_aot_compile = False
                 # The last reset clears both cache directories and resets vLLM counters.
@@ -493,8 +640,12 @@ class NativeCompilerCacheHook:
                     wrapper.aot_compiled_fn = self.authorized
                 delta = self.assert_no_aot_bypass(targets)
         except BaseException:
-            self.restore()
+            try:
+                resources.finish(wrappers)
+            finally:
+                self.restore()
             raise
+        resources.finish(wrappers)
         self.invalidate_ms = (middle - started) / 1e6
         self.recompile_ms = (monotonic_ns() - middle) / 1e6
         self.epoch += 1
@@ -663,9 +814,16 @@ class NativeCompilerCacheHook:
             self._policy_undo.close()
         self._policy_undo = None
 
+    def attach_resources(self, bank):
+        if self._resources is not None:
+            self._resources.attach(bank)
+
     def restore(self):
         self.authorized = self.authorized_owner = None
         self._undo.close()
+        if self._resources is not None:
+            self._resources()
+            self._resources = None
         if self.build_cache:
             self.build_cache.finish(False)
         self.restore_envs = None
@@ -707,6 +865,16 @@ class NativeCompilerCacheHook:
                 self.restore_boot_policy()
         self._undo = ExitStack()
         self.saved = []
+        if self._unbanked is not None:
+            self._unbanked()
+            self._unbanked = None
+        if self._resources is not None:
+            if self._resources.refs == 1:
+                # A standalone hook has no graph pool to own the live executable.
+                self._unbanked = self._resources
+            else:
+                self._resources()
+            self._resources = None
 
     def complete_policy(self, version, *, resident_versions=None, restored=False):
         """Reconcile AOT permissions only after the committed bank set is final."""

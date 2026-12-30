@@ -57,8 +57,12 @@ def reduced_config(config, ds=False):
             if key in text:
                 text[key] = [i for i in text[key] if retained(i)]
         if "candidate_source_layer_id" in text and not retained(text["candidate_source_layer_id"]):
+            ratios = text.get("compress_ratios", [])
+            # Only an unfolded KV source can supply the candidate index. An
+            # out-of-prefix sentinel disables filtering on every retained layer.
             text["candidate_source_layer_id"] = max(
-                text.get("kv_source_layer_ids", []), default=layers - 1
+                (i for i in text.get("kv_source_layer_ids", []) if i < len(ratios) and ratios[i] == 1),
+                default=layers,
             )
         if "engram_layer_ids" in text or "engram_num_embeddings" in text:
             sizes = text.get("engram_num_embeddings", [])
@@ -1030,6 +1034,7 @@ def execute(card, path):
                     "-c",
                     "from tools.v2_950dt_verify.dso_budget import Path,atomic,test_dso_budget_16; atomic('budget.json',test_dso_budget_16(Path.cwd()/'native'))",
                 ],
+                env=dict(os.environ, ASCEND_RT_VISIBLE_DEVICES="", ASCEND_VISIBLE_DEVICES=""),
                 check=True,
             )
     if card != 5:

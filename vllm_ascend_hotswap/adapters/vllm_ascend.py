@@ -450,7 +450,7 @@ class VllmWorker(Worker):
             if self.runtime is None:
                 self.runtime = VllmRuntimeController(self.raw_worker, defer_dispatch=True)
             runtime = self.runtime
-            if not runtime or self.intent.env_updates or self.plan.effective_tier not in (1, 3):
+            if not runtime or self.intent.env_updates or self.plan.effective_tier not in (1, 2, 3):
                 raise ConsistencyError("unsupported live runtime change")
             self.runtime_before = copy.deepcopy(runtime.snapshot())
             self.runtime_expected = (

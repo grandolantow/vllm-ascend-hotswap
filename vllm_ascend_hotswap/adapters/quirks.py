@@ -197,7 +197,7 @@ def edited_fused_norm(patches):
             for node in ast.walk(ast.parse(src))
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "npu_add_rms_norm"
+            and node.func.attr in ("npu_add_rms_norm", "npu_add_rms_norm_bias")
         ]
 
     return any(calls(m.original_source) != calls(m.new_source) for m in patches)

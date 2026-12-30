@@ -149,6 +149,8 @@ class CompilerLifecycle:
             if w.buckets:
                 bank = w.banks.staged_banks[w._active_tx_id]
                 bank.captured_digest = slot_digest(w.next_slots)
+                if w.plan.requires_compiler_invalidation and isinstance(w.hook, NativeCompilerCacheHook):
+                    w.hook.attach_resources(bank)
                 if self.paired():
                     self.save_snapshot(bank)
 
@@ -221,6 +223,7 @@ class CompilerLifecycle:
             w.snapshots.save(w, bank, code, w.intent.base_version)
             if bank.compiler_snapshot.artifact_sha256 != w.bank.compiler_snapshot.artifact_sha256:
                 raise ConsistencyError("graph-only capture changed compiler state")
+            w.snapshots.share_resources(w.bank, bank)
             return
         if isinstance(w.hook.observe, ScopedVllmBackendObserver):
             required = (

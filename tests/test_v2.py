@@ -2521,7 +2521,10 @@ assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
                 out = add("call_function", "vahs_witness.touch.default", out)
             add("output", "output", out)
             for norm, end in [("add_rms_norm_bias", "quantize"), ("npu_rms_norm", "rotary")]:
-                n = add("call_function", norm, x)
+                source = x
+                if end == "rotary":
+                    source = add("call_function", "getitem", add("call_function", "split", x), 0)
+                n = add("call_function", norm, source)
                 view = add("call_function", "getitem", n, 0)
                 if end == "rotary":
                     for op in ("view", "reshape", shape, "contiguous"):

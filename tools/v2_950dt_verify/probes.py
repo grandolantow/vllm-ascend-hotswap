@@ -85,14 +85,26 @@ def source(norm):
 
 def fused_norm(broken=False):
     from dataclasses import replace
-    module=source(True)[2]
-    name="torch_npu.npu_add_rms_norm"
-    pattern=r"("+re.escape(name)+r"\(\s*)x(\s*,\s*residual\s*,)"
-    changed,count=re.subn(pattern,r"\g<1>((x * 2.0) / 2.0)\g<2>",module.original_source)
-    require(count==1,"unexpected fused AscendRMSNorm branch")
+    import ast
+
+    module = source(True)[2]
+    src = module.original_source
+    custom = "torch.ops._C_ascend.npu_add_rms_norm_bias"
+    name = custom if custom in src else "torch_npu.npu_add_rms_norm"
+    pattern = r"(" + re.escape(name) + r"\(\s*)x(\s*,\s*residual\s*,)"
+    changed, count = re.subn(pattern, r"\g<1>((x * 2.0) / 2.0)\g<2>", src)
+    require(count == 1, "unexpected fused AscendRMSNorm branch")
     if broken:
-        changed=changed.replace(name,"torch_npu.npu_rms_norm")
-    return replace(module,new_source=changed)
+        # Keep the operator ABI intact but interpose arithmetic on output 0
+        # before quantization. Evaluate the kernel once, preserving all other outputs.
+        calls = [
+            node for node in ast.walk(ast.parse(changed))
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == name
+        ]
+        require(len(calls) == 1, "ambiguous fused AscendRMSNorm call")
+        call = ast.get_source_segment(changed, calls[0])
+        changed = changed.replace(call, f"(lambda out: (out[0] * 2.0, *out[1:]))({call})", 1)
+    return replace(module, new_source=changed)
 
 
 class Cold(HybridRsiVllmExtension):

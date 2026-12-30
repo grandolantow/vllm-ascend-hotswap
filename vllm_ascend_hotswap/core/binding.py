@@ -92,8 +92,14 @@ def rehome_globals(value, stage_ns, live_ns, memo=None, cell_memo=None):
             result.fn = clone(obj.fn)
             for k in ("cache", "device_caches"):
                 if hasattr(result, k):
-                    cache = copy.copy(getattr(result, k))
-                    cache.clear()
+                    cache = getattr(obj, k)
+                    factory = getattr(cache, "default_factory", None)
+                    if getattr(factory, "__self__", None) is obj:
+                        # Triton initializes ASTSource on the factory's receiver.
+                        cache = type(cache)(getattr(result, factory.__name__))
+                    else:
+                        cache = copy.copy(cache)
+                        cache.clear()
                     setattr(result, k, cache)
             if hasattr(result, "best_config"):
                 result.best_config = None

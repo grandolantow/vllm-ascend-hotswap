@@ -111,6 +111,7 @@ class Bank:
     params: Any = None
     artifact: Any = None
     captured_digest: str | None = None
+    release_hooks: list = field(default_factory=list, repr=False, compare=False)
 
     @property
     def graph_map(self):
@@ -357,6 +358,8 @@ class GraphBankPool:
                 manager.hidden_states = manager.pool = manager.intermediate_tensors = None
                 manager.aux_hidden_states = []
         bank.compiler_snapshot = None
+        while bank.release_hooks:
+            bank.release_hooks.pop()()
         bank.symbol_bucket_markers.clear()
         bank.symbol_bucket_tags.clear()
         bank.aux.clear()

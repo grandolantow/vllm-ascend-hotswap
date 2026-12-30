@@ -353,6 +353,12 @@ async def transaction(app, gate, client, command, path):
     from ..core import HotSwapTransactionController, plan_patch
     from ..core.types import parse_intent
 
+    # CLI holds gate.serial and reopens admission in finally. Fence the first
+    # inspection too, before the controller can yield to an incoming request.
+    if command["action"] in (
+        "tx_apply", "tx_rollback", "tx_stage", "tx_abort", "tx_commit", "tx_prewarm", "tx_confirm_restart",
+    ):
+        gate.open.clear()
     if not hasattr(app.state, "vahs"):
         await gate.drain(client.engine_core)
         adapter = AsyncVllmAscendHotSwapAdapter(client, gate)

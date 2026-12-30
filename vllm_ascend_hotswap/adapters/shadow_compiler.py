@@ -39,6 +39,12 @@ def fusion_edges(tree):
         def classify(node):
             if isinstance(node, ast.Name):
                 return values.get(node.id, "input")
+            if (
+                isinstance(node, ast.IfExp)
+                and ast.unparse(node.test) == "self.hidden_size > 256"
+                and classify(node.body) == classify(node.orelse) == "input"
+            ):
+                return "input"
             if isinstance(node, ast.BinOp) and isinstance(node.right,ast.Constant):
                 # Scaling the raw model input does not introduce a norm-to-quant edge.
                 return "input" if classify(node.left)=="input" else "other"

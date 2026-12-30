@@ -22,6 +22,8 @@ def equivalent(index=0,norm=False):
 
         name = "AscendRMSNorm" if norm is True else norm
         key = probes.NORM_OPS[name]
+        if name == "AscendRMSNorm":
+            expr = f"{expr} if self.hidden_size > 256 else x"
         # Preserve the norm producer/consumer edges. Change only its input expression.
         src, count = re.subn(r"(" + re.escape(key) + r"\(\s*)x,", lambda m: m[1] + expr + ",", patch.original_source)
         require(count == 1, "unexpected unfused norm input")

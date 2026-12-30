@@ -279,7 +279,7 @@ class Norm(unittest.TestCase):
         with patch.object(probes, "source", return_value=(None, None, module)):
             fused = probes.fused_norm()
             self.assertIn("npu_add_rms_norm(((x * 2.0) / 2.0)", fused.new_source)
-            self.assertNotIn("npu_add_rms_norm", probes.fused_norm(True).new_source)
+            self.assertIn("out[0] * 2.0", probes.fused_norm(True).new_source)
         for layer, edit in enumerate((module, fused)):
             sites = [AscendRMSNorm(), AscendRMSNorm()]
             w = object.__new__(va.VllmWorker)

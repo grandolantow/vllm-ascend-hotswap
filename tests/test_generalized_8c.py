@@ -316,14 +316,14 @@ class Wave(unittest.TestCase):
                 num_nextn_predict_layers=0,
                 kv_source_layer_ids=[2],
                 index_source_layer_ids=[2],
-                candidate_source_layer_id=2,
+                candidate_source_layer_id=3,
                 engram_layer_ids=[1],
                 engram_num_embeddings=[384006168],
                 dspark_target_layer_ids=[],
             ),
         )
         self.assertEqual(len(text["compress_ratios"]), 43)
-        for ids, expected in (([1, 8], 1), ([8], 2)):
+        for ids, expected in (([1, 8], 3), ([8], 3)):
             subset, _ = cases.reduced_config(
                 dict(text, kv_source_layer_ids=ids, compress_ratios=[0] * 40), True
             )

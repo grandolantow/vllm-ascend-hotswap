@@ -11,7 +11,7 @@ import sys
 import os
 
 from ..core.types import CompilerWitness, ConsistencyError, digest
-from .compiler import _MISSING, _restore_attributes, ScopedVllmBackendObserver
+from .compiler import CompileResources, _MISSING, _restore_attributes, ScopedVllmBackendObserver
 from .fingerprint import Semantic
 from .markers import validate_storage
 from .quirks import WRAPPER_STATE_FIELDS as FIELDS, snapshot_targets as wrappers
@@ -222,6 +222,13 @@ class CompilerSnapshotBank:
         # Staging owns a separate slot. Keep both the baseline and the serving
         # parent intact through every negative vote, including failed prewarms.
         self.pool.eviction_candidate(version, prewarm=True)
+
+    @staticmethod
+    def share_resources(source, target):
+        # Opaque graph-only changes keep executing the parent's bytecode.
+        for resource in source.release_hooks:
+            if isinstance(resource, CompileResources):
+                resource.attach(target)
 
     def save(self, worker, bank, code, parent, regions=None):
         hook = worker.hook
