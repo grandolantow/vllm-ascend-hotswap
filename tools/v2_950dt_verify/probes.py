@@ -563,16 +563,50 @@ class Measured(HybridRsiVllmExtension):
         return probe(self, op, value)
 
 
+_PREFILL_INIT_KERNELS = {
+    "_apply_write_kernel",
+    "_zero_kv_blocks_kernel",
+    "aclnnInplaceZero_ZerosLikeAiCore_ZerosLike",
+    "aclnnInplaceFillScalar_FillAiCore_Fill",
+}
+
+
+def _decode_suffix_width(start, trace, steps):
+    # Only slot initialization can vary between independent prefill runs.
+    before = Counter(start)
+    expected = [k for k in start if k not in _PREFILL_INIT_KERNELS]
+    matches = []
+    for width in range(1, len(trace) // steps + 1):
+        boundary = len(trace) - steps * width
+        if abs(boundary - len(start)) > 16:
+            continue
+        launches = trace[boundary:]
+        if launches != launches[:width] * steps:
+            continue
+        prefix = trace[:boundary]
+        after = Counter(prefix)
+        differences = (before - after) | (after - before)
+        if differences.keys() - _PREFILL_INIT_KERNELS:
+            continue
+        if [k for k in prefix if k not in _PREFILL_INIT_KERNELS] == expected:
+            matches.append(width)
+    require(len(matches) == 1, "prefill trace changed")
+    return matches[0]
+
+
 def decode_kernels(prefill, full, steps=16):
     """Accept the inferred segmentation only for exact repeated launch sequences."""
     require(prefill and len(prefill) == len(full), "missing rank trace")
+    require(type(steps) is int and steps > 0, "invalid decode steps")
     counts = []
     for start, trace in zip(prefill, full):
-        require(trace[: len(start)] == start, "prefill trace changed")
-        launches = trace[len(start) :]
-        width, remain = divmod(len(launches), steps)
-        require(
-            width and not remain and launches == launches[:width] * steps, "unresolved step boundaries"
-        )
-        counts.append([len(launches[i : i + width]) for i in range(0, len(launches), width)])
+        if trace[: len(start)] == start:
+            launches = trace[len(start) :]
+            width, remain = divmod(len(launches), steps)
+            require(
+                width and not remain and launches == launches[:width] * steps, "unresolved step boundaries"
+            )
+        else:
+            width = _decode_suffix_width(start, trace, steps)
+        counts.append([width] * steps)
     return counts

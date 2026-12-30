@@ -226,9 +226,19 @@ def _parallel_config(args_cls, config, p):
     return cfg
 
 
+def _ascend_utils():
+    try:
+        return import_module("vllm_ascend.utils")
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("vllm_ascend", "vllm_ascend.utils"):
+            raise
+        return None
+
+
 def _post_load(model, cfg, fake, device):
     """Run quantizer layout transforms on metadata only. Never call load_weights."""
     import torch
+    from vllm_ascend_hotswap.adapters.hooks import HookStack
 
     def check_fake():
         require(
@@ -237,7 +247,12 @@ def _post_load(model, cfg, fake, device):
         )
 
     check_fake()
-    with torch.no_grad():
+    with torch.no_grad(), HookStack() as stack:
+        if device == "cpu":
+            utils = _ascend_utils()
+            if utils is not None:
+                # NZ conversion needs a device. Keep the rest of quantizer post-load intact.
+                stack.patch(utils, "_should_trans_nz", lambda *args, **kwargs: False)
         hook = getattr(model, "process_weights_after_loading", None)
         if callable(hook):
             hook()
@@ -289,6 +304,9 @@ def _build(spec, fake):
         old = torch.get_default_dtype()
         try:
             torch.set_default_dtype(cfg.model_config.dtype)
+            utils = _ascend_utils()
+            if utils is not None:
+                utils.adapt_patch(is_global_patch=False)
             model = initialize_model(vllm_config=cfg)
         finally:
             torch.set_default_dtype(old)

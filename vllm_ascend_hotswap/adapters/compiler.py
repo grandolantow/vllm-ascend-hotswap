@@ -21,6 +21,7 @@ from itertools import chain
 from contextlib import ExitStack
 from time import monotonic_ns
 from pathlib import Path
+import gc
 import os
 import re
 from types import CodeType, FunctionType, MethodType
@@ -435,6 +436,61 @@ def _guard_npu_fx_compiler(stack):
     stack.callback(restore_late_import)
 
 
+def _cycle_classes():
+    """Only inspect compiler types already loaded in this worker."""
+    return {
+        name: cls
+        for module, name in (
+            ("torch.fx.experimental.symbolic_shapes", "ShapeEnv"),
+            ("torch.fx.experimental.sym_node", "SymNode"),
+            ("torch._subclasses.fake_tensor", "FakeTensorMode"),
+            ("torch.fx.graph", "Graph"),
+        )
+        if isinstance(cls := getattr(sys.modules.get(module), name, None), type)
+    }
+
+
+def _cycle_types():
+    return tuple(_cycle_classes().values())
+
+
+def _cycle_objects():
+    types_ = _cycle_types()
+    if types_:
+        # Inspect actual types. Proxies can forward isinstance to a dead or
+        # unrelated referent and cannot themselves be weakly referenced.
+        for obj in gc.get_objects():
+            if issubclass(type(obj), types_):
+                yield obj
+
+
+def _break_compiler_cycles(refs):
+    # A C++ TensorImpl can hide the back edge from cyclic GC. Only touch
+    # objects created by this compile, once its last executable is retired.
+    classes = _cycle_classes()
+    for ref in refs:
+        obj = ref()
+        if obj is None:
+            continue
+        if isinstance(obj, classes.get("SymNode", ())):
+            obj.shape_env = None
+        elif isinstance(obj, classes.get("ShapeEnv", ())):
+            for value in tuple(vars(obj).values()):
+                if isinstance(value, (dict, list, set)):
+                    value.clear()
+        elif isinstance(obj, classes.get("FakeTensorMode", ())):
+            obj.shape_env = None
+            if hasattr(obj, "fake_tensor_converter"):
+                obj.fake_tensor_converter = None
+            for key in ("cache", "dispatch_cache", "_dispatch_cache"):
+                cache = vars(obj).get(key)
+                if callable(getattr(cache, "clear", None)):
+                    cache.clear()
+        elif isinstance(obj, classes.get("Graph", ())):
+            for node in list(obj.nodes):
+                node.meta.clear()
+
+
 class CompileResources:
     """Keys created inside one exclusive Dynamo compile window.
 
@@ -448,6 +504,8 @@ class CompileResources:
         self.entries = []
         self.finalizers = []
         self.prior_finalizers = set(weakref.finalize._registry)
+        self._prior_cycle_ids = {id(obj) for obj in _cycle_objects()}
+        self._cycle_refs = []
         namespaces = {}
         for wrapper in wrappers:
             ns = getattr(getattr(wrapper, "forward", None), "__globals__", None)
@@ -472,7 +530,11 @@ class CompileResources:
                 )
 
     def finish(self, wrappers):
-        # Guards on long-lived classes otherwise pin retired compilation graphs.
+        self._cycle_refs = [
+            weakref.ref(obj) for obj in _cycle_objects() if id(obj) not in self._prior_cycle_ids
+        ]
+        self._prior_cycle_ids.clear()
+        # Guards and fake-tensor eviction callbacks can outlive their bank.
         registry = weakref.finalize._registry
         for fin in registry.keys() - self.prior_finalizers:
             callback = getattr(registry.get(fin), "func", None)
@@ -485,6 +547,9 @@ class CompileResources:
                 and method.__name__ == "invalidate"
                 and owner.__name__ == "CheckFunctionManager"
                 and owner.__module__.startswith("torch._dynamo")
+            ) or (
+                getattr(method, "__name__", "") == "evict_fake_tensor_cache_key"
+                and getattr(method, "__module__", "").startswith("torch._subclasses")
             ):
                 self.finalizers.append(fin)
         self.prior_finalizers.clear()
@@ -535,7 +600,6 @@ class CompileResources:
             bank.release_hooks.append(self)
 
     def __call__(self):
-        _prune_transient_compiler_caches()
         self.refs -= 1
         if self.refs:
             return
@@ -551,6 +615,10 @@ class CompileResources:
                     _detach_cleanup_hooks(table, key)
                     table.pop(key, None)
         self.entries.clear()
+        _break_compiler_cycles(self._cycle_refs)
+        self._cycle_refs.clear()
+        _prune_transient_compiler_caches()
+        gc.collect()
 
 
 def _detach_bytecode_hook(wrapper, dynamo, undo):

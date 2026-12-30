@@ -155,6 +155,8 @@ class Semantic:
             "DispatchKey",
         ):
             return (name, str(x))
+        if cls.__module__.startswith(("torch.", "torch_npu.")) and name in ("Event", "Stream"):
+            return (cls.__module__, cls.__qualname__)
         if cls.__module__.startswith("torch.distributed") and name == "ProcessGroup":
             return (
                 "ProcessGroup",

@@ -2,6 +2,7 @@
 
 import ast
 import atexit
+from collections.abc import Mapping
 import json
 import marshal
 import hashlib
@@ -335,6 +336,13 @@ def specification(worker, intent, term, epoch):
     # Reproduce the serving shape limits without copying scheduler state,
     # group handles, model objects or any weight storage into the child.
     limits = {}
+    multimodal = getattr(model, "multimodal_config", None)
+    language_model_only = getattr(
+        multimodal, "language_model_only", getattr(model, "language_model_only", True)
+    )
+    per_prompt = getattr(multimodal, "limit_per_prompt", None)
+    if isinstance(per_prompt, Mapping) and per_prompt:
+        limits["limit_mm_per_prompt"] = to_wire(dict(per_prompt))
     for owner, names in (
         (model, ("max_model_len", "tokenizer_mode")),
         (getattr(worker.cfg,"scheduler_config",None), ("max_num_seqs","max_num_batched_tokens")),
@@ -372,7 +380,7 @@ def specification(worker, intent, term, epoch):
         factory_config=dict(model=base.model_ref, dtype=str(getattr(model,"dtype","bfloat16")).removeprefix("torch."),
             quantization=getattr(model,"quantization",None), tensor_parallel_size=getattr(base,"tp_size",1),
             trust_remote_code=True, enable_expert_parallel=getattr(base,"ep_enabled",False),
-            language_model_only=getattr(model,"language_model_only",True), enable_prefix_caching=False,
+            language_model_only=language_model_only, enable_prefix_caching=False,
             **limits,
             compilation_config=dict(mode=3,cudagraph_mode="FULL_DECODE_ONLY",
                 cudagraph_capture_sizes=list(worker.caps.captured_buckets)),
