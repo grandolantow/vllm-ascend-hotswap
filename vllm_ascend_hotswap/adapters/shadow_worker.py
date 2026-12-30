@@ -1,11 +1,13 @@
 """Fresh interpreter. The model-specific factory is selected by the operator, never by RPC."""
 
+from contextlib import nullcontext
+import inspect
 import json
 import os
 from pathlib import Path
 import sys
 from importlib import import_module
-from .compiler import ScopedVllmBackendObserver, validate_w8a8_fusions
+from .compiler import ScopedVllmBackendObserver, reset_targets, validate_w8a8_fusions
 from .hooks import HookStack
 from ..core.types import ModulePatch, ConsistencyError
 from .fingerprint import binding_digest
@@ -50,6 +52,29 @@ def _enable_shadow_triton(stack, device):
                 stack.patch(owner, "has_triton", lambda: True)
 
 
+def _shadow_forward(model, args, kwargs):
+    import torch
+
+    wrappers, _ = reset_targets(model, None)
+    if len(wrappers) != 1:
+        return model.forward
+    target = wrappers[0]
+    dynamic = getattr(target, "_dynamic_arg_dims", None)
+    if dynamic:
+        signature = inspect.signature(type(target).forward)
+        bound = signature.bind_partial(target, *args, **kwargs)
+        for name, dims in dynamic.items():
+            arg = bound.arguments.get(name)
+            if isinstance(arg, torch.Tensor) and dims is not None:
+                # vLLM can specify the token axis as -1. Dynamo tests positive indices.
+                axes = (dims,) if isinstance(dims, int) else dims
+                indices = [axis + arg.ndim if axis < 0 else axis for axis in axes]
+                if any(not 0 <= axis < arg.ndim for axis in indices):
+                    raise ConsistencyError(f"invalid dynamic dimensions for {name}")
+                torch._dynamo.mark_dynamic(arg, indices)
+    return target.forward
+
+
 def compile_unit(spec, device):
     import torch
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -90,7 +115,7 @@ def compile_unit(spec, device):
             ):
                 raise ValueError("real model tensor in shadow")
             if fn.__name__ == "forward":
-                fn = model.forward
+                fn = _shadow_forward(model, args, kwargs)
 
             if any(
                 isinstance(x, torch.Tensor) and getattr(x, "fake_mode", None) is not fake
@@ -102,12 +127,25 @@ def compile_unit(spec, device):
         _enable_shadow_triton(stack, device)
         from vllm.config import set_current_vllm_config
 
+        try:
+            from vllm.compilation.decorators import maybe_use_cudagraph_partition_wrapper
+        except ImportError as exc:
+            if exc.name not in ("vllm", "vllm.compilation", "vllm.compilation.decorators"):
+                raise
+            maybe_use_cudagraph_partition_wrapper = nullcontext
+
+        options = {
+            "guard_filter_fn": getattr(
+                torch.compiler, "skip_all_guards_unsafe", lambda guards: [False for _ in guards]
+            )
+        }
         with (
             set_current_vllm_config(model.vllm_config),
+            maybe_use_cudagraph_partition_wrapper(model.vllm_config),
             torch._dynamo.config.patch(enable_aot_compile=True),
             torch.no_grad(),
         ):
-            compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=False)
+            compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=False, options=options)
             unit = compiled.aot_compile((args, kwargs))
         if spec["w8a8"]:
             validate_w8a8_fusions(fx.matches)

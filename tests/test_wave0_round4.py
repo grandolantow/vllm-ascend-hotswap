@@ -179,7 +179,11 @@ class ShadowConstruction(unittest.TestCase):
         def adapt_patch(*, is_global_patch):
             events.append(("adapt", is_global_patch))
 
+        properties = {"_NUM_AICORE": 32, "_NUM_VECTORCORE": 64, "_UB_SIZE_BYTES": 196608}
+        triton = NS(init_device_properties_triton=Mock())
+
         def initialize_model(vllm_config):
+            self.assertEqual({k: getattr(triton, k) for k in properties}, properties)
             self.assertEqual(events, [("adapt", False), "fusion", ("custom", cfg)])
             events.append("init")
             weight = NS(fake_mode=fake, shape=(2,), stride=lambda: (1,), dtype="float32")
@@ -202,6 +206,7 @@ class ShadowConstruction(unittest.TestCase):
                 adapt_patch=adapt_patch,
                 register_ascend_customop=lambda config: events.append(("custom", config)),
             ),
+            "vllm_ascend.ops.triton.triton_utils": triton,
             "vllm_ascend.ops": NS(register_dummy_fusion_op=lambda: events.append("fusion")),
             "vllm.config": NS(set_current_vllm_config=nullcontext),
             "vllm.engine.arg_utils": NS(EngineArgs=object),
@@ -219,10 +224,45 @@ class ShadowConstruction(unittest.TestCase):
                 factory_config=dict(model=root, tensor_parallel_size=1, enable_expert_parallel=False),
                 parallel=dict(tp=1, ep=False),
                 model={},
+                triton_device_properties=properties,
                 parameters={"ascend_conv1d_weight": dict(shape=[2], stride=[1], dtype="float32")},
             )
-            shadow_factory._build(spec, fake)
+            self.assertIs(shadow_factory._build(spec, fake)[-1], cfg)
             self.assertEqual(events, [("adapt", False), "fusion", ("custom", cfg), "init"])
+
+            events.clear()
+
+            class Backend:
+                def __init__(self, config, *, use_aot_compile=False):
+                    self.aot = use_aot_compile
+
+            modules["vllm.compilation.backends"].VllmBackend = Backend
+            self.assertTrue(shadow_factory._build(spec, fake)[-1].aot)
+            triton.init_device_properties_triton.assert_not_called()
+
+    def test_device_properties_are_positive_ints_and_only_npu_fills_gaps(self):
+        f = test_v2.Transactions()
+        f.setUp()
+        self.addCleanup(f.stack.close)
+        self.addCleanup(f.tx.close)
+        module = "vllm_ascend.ops.triton.triton_utils"
+        live = NS(_NUM_AICORE=32, _NUM_VECTORCORE=True, _UB_SIZE_BYTES=-1, handle=object())
+        with patch.dict(sys.modules, {module: live}):
+            spec = shadow_compiler.specification(f.w, f.intent, f.w.fence.term, f.w.fence.epoch)
+        self.assertEqual(spec["triton_device_properties"], {"_NUM_AICORE": 32})
+        shadow = NS(_NUM_VECTORCORE=-1, _UB_SIZE_BYTES=-1, init_device_properties_triton=Mock())
+        spec["triton_device_properties"].update(_NUM_VECTORCORE=True, handle=42)
+        with patch.dict(sys.modules, {module: shadow}):
+            shadow_factory._seed_triton_properties(spec, "cpu")
+            self.assertEqual(shadow._NUM_AICORE, 32)
+            self.assertEqual(shadow._NUM_VECTORCORE, -1)
+            self.assertFalse(hasattr(shadow, "handle"))
+            shadow.init_device_properties_triton.assert_not_called()
+            shadow_factory._seed_triton_properties(spec, "npu")
+            shadow.init_device_properties_triton.assert_called_once_with()
+            shadow._NUM_VECTORCORE, shadow._UB_SIZE_BYTES = 64, 196608
+            shadow_factory._seed_triton_properties(spec, "npu")
+            shadow.init_device_properties_triton.assert_called_once_with()
 
     def test_spec_prefers_nested_multimodal_limits_and_copies_mapping(self):
         f = test_v2.Transactions()

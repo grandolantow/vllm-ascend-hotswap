@@ -382,6 +382,7 @@ class Trials(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(witness["aot_artifacts_loaded_delta"], 1)
         self.assertEqual(witness["backend_compilations_delta"], 0)
         loader.assert_called_once()
+        unit.disable_guard_check.assert_called_once_with()
         self.assertEqual(nested.call_count, 2)
         self.assertIsNone(self.worker.hook.authorized)
         self.assertIsNone(self.worker.hook._loader_guard)

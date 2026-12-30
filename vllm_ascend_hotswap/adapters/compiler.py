@@ -919,6 +919,8 @@ class NativeCompilerCacheHook:
                     self._loading_thread = get_ident()
                     try:
                         self.authorized = load(io.BytesIO(payload), f_globals=wrapper.forward.__globals__)
+                        if hasattr(self.authorized, "disable_guard_check"):
+                            self.authorized.disable_guard_check()
                         with maybe_use_cudagraph_partition_wrapper(wrapper.vllm_config):
                             self.authorized._artifacts.compiled_fn.finalize_loading(wrapper.vllm_config)
                     finally:

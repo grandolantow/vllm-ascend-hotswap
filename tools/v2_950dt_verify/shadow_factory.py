@@ -278,6 +278,25 @@ def build(spec, fake):
         return _build(spec, fake)
 
 
+def _seed_triton_properties(spec, device):
+    from vllm_ascend_hotswap.adapters.shadow_compiler import TRITON_DEVICE_PROPERTIES
+
+    module = "vllm_ascend.ops.triton.triton_utils"
+    try:
+        utils = import_module(module)
+    except ModuleNotFoundError as exc:
+        if exc.name and (exc.name == module or module.startswith(exc.name + ".")):
+            return
+        raise
+    properties = spec.get("triton_device_properties", {})
+    for name in TRITON_DEVICE_PROPERTIES:
+        value = properties.get(name)
+        if type(value) is int and value > 0:
+            setattr(utils, name, value)
+    if device == "npu" and any(getattr(utils, k, -1) <= 0 for k in TRITON_DEVICE_PROPERTIES):
+        utils.init_device_properties_triton()
+
+
 def _build(spec, fake):
     import torch
     from vllm.engine.arg_utils import EngineArgs
@@ -318,6 +337,7 @@ def _build(spec, fake):
                 register_custom = getattr(utils, "register_ascend_customop", None)
                 if callable(register_custom):
                     register_custom(cfg)
+            _seed_triton_properties(spec, device)
             model = initialize_model(vllm_config=cfg)
         finally:
             torch.set_default_dtype(old)
@@ -337,4 +357,7 @@ def _build(spec, fake):
             )
         ids = torch.zeros(32, dtype=torch.int32, device=device)
         positions = torch.arange(32, dtype=torch.int64, device=device)
-        return model.forward, (ids, positions), {}, VllmBackend(cfg)
+        options = {}
+        if "use_aot_compile" in inspect.signature(VllmBackend).parameters:
+            options["use_aot_compile"] = True
+        return model.forward, (ids, positions), {}, VllmBackend(cfg, **options)

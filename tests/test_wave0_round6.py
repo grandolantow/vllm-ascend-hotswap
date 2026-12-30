@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
@@ -85,6 +86,7 @@ def real_shadow_aot(forward_only=False):
     observer = NS(attach=Mock(), regions={"cpu": 1}, matches={}, nodes=1, slots=0, slot_regions={})
     modules = {
         "cpu_factory": NS(build=factory),
+        "vllm.compilation.wrapper": NS(TorchCompileWithNoGuardsWrapper=Model),
         "vllm.config": NS(set_current_vllm_config=nullcontext),
     }
     with (
@@ -117,6 +119,19 @@ class ShadowTests(unittest.TestCase):
             env=dict(os.environ, TORCH_DEVICE_BACKEND_AUTOLOAD="0"),
             check=True,
         )
+
+    def test_marked_inner_wrapper_aot_reload(self):
+        with tempfile.TemporaryDirectory() as root:
+            subprocess.run(
+                [sys.executable, "-c", "import wave0_shadow_aot; wave0_shadow_aot.run()"],
+                cwd=root,
+                env=dict(
+                    os.environ,
+                    TORCH_DEVICE_BACKEND_AUTOLOAD="0",
+                    PYTHONPATH=os.pathsep.join(str(p) for p in Path(__file__).resolve().parents[:2]),
+                ),
+                check=True,
+            )
 
     def test_real_fx_metadata(self):
         self.run_cpu("real_fx_metadata")

@@ -277,6 +277,9 @@ def preflight(worker, intent, *, alias_inventory=None):
     return plan
 
 
+TRITON_DEVICE_PROPERTIES = ("_NUM_AICORE", "_NUM_VECTORCORE", "_UB_SIZE_BYTES")
+
+
 def specification(worker, intent, term, epoch):
     aliases = []
     plan = preflight(worker, intent, alias_inventory=aliases)
@@ -370,7 +373,14 @@ def specification(worker, intent, term, epoch):
                 ranks = getattr(group, "ranks", None)
                 if isinstance(ranks, (tuple, list)) and all(type(r) is int for r in ranks):
                     ascend_groups[name] = list(ranks)
+    triton_utils = sys.modules.get("vllm_ascend.ops.triton.triton_utils")
+    properties = {}
+    for name in TRITON_DEVICE_PROPERTIES:
+        value = getattr(triton_utils, name, None)
+        if type(value) is int and value > 0:
+            properties[name] = value
     return dict(
+        triton_device_properties=properties,
         ascend_groups=ascend_groups,
         identity=identity,
         targets=list(plan.executable_targets),
