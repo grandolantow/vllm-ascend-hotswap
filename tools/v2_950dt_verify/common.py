@@ -68,7 +68,7 @@ def _check_output_retry(cmd, timeout, retries=3):
 def lease(*, minimum=90):
     name = os.environ.get("RSI_JOB", "")
     require(re.fullmatch(r"[\w.-]+", name), "set RSI_JOB to your active exclusive npu-lock lease name")
-    status = _check_output_retry(["npu-lock", "status"], timeout=45, retries=3)
+    status = _check_output_retry(["npu-lock", "status"], timeout=150, retries=3)
     active = [s for s in status.splitlines() if s.startswith("Active Lease")]
     require(
         len(active) == 1 and re.search(r"\s" + re.escape(name) + r" \(id=s00886374,", active[0]),
