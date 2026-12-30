@@ -108,7 +108,15 @@ def enable_custom_op():
         modes.append(fake)
         return Model().forward, (torch.empty(4, requires_grad=forward_only),), {}, backend
 
-    observer = NS(attach=Mock(), regions={"cpu": 1}, matches={}, nodes=1, slots=0, slot_regions={})
+    observer = NS(
+        attach=Mock(),
+        regions={"cpu": 1},
+        serialized_regions={"cpu": 2},
+        matches={},
+        nodes=1,
+        slots=0,
+        slot_regions={},
+    )
     modules = {
         ops.__name__: ops,
         "cpu_factory": NS(build=factory),
@@ -126,6 +134,7 @@ def enable_custom_op():
             with HookStack() as stack:
                 cold = shadow_worker.bind_candidate(spec, Model(), stack)
         result = shadow_worker.compile_unit(spec, False)
+        assert result["serialized_regions"] == {"cpu": 2}
         if lazy:
             assert ops._CUSTOM_OP_ENABLED is True
             from vllm_ascend_hotswap.adapters.patching import binding_digest, stage_python

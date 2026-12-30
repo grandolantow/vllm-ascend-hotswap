@@ -23,7 +23,8 @@ else:
     import test_native as native
 
 from vllm_ascend_hotswap.adapters.artifact_store import ArtifactStore
-from vllm_ascend_hotswap.adapters.compiler import _analyze_fx_graph
+from vllm_ascend_hotswap.adapters.compiler import ScopedVllmBackendObserver, _analyze_fx_graph
+from vllm_ascend_hotswap.adapters.hooks import HookStack
 from vllm_ascend_hotswap.adapters.fingerprint import region
 from vllm_ascend_hotswap.adapters.native_build import publish
 from vllm_ascend_hotswap.adapters.shadow_compiler import ShadowJobs, compile_shadow, preflight
@@ -537,7 +538,7 @@ class ShadowFinalization(unittest.TestCase):
         self.wrapper.vllm_config = fixture.f.cfg
         self.counter = fixture.counter
         self.runner = fixture.f.runner
-        self.lower = Mock(return_value=Mock())
+        self.lower = Mock(return_value=Mock(spec=lambda: None))
         lower = self.lower
 
         class Backend:
@@ -606,6 +607,58 @@ class ShadowFinalization(unittest.TestCase):
         self.backend(self.graph, [])
         with self.assertRaisesRegex(CompiledOpBypassError, "AOT_TIER2_STALE_RELOAD"):
             self.hook.assert_no_aot_bypass()
+
+    def shadow_lowering(self, *, in_place):
+        observer = ScopedVllmBackendObserver(None)
+        fx = self.manifest["fx"]
+
+        def lower(graph, inputs):
+            if not in_place:
+                graph = NS(graph=NS(nodes=[NS(op="call_function", kwargs={})]))
+            node = graph.graph.nodes[0]
+            node.target, node.args = "aten.sym_size.int", (0,)
+            return NS(graph_module=graph)
+
+        with HookStack() as stack:
+            observer.attach(stack)
+            self.lower.side_effect = lower
+            result = self.backend(self.graph, [])
+        self.lower.reset_mock(side_effect=True)
+        post, _ = _analyze_fx_graph(result.graph_module)
+        self.assertEqual(observer.regions, fx["regions"])
+        self.assertEqual(observer.nodes, fx["nodes"])
+        self.assertEqual(observer.serialized_regions, {"0": region("fx_ir", "0", post)})
+        self.assertNotEqual(observer.serialized_regions, observer.regions)
+        fx["serialized_regions"] = observer.serialized_regions
+        self.compiled.graph_module = result.graph_module
+
+    def test_in_place_lowering_verifies_serialized_graph_and_restores_observer(self):
+        self.shadow_lowering(in_place=True)
+        observer = self.hook.observe
+        prior = {"0": region("fx_ir", "0", "a" * 64)}
+        observer.serialized_regions = prior.copy()
+        self.load()
+        try:
+            self.assertEqual(self.hook.assert_no_aot_bypass(), 1)
+            self.assertEqual(observer.live_calls, 0)
+            self.assertEqual(observer.regions, self.manifest["fx"]["regions"])
+            self.assertEqual(observer.serialized_regions, self.manifest["fx"]["serialized_regions"])
+            self.lower.assert_called_once_with(self.compiled.graph_module, [])
+        finally:
+            self.hook.restore()
+        self.assertEqual(observer.serialized_regions, prior)
+
+    def test_replacement_graph_rejects_even_the_original_pre_lowering_ir(self):
+        self.shadow_lowering(in_place=False)
+        self.compiled.graph_module = self.graph
+        self.reject()
+        self.lower.assert_not_called()
+
+    def test_tampered_serialized_graph_rejected_before_lowering(self):
+        self.shadow_lowering(in_place=True)
+        self.compiled.graph_module.graph.nodes[0].args = (1,)
+        self.reject()
+        self.lower.assert_not_called()
 
     def test_tampered_graph_never_reaches_backend(self):
         self.graph.graph.nodes[0].args = (2,)

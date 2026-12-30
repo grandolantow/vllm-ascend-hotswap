@@ -167,6 +167,7 @@ def compile_unit(spec, device):
             peak_reserved_bytes=peak_reserved_bytes,
             binding_digest=binding,
             regions=fx.regions,
+            serialized_regions=fx.serialized_regions,
             matches=fx.matches,
             nodes=fx.nodes,
             slots=fx.slots,

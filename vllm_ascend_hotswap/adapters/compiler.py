@@ -280,6 +280,7 @@ class ScopedVllmBackendObserver:
     def __init__(self, runner):
         self.runner = runner
         self.regions = {}
+        self.serialized_regions = {}
         self.matches = Counter()
         self.nodes, self.slots = {}, []
         self.slot_regions = {}
@@ -316,9 +317,10 @@ class ScopedVllmBackendObserver:
         finally:
             del self._finalizing.verify
 
-    def restore(self, regions, matches, nodes=None, slots=()):
+    def restore(self, regions, matches, nodes=None, slots=(), serialized_regions=None):
         self.nodes, self.slots = nodes or {}, list(slots)
         self.regions, self.matches = regions, matches
+        self.serialized_regions = dict(serialized_regions or {})
         self.slot_regions = {}
 
     def attach(self, stack):
@@ -326,6 +328,7 @@ class ScopedVllmBackendObserver:
 
         original = VllmBackend.__call__
         self.regions.clear()
+        self.serialized_regions.clear()
         self.matches.clear()
         self.nodes, self.slots = {}, []
         self.slot_regions = {}
@@ -348,7 +351,13 @@ class ScopedVllmBackendObserver:
                 self.slot_regions.setdefault(slot, set()).add(key)
             self.regions[key] = record
             self.matches.update(matches)
-            return original(backend, graph, *args, **kw)
+            result = original(backend, graph, *args, **kw)
+            # vLLM may lower in place or serialize a replacement graph. Keep
+            # the pre-lowering witness and fingerprint the actual reload input.
+            serialized_graph = getattr(result, "graph_module", graph)
+            if hasattr(serialized_graph, "graph"):
+                self.serialized_regions[key], _ = _fx_region(serialized_graph, key)
+            return result
 
         stack.patch(VllmBackend, "__call__", traced)
 
@@ -894,6 +903,7 @@ class NativeCompilerCacheHook:
                     self.observe.matches.copy(),
                     self.observe.nodes,
                     self.observe.slots,
+                    self.observe.serialized_regions.copy(),
                 )
                 self._undo.callback(self.observe.restore, *prior)
                 self.observe.attach(self._policy_undo)
@@ -953,7 +963,11 @@ class NativeCompilerCacheHook:
                         raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
                     fx = manifest["fx"]
                     self.observe.restore(
-                        fx["regions"].copy(), Counter(fx["matches"]), fx["nodes"], fx["slots"]
+                        fx["regions"].copy(),
+                        Counter(fx["matches"]),
+                        fx["nodes"],
+                        fx["slots"],
+                        serialized_regions=fx.get("serialized_regions"),
                     )
                     self.observe.slot_regions = {int(k): set(v) for k, v in fx["slot_regions"].items()}
                     self.shadow_sha = manifest["artifact_sha256"]
@@ -968,7 +982,7 @@ class NativeCompilerCacheHook:
                             self.authorized.disable_guard_check()
                         with (
                             maybe_use_cudagraph_partition_wrapper(wrapper.vllm_config),
-                            self.observe.shadow_finalize(fx["regions"]),
+                            self.observe.shadow_finalize(fx.get("serialized_regions") or fx["regions"]),
                         ):
                             self.authorized._artifacts.compiled_fn.finalize_loading(wrapper.vllm_config)
                     finally:

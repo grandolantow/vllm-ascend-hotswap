@@ -105,7 +105,15 @@ def run():
         stack.patch(layer, "_forward_method", layer.forward_oot)
         return []
 
-    observer = NS(attach=Mock(), regions={"cpu": 1}, matches={}, nodes=1, slots=0, slot_regions={})
+    observer = NS(
+        attach=Mock(),
+        regions={"cpu": 1},
+        serialized_regions={"cpu": 2},
+        matches={},
+        nodes=1,
+        slots=0,
+        slot_regions={},
+    )
     modules = {
         "cpu_factory": NS(build=factory),
         "vllm.config": NS(set_current_vllm_config=nullcontext),
