@@ -83,6 +83,8 @@ def attach_control(app: Any, *, native=False) -> Any:
             raise HTTPException(status_code=401, detail="Invalid experiment control token")
 
         command = await request.json()
+        if "generation" in command and command["generation"] != setting("ENGINE_GENERATION", ""):
+            raise HTTPException(403, "Wrong experiment generation")
         action = command.get("action")
         if not isinstance(action, str):
             raise HTTPException(400, "missing action")
@@ -373,7 +375,7 @@ def main() -> None:
     if os.getenv("VAHS_ENABLED") == "1":
         from .plugins.endpoint import detect_mode
 
-        if detect_mode() != "compat":
+        if os.getenv("VAHS_DISABLE_ENDPOINT_PLUGIN") != "1" and detect_mode() != "compat":
             raise RuntimeError("native endpoint available, use vllm serve")
         os.environ["VAHS_PLUGIN_MODE"] = "compat"
         from .plugins.general import register

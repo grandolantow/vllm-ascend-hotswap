@@ -3,6 +3,8 @@
 from enum import Enum
 from functools import partial
 import inspect
+import logging
+import _thread
 import re
 from types import CodeType, FunctionType, MethodType, ModuleType
 from ..core.types import ConsistencyError, digest
@@ -16,8 +18,13 @@ def comparable(before, after):
     return bool(
         before
         and before.keys() == after.keys()
+        and all(a.get("sha256") != b.get("sha256") or
+                ("implementation_sha256" in a)==("implementation_sha256" in b)
+                for k,a in before.items() for b in (after[k],) if isinstance(a,dict) and isinstance(b,dict))
         and all(
             isinstance(v, dict)
+            and set(v) in ({"domain","schema_version","region_key","sha256"}, {"domain","schema_version","region_key","sha256","implementation_sha256"})
+            and ("implementation_sha256" not in v or re.fullmatch("[a-f0-9]{64}",v["implementation_sha256"]))
             and v.get("domain") == "fx_ir"
             and v.get("region_key") == str(k)
             and v.get("schema_version") == 1
@@ -28,7 +35,35 @@ def comparable(before, after):
     )
 
 
+def global_names(code):
+    yield from code.co_names
+    for constant in code.co_consts:
+        if isinstance(constant, CodeType):
+            yield from global_names(constant)
+
+
+def callable_code(fn):
+    seen = set()
+    while id(fn) not in seen:
+        seen.add(id(fn))
+        if isinstance(fn, (classmethod, staticmethod, MethodType)):
+            fn = fn.__func__
+        elif type(fn).__name__ in ("JITFunction", "Autotuner", "Heuristics"):
+            fn = fn.fn
+        elif hasattr(fn, "__wrapped__"):
+            fn = fn.__wrapped__
+        else:
+            return getattr(fn, "__code__", None)
+
+
 class Semantic:
+    def cell(self, cell):
+        try:
+            value = cell.cell_contents
+        except ValueError:
+            return ("empty_cell",)
+        return self(value)
+
     def __init__(self):
         self.seen = {}
         self.symbols = {}
@@ -45,6 +80,10 @@ class Semantic:
             return (name, re.sub(r"\b[suf]\d+\b", self.symbol, str(x)))
         if isinstance(x, Enum):
             return (cls.__module__, cls.__qualname__, x.name)
+        if isinstance(x, logging.Logger):
+            return ("logger", x.name, x.getEffectiveLevel())
+        if isinstance(x, (_thread.RLock, _thread.LockType)):
+            return ("lock", name)
         if isinstance(x, ModuleType):
             return ("module", x.__name__)
         if isinstance(x, type):
@@ -100,15 +139,15 @@ class Semantic:
                 self(x.__code__),
                 self(x.__defaults__),
                 self(x.__kwdefaults__),
-                [self(c.cell_contents) for c in x.__closure__ or ()],
-                [(k, self(x.__globals__[k])) for k in x.__code__.co_names if k in x.__globals__],
+                [self.cell(c) for c in x.__closure__ or ()],
+                [(k, self(x.__globals__[k])) for k in dict.fromkeys(global_names(x.__code__)) if k in x.__globals__],
             )
         if isinstance(x, MethodType):
             return ("method", self(x.__func__), self(x.__self__))
         if isinstance(x, partial):
             return ("partial", self(x.func), self(x.args), self(x.keywords))
         if name in ("JITFunction", "Autotuner", "Heuristics"):
-            return (name, self(x.fn), self(getattr(x, "configs", None)), self(getattr(x, "values", None)))
+            return (name, self(x.fn), self(getattr(x, "configs", None)), self(getattr(x, "values", None)), self(getattr(x, "key", None)))
         if (
             hasattr(x, "__dict__")
             and (vars(x) or cls.__repr__ is object.__repr__)

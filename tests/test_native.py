@@ -240,6 +240,7 @@ class Native(unittest.TestCase):
         refs = [
             replace(self.ref, name="v1_exact"),
             replace(publish(self.root, image(artifact_tag="2")), name="v2_causal_scale"),
+            replace(publish(self.root, image(artifact_tag="3")), name="v3_retiled_exact"),
         ]
         rank = dict(bucket_markers={"1": 3}, graph_map={"1": "hot"}, base_graph_map={"1": "boot"})
         session = NS(
@@ -258,7 +259,8 @@ class Native(unittest.TestCase):
                 live, "read", side_effect=[[asdict(r) for r in refs], dict(canaries=[], logits=[])]
             ),
             patch.object(live, "negatives", return_value={}),
-            patch.object(live.metrics, "difference", side_effect=[0, 0, 0, 1, 0, 0]),
+            patch.object(live, "NativeArtifactVerifier", return_value=self.v),
+            patch.object(live.metrics, "difference", side_effect=[0, 0, 0, 1, 0, 0, 0, 0, 0]),
         ):
             report = json.loads(json.dumps(asyncio.run(live.Session.native(session))))
         for ref in refs:

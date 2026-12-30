@@ -150,6 +150,14 @@ def identity(st):
 # dlopen may cache a DSO by the literal /proc/self/fd/N pathname even after
 # close. Never give another image the same loader name in this process.
 _next_proc_fd = 0
+# Only operators registered from verified, pinned images can contribute a lowered identity.
+_NATIVE_IMPLEMENTATIONS = {}
+
+
+def native_implementation(target):
+    entry = _NATIVE_IMPLEMENTATIONS.get(id(target))
+    if entry and entry[0] is target:
+        return entry[1:]
 
 
 def _loader_fd(stack, fd):
@@ -300,6 +308,8 @@ class NativeArtifactVerifier:
             def fake(x, witness):
                 return x.new_empty((*x.shape[:-1], x.shape[-1] // 2))
 
+            overload = getattr(torch.ops.vahs_native, f"op_{sha[:16]}").default
+            _NATIVE_IMPLEMENTATIONS[id(overload)] = (overload, meta.ref.target_symbol, sha)
             self.ops[sha] = op
         return self.ops[sha]
 
@@ -332,7 +342,7 @@ def native_locations(worker, meta, *, deferred_checks=None):
 
 
 def native_binding(worker, meta):
-    owner, key, methods = native_locations(worker, meta)
+    owner, key, methods = native_locations(worker, meta, deferred_checks=[] if getattr(worker, "strategy", None)=="reuse" else None)
     symbol = meta.ref.target_symbol
     first = methods[0][0]
     compiled = worker.plan.requires_compiler_invalidation

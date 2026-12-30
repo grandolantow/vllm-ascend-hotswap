@@ -65,7 +65,7 @@ def _check_output_retry(cmd, timeout, retries=3):
                 raise
 
 
-def lease():
+def lease(*, minimum=90):
     name = os.environ.get("RSI_JOB", "")
     require(re.fullmatch(r"[\w.-]+", name), "set RSI_JOB to your active exclusive npu-lock lease name")
     status = _check_output_retry(["npu-lock", "status"], timeout=45, retries=3)
@@ -86,7 +86,9 @@ def lease():
             )
         else:
             seconds = int(value)
-        require(seconds > 90, "lease closing, reserve teardown time")
+        require(seconds > 90 and seconds >= minimum, "lease closing, reserve teardown time")
+    elif minimum > 90:
+        raise RuntimeError("missing expires_in")
     return active[0]
 
 
@@ -112,7 +114,7 @@ def idle(readings):
     )
 
 
-def docker(name, cards, work, env, command, *, stage_b=False, image=IMAGE, model=None):
+def docker(name, cards, work, env, command, *, stage_b=False, image=IMAGE, model=None, campaign=None, native_dir=None, mount_redrsi=False, numa=None, references=None):
     visible = ",".join(map(str, cards))
     options = dict(
         ASCEND_VISIBLE_DEVICES=visible,
@@ -171,6 +173,16 @@ def docker(name, cards, work, env, command, *, stage_b=False, image=IMAGE, model
         for dev in ["davinci_manager", "hisi_hdc", *(f"davinci{c}" for c in cards)]
     ]
     mounts = [f"{ROOT}:{SUITE}:ro", f"{work}:/work", f"{work}/cache:/cache"]
+    if campaign:
+        args += ["--label", f"vahs.campaign={campaign}"]
+    if native_dir:
+        mounts.append(f"{native_dir}:/native:ro")
+    if references:
+        mounts.append(f"{references}:/references:ro")
+    if mount_redrsi:
+        mounts.append(f"{ROOT.parent}/RedRSI-Serve:/suite/redrsi-serve:ro")
+    if numa:
+        command = ["numactl", f"--cpunodebind={numa}", f"--interleave={numa}", *command]
     if not stage_b:
         mounts += [
             f"{ROOT.parent}/hotswap-bench:/suite/hotswap-bench:ro",
@@ -192,3 +204,100 @@ def docker(name, cards, work, env, command, *, stage_b=False, image=IMAGE, model
     for k, v in options.items():
         args.extend(["-e", f"{k}={v}"])
     return args + [image, "bash", "-c", BOOT, "vahs", *command]
+
+
+FROZEN = {
+    "vllm_entrypoint.py": "c82585e01efa",
+    "runtime/hotswap.py": "d88cd297e5f0",
+    "runtime/workspace.py": "c6f83e83d210",
+    "runtime/lifecycle.py": "66641e750136",
+}
+
+
+def file_sha(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def revisions():
+    red = ROOT.parent / "RedRSI-Serve/redrsi_serve"
+    hsb = ROOT.parent / "hotswap-bench"
+    frozen = {name: file_sha(red/name) for name in FROZEN}
+    catalog = json.loads((hsb/"catalog.json").read_text())
+    members = {name:file_sha(hsb/name) for name in catalog}
+    require(len(members)==31 and members==catalog and
+            file_sha(hsb/"catalog.json")=="762883688c72a95a4df2ea6154837a90ae088c0ca5de2341c298f8b46c60a524"
+            and file_sha(hsb/"catalog_v3.json")=="ba7e291867365dd13c613d2763b0ed3bbbb6d29d32812649907238aab896a3d1","HSB catalog drift")
+    require(all(frozen[k].startswith(v) for k,v in FROZEN.items()),"RedRSI content drift")
+    refs = subprocess.check_output(["git","-C",str(ROOT),"rev-parse","main","HEAD"],text=True,timeout=5).split()
+    return dict(main=refs[0],head=refs[1],hsb=members,redrsi=frozen)
+
+
+def preflight_campaign(out, cards=range(8)):
+    from tools.dual4_ds41_rsi.ring_manager import numa_kib
+    require(os.getenv("RSI_JOB")=="RSI-1h-0925", "expected RSI_JOB=RSI-1h-0925")
+    active = lease(minimum=3300)
+    atomic(out.parent/"revisions.json",revisions())
+    readings = smi(cards)
+    idle(readings)
+    mem = Path("/proc/meminfo").read_text()
+    available=int(mem.split("MemAvailable:")[1].split()[0])
+    free=[sum(numa_kib(Path(f"/sys/devices/system/node/node{i}/meminfo").read_text())
+              for i in pair) for pair in ((0,1),(2,3))]
+    require(available>=450*2**20 and min(free)>=220*2**20,"insufficient host/NUMA RAM")
+    image = subprocess.check_output(["docker","image","inspect","--format","{{.Id}}",IMAGE],text=True,timeout=10).strip()
+    atomic(out/"environment.json",dict(lease=active,smi=readings,image_digest=image,
+           meminfo=mem,numa_available_kib=free,host=os.uname().nodename))
+
+
+def campaign_ids(campaign):
+    require(bool(re.fullmatch(r"vahs-[a-f0-9]{12}",campaign)), "invalid cleanup label")
+    return subprocess.check_output(["docker","ps","-aq","--filter","label=vahs.campaign="+campaign],text=True,timeout=8).split()
+
+
+def retire(cid, log):
+    try:
+        subprocess.run(["docker","stop","-t","15",cid],timeout=20,check=True,stdout=subprocess.DEVNULL)
+    finally:
+        try:
+            with log.open("wb") as f:
+                subprocess.run(["docker","logs","--tail","300",cid],stdout=f,stderr=f,timeout=5)
+        finally:
+            subprocess.run(["docker","rm","-f",cid],timeout=10,check=True,stdout=subprocess.DEVNULL)
+
+
+def seal_campaign(out, campaign, cards=range(8)):
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    seal = dict(campaign=campaign,errors=[],time=time.time())
+    def attempt(key,fn):
+        try:
+            seal[key] = fn()
+        except Exception as exc:
+            seal["errors"].append(f"{key}: {exc}")
+    def cleanup():
+        cids = campaign_ids(campaign)
+        with ThreadPoolExecutor(12) as pool:
+            list(pool.map(lambda cid: retire(cid,out/(cid+"_worker_tail.log")),cids))
+        require(not campaign_ids(campaign),"campaign containers remain")
+        return cids
+    attempt("removed",cleanup)
+    for token in (out/"rings").glob("*.token"):
+        token.unlink(missing_ok=True)
+    attempt("smi",lambda:smi(cards))
+    attempt("idle",lambda:idle(seal["smi"]) or True)
+    attempt("revisions_unchanged",lambda:require(revisions()==json.loads((out/"revisions.json").read_text()),"frozen revision drift") or True)
+    attempt("lease",lease)
+    seal["ok"]=not seal["errors"]
+    atomic(out/"lease_and_teardown.json",seal)
+    def manifest(root):
+        with (root/"SHA256SUMS").open("w") as f:
+            for path in sorted(root.rglob("*")):
+                if path.is_symlink() or not path.is_file() or path==root/"SHA256SUMS" or "cache" in path.relative_to(root).parts or path.suffix==".token":
+                    continue
+                f.write(f"{file_sha(path)}  {path.relative_to(root)}\n")
+    for path in sorted(out.rglob("HW-*"),key=lambda p:-len(p.parts)):
+        if path.is_dir():
+            manifest(path)
+    manifest(out)
+    require(seal["ok"],str(seal["errors"]))

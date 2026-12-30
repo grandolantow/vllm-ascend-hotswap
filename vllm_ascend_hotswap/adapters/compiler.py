@@ -22,18 +22,6 @@ import hashlib
 from collections import Counter, deque
 
 
-def _is_touch(target):
-    schema = getattr(target, "_schema", None)
-    if getattr(schema, "name", None) is not None:
-        return schema.name == "vahs_witness::touch" and schema.overload_name in ("", "default")
-    name = str(target).removeprefix("torch.ops.").replace("::", ".")
-    return name in (
-        "vahs_witness.touch",
-        "vahs_witness.touch.default",
-        "<OpOverload(op='vahs_witness.touch', overload='default')>",
-    )
-
-
 def _norm_consumers(items):
     """Follow only layout changes. An unknown branch invalidates the entire norm."""
     todo = deque((item, 0) for item in items)
@@ -48,16 +36,6 @@ def _norm_consumers(items):
         for user in item.users:
             target = str(user.target).lower()
             if getattr(user, "op", None) == "output" or target == "output" or "lm_head" in target:
-                ends.add("output")
-            elif _is_touch(user.target):
-                # A clone is transparent only at the unfused output boundary.
-                if not user.users or not all(
-                    getattr(n, "op", None) == "output"
-                    or str(n.target) == "output"
-                    or "lm_head" in str(n.target)
-                    for n in user.users
-                ):
-                    return set()
                 ends.add("output")
             elif "rotary" in target or "rope" in target:
                 ends.add("rotary")
@@ -100,7 +78,8 @@ def marker_slot(node):
     return node.args[0]
 
 
-def _analyze_fx_graph(gm, *, trace=None, slots=None):
+def _analyze_fx_graph(gm, *, trace=None, slots=None, implementations=None):
+    from .native import native_implementation
     nodes = []
     matches = Counter()
     for node in gm.graph.nodes:
@@ -131,7 +110,9 @@ def _analyze_fx_graph(gm, *, trace=None, slots=None):
             # Anchor symbolic operands to input order even when a later
             # expression mentions the second dimension before the first.
             meta = getattr(node, "meta", {})
-            example = meta.get("example_value", meta.get("val"))
+            example = meta.get("example_value")
+            if example is None:
+                example = meta.get("val")
             key = "placeholder"
             if type(example).__name__ in ("SymInt", "SymFloat", "SymBool"):
                 key = ("placeholder", literal(example))
@@ -153,12 +134,18 @@ def _analyze_fx_graph(gm, *, trace=None, slots=None):
             key = literal(vars(gm)[target])
         else:
             key = literal(node.target)
+        implementation = native_implementation(node.target)
+        if implementation is not None and implementations is not None:
+            symbol, sha = implementation
+            key = ("verified_native", symbol)
+            implementations.append((len(lines), symbol, sha))
         kwargs = dict(getattr(node, "kwargs", {}))
         if "triton_kernel_wrapper" in target:
             from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
 
             kwargs["kernel_idx"] = kernel_side_table.get_kernel(kwargs["kernel_idx"])
-            kwargs["constant_args_idx"] = kernel_side_table.get_constant_args(kwargs["constant_args_idx"])
+            if kwargs.get("constant_args_idx") is not None:
+                kwargs["constant_args_idx"] = kernel_side_table.get_constant_args(kwargs["constant_args_idx"])
         lines.append((op, key, operand(node.args), operand(kwargs)))
         if "add_rms_norm_bias" in target:
             group = "add_rmsnorm_quant"
@@ -255,12 +242,15 @@ class ScopedVllmBackendObserver:
             self.live_calls += 1
             key = str(len(self.regions))
             first_slot = len(self.slots)
+            implementations = []
             fingerprint, matches = _analyze_fx_graph(
-                graph, trace=self.nodes.setdefault(key, []), slots=self.slots
+                graph, trace=self.nodes.setdefault(key, []), slots=self.slots, implementations=implementations
             )
             for slot in self.slots[first_slot:]:
                 self.slot_regions.setdefault(slot, set()).add(key)
             self.regions[key] = region("fx_ir", key, fingerprint)
+            if implementations:
+                self.regions[key]["implementation_sha256"] = digest(implementations)
             self.matches.update(matches)
             return original(backend, graph, *args, **kw)
 
@@ -457,6 +447,7 @@ class NativeCompilerCacheHook:
         }
         self._last_targets = targets
         self._undo = ExitStack()
+        self._undo.callback(setattr, self, "epoch", self.epoch)
         self._policy_undo = self._undo.enter_context(HookStack())
         try:
             if isinstance(self.observe, ScopedVllmBackendObserver):
@@ -745,9 +736,9 @@ class NativeCompilerCacheHook:
         self.restore_envs = None
         self._disabled_aot.update(map(id, self._last_targets))
         if rollback_of is None:
-            self._versions = [*self._versions[-1:], version]
+            self._versions = [*self._versions[-(getattr(self, "capacity", 2)-1):], version]
         else:
-            self._versions.remove(rollback_of)
+            self._versions = [] if version == "Base" else [version]
             if version == "Base":
                 self.restore_boot_policy()
         self._undo = ExitStack()

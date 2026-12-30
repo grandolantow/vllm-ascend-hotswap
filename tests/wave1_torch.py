@@ -34,9 +34,17 @@ for fn in (lambda x: x + 1, lambda x: (x, x[1:]), lambda x: x.T, inplace, lambda
         return result
 
     sample = torch.randn(4, 3)
+    def check_identity(value):
+        result=fn(value)
+        flat=torch.utils._pytree.tree_leaves(result)
+        layout=[(id(t),t.stride(),t.storage_offset(),t.untyped_storage()._cdata,t._base is value) for t in flat if isinstance(t,torch.Tensor)]
+        op(0)
+        assert layout==[(id(t),t.stride(),t.storage_offset(),t.untyped_storage()._cdata,t._base is value)
+                        for t in torch.utils._pytree.tree_leaves(result) if isinstance(t,torch.Tensor)]
+    check_identity(sample.clone())
     with FakeTensorMode() as mode:
         fake = mode.from_tensor(sample)
-        marked(fake)
+        check_identity(fake)
     clean = make_fx(fn, tracing_mode="fake")(sample)
     graph = make_fx(marked, tracing_mode="fake")(sample)
     graph.graph.eliminate_dead_code()

@@ -68,7 +68,7 @@ class Cold(HybridRsiVllmExtension):
             from vllm_ascend_hotswap import NativeArtifactRef
             import json
 
-            refs = json.loads(Path("native/manifest.json").read_text())
+            refs = json.loads((Path("/native/manifest.json") if Path("/native/manifest.json").exists() else Path("native/manifest.json")).read_text())
             ref = NativeArtifactRef(**next(x for x in refs if x["name"] == "v2_causal_scale"))
             verifier = NativeArtifactVerifier()
             run = verifier.callable(verifier.verify_static(ref), False)
@@ -185,7 +185,7 @@ def probe(worker, op, value=None):
         w = worker._hybridrsi
         w.assert_post_tx_clean()
         current = identities(worker)
-        skip = ("silu", "methods") if value in ("native", "silu") else ()
+        skip = ("silu", "methods") if value in ("native", "silu","w1_tp2_suite","m3_rss10","w2_q32_suite","w1_q32_suite") else ()
         dirty = [k for k, v in worker.vahs_stock.items() if k not in skip and current[k] != v]
         if value == "lazy":
             require(
@@ -240,10 +240,77 @@ def probe(worker, op, value=None):
         return layout_guard()
     if op == "block0":
         bank = worker._hybridrsi.bank
-        buf = bank.artifact[1]
+        buf = next(iter(bank.artifact.values()))
         tag = int(buf[1].item()) % (1 << 64)
         require(tag == bank.native_tag and int(buf[0].item()) >= 2, "missing or wrong Block-0 tag")
-        return dict(hits=int(buf[0].item()), artifact_tag_u64=hex(tag))
+        verifier = worker._hybridrsi.native_verifier
+        mod = next(m for m in verifier.pinned.values() if int(str((json.loads(m.abi_info()) if isinstance(m.abi_info(),str) else m.abi_info())["artifact_tag_u64"]),0)==tag)
+        require(mod.__file__.startswith("/proc/self/fd/"),"unexpected DSO path")
+        return dict(hits=int(buf[0].item()), artifact_tag_u64=hex(tag), loader=mod.__file__, abi_info=mod.abi_info())
+    if op == "cache":
+        from vllm_ascend_hotswap.adapters.compiler_bank import configuration, wrappers
+        from vllm_ascend_hotswap.adapters.fingerprint import cache_key
+        w=worker._hybridrsi
+        cfg=configuration(w)
+        key=cache_key(value,cfg,rank)
+        mutations={k:cache_key(value,{**cfg,k:None},rank) for k in ("model","model_config","compile","cann","parallel","descriptors","schema")}
+        require(len(set([key,*mutations.values()]))==8,"cache identity collision")
+        return dict(key=key,mutations=mutations,allow=[getattr(m,"_allow_aot_compile",None) for m in wrappers(runner)],
+             boot_aot=any(getattr(m,"aot_compiled_fn",None) is not None or getattr(m,"_aot_compilation_path",None) for m in wrappers(runner)),
+             last=w.hook.last_invalidation)
+    if op=="shadow_evidence":
+        from vllm_ascend_hotswap.core.types import digest
+        w=worker._hybridrsi
+        jobs=w.jobs
+        result=[]
+        for key in jobs.status()["bundles"]:
+            manifest=json.loads((jobs.store.root/key/"manifest.json").read_text())
+            ident={k:v for k,v in manifest.items() if k not in ("cache_key","artifact_sha256","bundle_file_digests","canonical_fx_digest","fusion_matches","fx","expected_load_units","builder_job_id","completion_status","schema_version")}
+            verified,_=jobs.store.open(key,ident)
+            rejected=[]
+            for k in ("code_sha256","config_sha256","epoch","base_version","rank_compatibility_key","clean_flag"):
+                try:
+                    jobs.store.open(key,{**ident,k:"contamination"})
+                except CompiledOpBypassError:
+                    rejected.append(k)
+            require(len(rejected)==6,"contaminated bundle accepted")
+            result.append(dict(fx=digest(verified["fx"]["regions"]),matches=verified["fusion_matches"],rejected=rejected))
+        return result
+    if op=="delayed_control":
+        pool=worker._hybridrsi.banks
+        require(pool.active=="Base" and not pool.staged_banks and pool.max_banks==2,"bank capacity drift")
+        pool.max_banks=3
+        return True
+    if op=="alias_negative":
+        from vllm_ascend_hotswap.adapters.markers import validate_storage
+        from vllm_ascend_hotswap import ConsistencyError
+        bank=worker._hybridrsi.bank
+        matrix=bank.symbol_bucket_markers
+        validate_storage((matrix,bank.symbol_bucket_tags))
+        try:
+            validate_storage((matrix,bank.symbol_bucket_tags),(matrix,bank.symbol_bucket_tags))
+        except ConsistencyError as exc:
+            require("overlapping" in str(exc),str(exc))
+            return str(exc)
+        raise RuntimeError("aliased live cells accepted")
+    if op=="cache_negatives":
+        from unittest.mock import patch
+        hook=compiler_hook(worker)
+        target=next(m for m in model.modules() if hasattr(m,"_allow_aot_compile"))
+        cases={"_allow_aot_compile":True,"aot_compiled_fn":object(),"was_aot_compile_fn_loaded_from_disk":True,"counter":1}
+        rejected={}
+        from contextlib import ExitStack
+        for k,v in cases.items():
+            with ExitStack() as stack:
+                for key,default in (("_allow_aot_compile",False),("aot_compiled_fn",None),("was_aot_compile_fn_loaded_from_disk",False)):
+                    stack.enter_context(patch.object(target,key,v if key==k else default,create=True))
+                stack.enter_context(patch.object(hook,"aot_loaded_before",hook._loaded()-int(k=="counter"),create=True))
+                try:
+                    hook.assert_no_aot_bypass([target])
+                except CompiledOpBypassError as exc:
+                    rejected[k]=str(exc)
+        require(rejected.keys()==cases.keys(),"AOT contamination accepted")
+        return rejected
     if op == "x1c":
         hook = compiler_hook(worker)
         # Inject the stale-load signal into a real live compile wrapper, restore even on rejection.

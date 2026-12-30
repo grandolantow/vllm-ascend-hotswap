@@ -14,22 +14,13 @@ from .fingerprint import Semantic
 def bind_candidate(spec, model, stack):
     """Apply the same staged bindings and slot numbering as the live compiler."""
     from types import SimpleNamespace
-    from ..core.binding import HotBinder, stage_module_patch
+    from ..core.binding import HotBinder, stage_modules
     from .vllm_ascend import VllmWorker
 
     if spec["intent"]["native_artifacts"]:
         raise ConsistencyError("native DSO registration requires synchronous compilation")
     patches = [ModulePatch(**m) for m in spec["intent"]["modules"]]
-    staged = [
-        stage_module_patch(
-            sys.modules[m.module_name],
-            m,
-            instances=tuple(model.modules()),
-            rebind_module_aliases=True,
-            deferred_checks=[],
-        )
-        for m in patches
-    ]
+    staged = stage_modules(patches, instances=tuple(model.modules()), rebind_module_aliases=True, deferred_checks=[])
     code = digest(
         [
             (key, Semantic()(getattr(value, "__func__", value)))

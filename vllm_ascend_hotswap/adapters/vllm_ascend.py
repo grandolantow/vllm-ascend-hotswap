@@ -19,13 +19,13 @@ from uuid import uuid4
 
 from .numeric import numeric, speculation, spec_totals, with_spec
 from .compiler_bank import CompilerSnapshotBank, configuration, executable, state
-from .fingerprint import Semantic, comparable
+from .fingerprint import Semantic, comparable, callable_code
 from .markers import ROUTES, CaptureDescriptors, KernelLaunch, compiled_touch, validate_storage
 from .native import NativeArtifactVerifier, native_binding, resolve_symbol, native_locations
 from .compiler import ScopedVllmBackendObserver, verify_slots
 from .worker import SerialAdapter, Worker
 from .runtime import SleepExtension, VllmRuntimeController, rss_anatomy, allow_nz2
-from ..core.binding import build_slot, stage_module_patch
+from ..core.binding import build_slot, stage_modules
 from ..core.graph_bank import descriptor_key, graph_identity_map, reset_graph, reclaim_memory
 from ..core.types import (
     to_wire,
@@ -538,6 +538,10 @@ class VllmWorker(Worker):
             compiled_lowered_ops=ops,
             max_banks=max_banks,
             evict_on_rollback=evict_on_rollback,
+            draft_classes=tuple(sorted({
+                type(m).__module__ + "." + type(m).__qualname__
+                for m in getattr(getattr(getattr(self.runner, "speculator", None), "model", None), "modules", lambda: ())()
+            })),
             prefix_cache=self.prefix_cache,
             descriptors={
                 descriptor_key(d): [d.num_tokens, getattr(d, "num_reqs", None) or d.num_tokens]
@@ -726,9 +730,9 @@ class VllmWorker(Worker):
                 self.stats.capture_call_counts[f"attention@{n}"] += 1
             fn = self.capturing_slots.get(f"attention@{n}")
             if fn:
-                return fn(out, _SilentMarker() if self.clean else self.bucket_markers[n])
+                return fn(out, _SilentMarker() if self.clean else self.bucket_markers[self.capture_key])
             if not self.clean and not self.target_marker:
-                self.bucket_markers[n].add_(1)
+                self.bucket_markers[self.capture_key].add_(1)
             return out
 
         return forward
@@ -774,6 +778,7 @@ class VllmWorker(Worker):
             markerless=not self.bank or self.bank.artifact is None,
             code_fingerprint=self.fingerprint() if self._active_tx_id and self.activated else "",
             bucket_replays=dict(self.bucket_replays),
+            decode_shapes=tuple(sorted(getattr(self,"decode_shapes",()))),
             prefill_calls=getattr(self, "prefill_calls", 0),
             capture_hits=dict(self.capture_hits),
         )
@@ -812,7 +817,7 @@ class VllmWorker(Worker):
                 if self.snapshot_restore and self.hook._loaded() != self.restore_loads:
                     raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
                 snap, modules = self.snapshots.validate(
-                    self, self.bank, self.bank.compiler_snapshot.code_sha256
+                    self, self.bank, self._bank_code(self.bank, self.slots)
                 )
                 if executable(state(modules)) != snap.artifact_sha256:
                     raise ConsistencyError("post-probe compiler drift")
@@ -943,21 +948,15 @@ class VllmWorker(Worker):
                     for b in self.banks.committed_banks.values()
                 ),
             )
-        self.bucket_markers = (
-            {
-                n: (matrix.get("attention") or next(iter(matrix.values())))[key]
-                for key, n in descriptors.items()
-            }
-            if matrix
-            else {}
-        )
+        self.bucket_markers = (matrix.get("attention") or next(iter(matrix.values()))) if matrix else {}
+        self.capture_key = None
 
         def select(key):
-            if not matrix:
+            self.capture_key = key
+            ROUTES.clear()
+            self.native_verifier.buffers.clear()
+            if key is None or not matrix:
                 return
-            self.bucket_markers[descriptors[key]] = (
-                matrix.get("attention") or next(iter(matrix.values()))
-            )[key]
             for i, symbol in enumerate(targets):
                 ROUTES[i] = matrix[symbol][key]
             for i, symbol in draft_slots.items():
@@ -967,14 +966,15 @@ class VllmWorker(Worker):
 
         if len(descriptors) == 1:
             select(next(iter(descriptors)))
-        shadow._capture_descs = {
-            mode: CaptureDescriptors(group, select) for mode, group in shadow._capture_descs.items()
-        }
         self.capture_window, self.capturing_slots = True, slots
         before = self.stats.capture_call_counts.copy()
         aux = []
         try:
             with HookStack() as stack:
+                if not CaptureDescriptors.bind(stack, shadow, select):
+                    shadow._capture_descs = {
+                        mode: CaptureDescriptors(group, select) for mode, group in shadow._capture_descs.items()
+                    }
                 for root, key, prior in managers(self.runner):
                     if prior is old:
                         continue
@@ -1138,7 +1138,7 @@ class VllmWorker(Worker):
 
         wrapper = marked
         if type(fn).__name__ in ("JITFunction", "Autotuner", "Heuristics"):
-            wrapper = KernelLaunch(fn, mark)
+            wrapper = KernelLaunch(fn, mark, compiled)
         stack.patch(owner, key, descriptor(wrapper) if descriptor else wrapper)
         for mod, alias, _ in (getattr(self.binder, "previous", None) or ([],))[0]:
             if isinstance(mod, ModuleType) and vars(mod).get(alias) is fn:
@@ -1147,14 +1147,20 @@ class VllmWorker(Worker):
             if getattr(getattr(inst, "_forward_method", None), "__func__", None) is fn:
                 stack.patch(inst, "_forward_method", MethodType(wrapper, inst))
 
-    def fingerprint(self):
+    def _binding_code(self, symbols, slots):
         codes = []
-        for symbol in self.plan.affected_symbols:
+        for symbol in symbols:
             owner, key = resolve_symbol(symbol)
             fn = vars(owner).get(key)
-            code = getattr(getattr(fn, "__wrapped__", fn), "__code__", None)
-            codes.append(hashlib.sha256(marshal.dumps(code)).hexdigest() if code else symbol)
-        return digest([slot_digest(self.slots), codes, [m.ref.sha256 for m in self.native_meta]])
+            code = callable_code(fn)
+            codes.append((symbol, Semantic()(code if code else fn)))
+        return digest([slot_digest(slots), codes])
+
+    def fingerprint(self):
+        return digest([self._binding_code(self.plan.affected_symbols, self.slots), [m.ref.sha256 for m in self.native_meta]])
+
+    def _bank_code(self, bank, slots):
+        return digest([bank.candidate_key, self._binding_code(bank.binding_symbols, slots)])
 
     def _runtime_values(self, snapshot):
         keys = self.runtime_expected
@@ -1187,6 +1193,8 @@ class VllmWorker(Worker):
 
     def stage(self):
         self._hook_baseline = self._hook_state()
+        self._saved_epoch = getattr(self.hook, "epoch", 0)
+        self.base_times = (0., 0.)
         self.clean = False
         self._deferred = None
         self.binding_digest = ""
@@ -1278,22 +1286,10 @@ class VllmWorker(Worker):
             ]
             prepare_bindings(staged)
             return
-        staged = [
-            stage_module_patch(
-                sys.modules[m.module_name],
-                m,
-                instances=self.binding_instances(),
-                deferred_checks=checks,
-                rebind_module_aliases=True,
-                allowed_deletions=tuple(
-                    k.removeprefix(m.module_name + ".")
-                    for k in self.plan.deleted_members
-                    if self.plan.rollback and k.startswith(m.module_name + ".")
-                ),
-                counters=None if self.plan.recapture_decode_graph else self.stats,
-            )
-            for m in self.intent.modules
-        ]
+        staged = stage_modules(self.intent.modules, instances=self.binding_instances(),
+            deferred_checks=checks, rebind_module_aliases=True,
+            deletions=self.plan.deleted_members if self.plan.rollback else (),
+            counters=None if self.plan.recapture_decode_graph else self.stats)
         if isinstance(self.hook, NativeCompilerCacheHook) and self.plan.requires_compiler_invalidation:
             self.binding_digest = digest(
                 [
@@ -1311,7 +1307,12 @@ class VllmWorker(Worker):
         if getattr(self, "_deferred", None) is not None:
             checks, staged = self._deferred
             for recheck in checks:
-                recheck()
+                if self.strategy == "reuse":
+                    # Resident snapshots and Dynamo retain the previous function.
+                    # Verify the complete alias and bound-method inventory without reset.
+                    recheck(inventory_only=True)
+                else:
+                    recheck()
             self.binder.prepare(self._active_tx_id, staged)
             self._deferred = None
         if getattr(self, "native_meta", ()) and not self.plan.rollback:
@@ -1355,7 +1356,7 @@ class VllmWorker(Worker):
         hook.rank_key = (self.identity.rank, self.identity.tp_rank, self.identity.dp_rank)
         current = self.bank.compiler_snapshot
         if current is not None:
-            _, modules = self.snapshots.validate(self, self.bank, current.code_sha256)
+            _, modules = self.snapshots.validate(self, self.bank, self._bank_code(self.bank, self.slots))
             if executable(state(modules)) != current.artifact_sha256:
                 raise ConsistencyError("serving compiler state drift")
         if current is None or (
@@ -1373,15 +1374,19 @@ class VllmWorker(Worker):
                 hook.invalidate_regions([digest(before)], (), clean=True)
                 try:
                     before = hook.fingerprint_regions()
+                    matches = hook.observe.matches.copy()
+                    self.base_times = (hook.invalidate_ms, hook.recompile_ms)
                     if not comparable(before, before):
                         raise CompiledOpBypassError("missing Base FX reference")
                 finally:
                     hook.restore()
-                hook.observe.restore(before.copy(), Counter())
+                hook.observe.restore(before.copy(), matches)
+            if current is None:
+                self.bank.binding_symbols = self.plan.affected_symbols
             self.snapshots.save(
                 self,
                 self.bank,
-                current.code_sha256 if current else self.bank.version,
+                self._bank_code(self.bank, self.slots),
                 current.parent_version if current else "",
                 before,
             )
@@ -1391,18 +1396,17 @@ class VllmWorker(Worker):
             self._compiler_base()
             if self.strategy == "reuse":
                 bank = self.banks.committed_banks[self.target]
-                code = (
-                    bank.compiler_snapshot.code_sha256
-                    if self.plan.rollback
-                    else self._compiler_identity()
-                )
+                if not self.plan.rollback and bank.candidate_key != self._compiler_identity():
+                    raise ConsistencyError("compiler binding mismatch")
+                if self.plan.requires_compiler_invalidation:
+                    self._activate_bindings()
+                code = self._bank_code(bank, self.next_slots)
                 snap, _ = self.snapshots.validate(self, bank, code)
                 if not self.plan.requires_compiler_invalidation:
                     # Opaque/L3 edits share the already active executable.
                     if snap.artifact_sha256 != self.bank.compiler_snapshot.artifact_sha256:
                         raise ConsistencyError("graph-only reuse changed compiler state")
                 else:
-                    self._activate_bindings()
                     self.snapshot_restore = True
                     self.compiler = self.snapshots.restore(self, bank, code)
                     if self.runtime_before is not None and not strict_rpc_ok(
@@ -1429,8 +1433,13 @@ class VllmWorker(Worker):
                     and self.plan.affected_symbols
                     and not self.clean
                 ):
+                    if self._paired_graph():
+                        self._capture_code = self._binding_code(self.plan.affected_symbols, self.next_slots)
                     self.patch_target(stack, self.buckets)
 
+            if isinstance(self, VllmWorker) and self._paired_graph() and not self.clean:
+                # Compute after binding and before capture-only marker wrappers.
+                self._capture_code = None
             if self.plan.requires_compiler_invalidation:
                 before = (
                     self.hook.fingerprint_regions()
@@ -1456,11 +1465,14 @@ class VllmWorker(Worker):
                         else ({"after_reset": after_reset} if isinstance(self, VllmWorker) else {})
                     ),
                 )
+                if isinstance(self, VllmWorker) and not self.clean and isinstance(self.hook, NativeCompilerCacheHook):
+                    self.hook.invalidate_ms += self.base_times[0]
+                    self.hook.recompile_ms += self.base_times[1]
                 if getattr(self, "_deferred", None) is not None:
                     raise ConsistencyError("compiler skipped post-reset reference checks")
             if self.buckets:
                 self.capture_profile_ms = {}
-                self.banks.begin(self._active_tx_id, self.target)
+                self.banks.begin(self._active_tx_id, self.target, replace_prewarm=getattr(self,"replace_prewarm",False))
                 self._capture(
                     self._active_tx_id,
                     self.target,
@@ -1493,9 +1505,12 @@ class VllmWorker(Worker):
                 bank = self.banks.staged_banks[self._active_tx_id]
                 bank.captured_digest = slot_digest(self.next_slots)
                 if isinstance(self, VllmWorker) and self._paired_graph():
+                    bank.binding_symbols = self.plan.affected_symbols
+                    bank.candidate_key = self._compiler_identity()
+                    code = digest([bank.candidate_key, self._capture_code]) if self._capture_code else self._bank_code(bank, self.next_slots)
                     if not self.plan.requires_compiler_invalidation:
                         self.snapshots.save(
-                            self, bank, self._compiler_identity(), self.intent.base_version
+                            self, bank, code, self.intent.base_version
                         )
                         if (
                             bank.compiler_snapshot.artifact_sha256
@@ -1516,7 +1531,7 @@ class VllmWorker(Worker):
                         if not self.clean:
                             required.update(self._draft_slots(self.plan.executable_targets))
                         verify_slots(self.compiler.marker_slots, required)
-                    self.snapshots.save(self, bank, self._compiler_identity(), self.intent.base_version)
+                    self.snapshots.save(self, bank, code, self.intent.base_version)
                     self.compiler = replace(
                         self.compiler, executable_sha256=bank.compiler_snapshot.artifact_sha256
                     )
@@ -1561,11 +1576,13 @@ class VllmWorker(Worker):
             self.runtime.restore(self.runtime_before)
         ):
             raise RecoveryRequired("runtime restoration failed")
+        self.slots = self.saved_slots
         if self.snapshot_restore:
-            self.snapshots.restore(self, self.bank, self.bank.compiler_snapshot.code_sha256)
+            self.snapshots.restore(self, self.bank, self._bank_code(self.bank, self.slots))
         if self.recompiled:
             self.hook.restore()
-        self.slots = self.saved_slots
+        if isinstance(self.hook, NativeCompilerCacheHook):
+            self.hook.epoch = self._saved_epoch
         self.runner.sampler = self.saved_sampler
         if self.plan.recapture_decode_graph:
             self._select()
@@ -1585,20 +1602,17 @@ class VllmWorker(Worker):
             self.binder.rollback_of = None
         self._deferred = None
         self.saved_slots = self.next_slots = None
-        if commit and getattr(self, "snapshot_restore", False):
-            if self.target == self.banks.baseline:
+        if commit and isinstance(self.hook, NativeCompilerCacheHook):
+            if self.recompiled:
+                self.hook.commit(self.target, self.intent.base_version if self.plan.rollback else None)
+            if self.target == "Base":
                 self.hook._versions.clear()
-                self.hook._disabled_aot.clear()
-            elif self.plan.rollback:
-                self.hook._versions.remove(self.intent.base_version)
-            else:
-                self.hook._versions.append(self.target)
-                self.hook._disabled_aot.update(self.hook._boot_aot_allow)
-        elif commit and self.recompiled and isinstance(self.hook, NativeCompilerCacheHook):
-            self.hook.commit(self.target, self.intent.base_version if self.plan.rollback else None)
-        elif commit and self.target == "Base" and isinstance(self.hook, NativeCompilerCacheHook):
-            # The final parent can be a non-compiled policy-only transaction.
-            self.hook.restore_boot_policy()
+                self.hook.restore_boot_policy()
+            elif isinstance(self, VllmWorker) and (self.recompiled or self.snapshot_restore):
+                self.hook._versions = [k for k, b in self.banks.committed_banks.items()
+                    if k != self.banks.baseline and b.compiler_snapshot and b.state.value != "prewarmed"]
+                if self.snapshot_restore:
+                    self.hook._disabled_aot.update(self.hook._boot_aot_allow)
         if commit and self.runtime_before is not None:
             if self.plan.rollback:
                 self.runtime_history.pop(self.intent.base_version)
@@ -1956,7 +1970,7 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
                 (monotonic_ns() - start) / 1e6,
                 excluded_descriptor=p.get("excluded_descriptor", ""),
             )
-            samples.append(numeric(row, p, outputs, strict=stage == "restored" or p.get("strict", False)))
+            samples.append(numeric(row, p, outputs, strict=stage == "restored" or getattr(self, "strict_probe", False) or p.get("strict", False)))
         yield from with_spec(samples, initial, spec_totals(speculation(self.llm, probes)))
 
 

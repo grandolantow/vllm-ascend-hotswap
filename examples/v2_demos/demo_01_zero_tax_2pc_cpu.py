@@ -131,7 +131,7 @@ class Adapter(SerialAdapter):
         tokens = ((2 if self.fail_clean and stage == "active" and self.workers[0].clean else 1,),)
         rows = [ProbeOutcome("p", 1, tokens, digest(tokens), digest(tokens), True, 0)]
         plan = self.workers[0].plan
-        if plan and (plan.recapture_clean_graph or plan.requires_compiler_invalidation):
+        if plan and plan.recapture_decode_graph:
             # Fixed simulated cold reference for the numeric protocol.
             ids = ((1,) * 16,) * 16
             top = ((tuple((k, -float(k)) for k in range(1, 21)),) * 16,) * 16
@@ -228,7 +228,7 @@ class Simulation:
         if self.w.clean:
             require(self.captures[0].retired, "verification graph still resident")
         self.attn.forward()
-        graph = Graph(self.w.bucket_markers.get(1))
+        graph = Graph(self.w.bucket_markers.get(va.descriptor_key(DESC)))
         runner.cudagraph_manager.graphs[DESC] = graph
         self.captures.append(graph)
         return {}

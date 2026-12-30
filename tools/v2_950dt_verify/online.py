@@ -34,6 +34,47 @@ class Client:
         with self.open("/orsi/control", dict(action=action, **params)) as response:
             return json.load(response)
 
+    def tx_stage(self, intent, probes, **kw):
+        return self.control("tx_stage", intent=intent, probes=probes, restore_probes=kw.pop("restore_probes",probes), **kw)
+
+    def tx_commit(self, tx_id, evidence_ref):
+        return self.control("tx_commit", tx_id=tx_id, evidence_ref=evidence_ref)
+
+    def tx_abort(self, tx_id):
+        return self.control("tx_abort", tx_id=tx_id)
+
+    def tx_prewarm(self, intent):
+        return self.control("tx_prewarm", intent=intent)
+
+    def observe_start(self, tx_id):
+        return self.control("tx_observe_start", tx_id=tx_id)
+
+    def observe_stop(self, tx_id):
+        return self.control("tx_observe_stop", tx_id=tx_id)
+
+    def shadow_compile(self, intent):
+        self.control("tx_prepare_next", intent=intent)
+        deadline = time.monotonic()+300
+        while time.monotonic()<deadline:
+            rows = self.control("tx_prepare_status")
+            require(rows and not any(r.get("error") for r in rows),str(rows))
+            if all(r["state"]=="READY" for r in rows):
+                return rows
+            time.sleep(1)
+        raise TimeoutError("shadow compilation")
+
+    def expect_http_error(self, status, token=None, **params):
+        from urllib.error import HTTPError
+        headers = {"Content-Type":"application/json"}
+        if token is not None:
+            headers["Authorization"] = "Bearer "+token
+        req = Request(self.url+"/orsi/control", json.dumps(dict(action="tx_status", **params)).encode(),headers)
+        try:
+            with build_opener(ProxyHandler({})).open(req, timeout=10):
+                raise RuntimeError("unauthorized control accepted")
+        except HTTPError as exc:
+            require(exc.code == status, str(exc))
+
     def health(self):
         with self.open("/health", timeout=5) as response:
             require(response.status == 200, "unhealthy")
@@ -163,7 +204,7 @@ def traffic(client):
 
 def online(model):
     token = secrets.token_urlsafe(32)
-    port = 31871
+    port = int(os.environ.get("VLLM_HTTP_PORT","31871"))
     env = dict(
         os.environ,
         OPEN_RSI_CONTROL_TOKEN=token,
@@ -206,3 +247,145 @@ def online(model):
         except subprocess.TimeoutExpired:
             server.kill()
             server.wait()
+
+
+def http_probes(client, sizes):
+    """Get a greedy numerical reference before opening a transaction."""
+    from .live import canary_prompts
+    probes=[]
+    for n in sorted(set(sizes)|{16}):
+        prompts=canary_prompts(n)
+        count=16 if n==16 else 5
+        args=dict(model=client.model,prompt=prompts,temperature=0,ignore_eos=True,max_tokens=count,
+                  return_token_ids=True,return_tokens_as_token_ids=True)
+        if n==16:
+            args["logprobs"]=20
+        with client.open("/v1/completions",args) as response:
+            choices=sorted(json.load(response)["choices"],key=lambda c:c["index"])
+        ids=[c["token_ids"] for c in choices]
+        require(len(ids)==n and all(len(x)==count for x in ids),"missing golden rows")
+        p=dict(id=f"bs{n}",prompts=prompts,max_tokens=count,expected_digest=digest(ids))
+        if n==16:
+            p["expected_top20"]=[[[[int(k.removeprefix("token_id:")),v] for k,v in row.items()]
+                                  for row in c["logprobs"]["top_logprobs"]] for c in choices]
+        probes.append(p)
+    return probes
+
+
+def launch_vllm_server(model,official_plugin,*,cold=False):
+    from vllm_ascend_hotswap.client import HotSwapClient
+    from vllm_ascend_hotswap.plugins.endpoint import detect_mode
+    port=int(os.environ["VLLM_HTTP_PORT"])
+    token=secrets.token_urlsafe(32)
+    client=Client(port,model,token)
+    mode="native" if official_plugin else "compat"
+    if official_plugin:
+        require(detect_mode()=="native","switch13 lacks official endpoint plugin support")
+    control=HotSwapClient(None,ranks=range(2 if official_plugin else 1),mode=mode)
+    env=control.launch_env(os.environ,Path.cwd()/("cold-ledger" if cold else "."),token)
+    env.update(VAHS_DISABLE_ENDPOINT_PLUGIN=str(int(not official_plugin)),OPEN_RSI_CONTROL_TOKEN=token)
+    comp=dict(mode=3 if official_plugin else 0,cudagraph_mode="FULL_DECODE_ONLY",cudagraph_capture_sizes=[1,2,4])
+    flags=["--host","127.0.0.1","--port",str(port),"--tensor-parallel-size","2" if official_plugin else "1",
+           "--max-model-len","1024","--max-num-seqs","4","--max-num-batched-tokens","1024",
+           "--seed","42","--dtype","bfloat16","--no-async-scheduling","--no-enable-prefix-caching","--language-model-only"]
+    if not official_plugin:
+        comp["custom_ops"]=["all"]
+        flags+=["--enable-sleep-mode","--gpu-memory-utilization","0.85","--additional-config",'{"weight_nz_mode":0}']
+    flags+=["--compilation-config",json.dumps(comp)]
+    cmd=control.launch_command(sys.executable,[model,*flags] if official_plugin else ["--model",model,*flags])
+    if cold:
+        cmd[-1]="tools.v2_950dt_verify.redrsi_cases.ColdPlugin"
+        for key in ("VLLM_CACHE_ROOT","TORCHINDUCTOR_CACHE_DIR","ASCEND_CACHE_PATH","TRITON_CACHE_DIR"):
+            env[key]=str(Path.cwd()/"cache"/"cold"/key)
+    if not official_plugin:
+        cmd=[sys.executable,SUITE+"/orsi_vllm_entrypoint.py",*cmd[3:]]
+    process=subprocess.Popen(cmd,env=env)
+    return client,process
+
+
+def wait_control(c,p):
+    # A pending ledger intentionally returns 503 on /health until restart is confirmed.
+    deadline=time.monotonic()+600
+    while p.poll() is None and time.monotonic()<deadline:
+        try:
+            return c.control("tx_status",detail=True)
+        except OSError:
+            time.sleep(2)
+    raise RuntimeError("controller unavailable")
+
+
+def stop_server(server):
+    server.terminate()
+    try:
+        server.wait(25)
+    except subprocess.TimeoutExpired:
+        server.kill()
+        server.wait()
+
+
+def plugin_suite(model,official):
+    from .common import atomic
+    from .live import read,canary_prompts
+    from .suites import equivalent
+    from vllm_ascend_hotswap.core.types import to_wire
+    c,p=launch_vllm_server(model,official)
+    rows=[]
+    try:
+        status=wait_control(c,p)
+        if not official:
+            old=read("runtime")
+            require(status["pending"] and status["head"]==old["durable_head"],"lost durable decision")
+            probes=[dict(id=r["id"],prompts=canary_prompts(r["request"]["batch"]),
+                    max_tokens=r["request"].get("n",4),expected_digest=digest(r["expected"]),
+                    **({"expected_top20":r["expected_top20"]} if "expected_top20" in r else {}))
+                    for r in read("restart_canaries")]
+            restart=c.control("tx_confirm_restart",probes=probes,reset_to_base=True)
+            status=c.control("tx_status",detail=True)
+            new=c.control("tx_inspect")[0]["incarnation"]
+            require(status["epoch"]==old["epoch"]+1 and new["worker_uuid"]!=old["old_incarnations"][0]["worker_uuid"]
+                    and new["pid"]!=old["old_incarnations"][0]["pid"],"restart identity or epoch")
+            for _ in range(10):
+                require(digest([c.completion(probes[0]["prompts"][0],4)])==probes[0]["expected_digest"],"restart drift")
+            atomic("HW-03/restart.json",dict(restart=restart,status=status,incarnation=new))
+        require(status["head"]=="Base" and not status["pending"],"boot dirty")
+        c.health()
+        for i in range(10):
+            c.expect_http_error(401,None if i%2 else "wrong")
+            c.expect_http_error(403,c.token,generation="wrong")
+            require(c.control("tx_status")==dict(head="Base",pending=False),"auth")
+        probes=http_probes(c,[1,2,4])
+        change=dict(base_version="Base",state_compatibility="identical")
+        if official:
+            change["modules"]=[to_wire(equivalent())]
+        else:
+            change["slots"]={"attention@1":MARKER}
+        for i in range(6):
+            trial=c.tx_stage(change,probes)
+            require(trial.get("state")=="VERIFIED_TRIAL",str(trial.get("error")))
+            tx=trial["tx_id"]
+            atomic(f"HW-18/{i}.json",trial)
+            if i%2:
+                decision=c.tx_abort(tx)
+                require(decision["state"]=="RESTORED","failed abort")
+            else:
+                decision=c.tx_commit(tx,f"HW-18/{i}.json")
+                require(decision["state"]=="COMMITTED","failed commit")
+                rollback=c.control("tx_rollback",probes=probes,restore_probes=probes)
+                require(rollback["witness"]["ok"],"rollback failed")
+            clean=c.control("check_cleanliness")
+            require(clean["ok"] and len(clean["results"])==(2 if official else 1),"dirty plugin")
+            rows.append(dict(decision=decision,clean=clean))
+        if official:
+            from .redrsi_cases import run
+            accepted=run(c,probes)
+    finally:
+        stop_server(p)
+    if official and accepted:
+        c,p=launch_vllm_server(model,True,cold=True)
+        try:
+            wait_control(c,p)
+            require(http_probes(c,[1,2,4])==probes,"cold verify drift")
+            atomic("HW-19/cold.json",dict(probes=probes))
+        finally:
+            stop_server(p)
+    return dict(plugin="native" if official else "compat",trials=rows)

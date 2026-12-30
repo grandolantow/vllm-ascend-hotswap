@@ -387,7 +387,8 @@ class HotSwapTransactionController(TrialLifecycle):
                 if plan.recapture_clean_graph and (
                     kind not in ("apply", "stage")
                     or not plan.recapture_decode_graph
-                    or any(len(r.resident_banks) > 1 or target in r.resident_banks for r in rows)
+                    or any(any(key != base and state != "prewarmed" for key,state in r.resident_banks.items())
+                           or r.resident_banks.get(target) not in (None,"prewarmed") for r in rows)
                 ):
                     raise ConsistencyError(
                         "clean recapture requires a single incumbent pool and a fresh graph"

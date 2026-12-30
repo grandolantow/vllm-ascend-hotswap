@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 from collections import deque
+from types import ModuleType
 from ..core.types import RecoveryRequired
 from ..core.graph_bank import descriptor_key
 
@@ -102,8 +103,17 @@ def observe(worker):
                 if not callable(register):
                     raise RecoveryRequired("missing non-captured model observer")
                 stack.callback(register(prefill).remove)
-            event = getattr(type(torch.npu), "Event", None) or vars(torch.npu).get("Event")
+            event = getattr(torch.npu, "Event", None) if isinstance(torch.npu, ModuleType) else vars(torch.npu).get("Event")
             worker.dispatch = deque(maxlen=128)
+            worker.decode_shapes = set()
+            if getattr(worker.plan, "excluded_descriptors", ()) and callable(getattr(manager,"dispatch",None)):
+                dispatch = manager.dispatch
+                def record(num_reqs,num_tokens,uniform_token_count,*args,**kw):
+                    desc = dispatch(num_reqs,num_tokens,uniform_token_count,*args,**kw)
+                    if uniform_token_count and num_tokens==num_reqs*uniform_token_count:
+                        worker.decode_shapes.add((num_tokens,num_reqs))
+                    return desc
+                stack.patch(manager,"dispatch",record)
 
             def counted(desc, *args, **kw):
                 if event:

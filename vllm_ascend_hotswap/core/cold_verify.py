@@ -328,6 +328,14 @@ def check_zero_tax(baseline, repeat, phases, *, w8a8=False, plan="plan_b"):
     return dict(accepted=not failures, failed_phases=failures, aa_noise=noise, tpot_limit=limit)
 
 
+def greedy_matches(tokens, top20):
+    try:
+        return all(token == row[0][0] for seq, rows in zip(tokens, top20, strict=True)
+                   for token, row in zip(seq, rows, strict=True))
+    except (IndexError, TypeError, KeyError, ValueError):
+        return False
+
+
 def top20_metrics(reference, actual, *, strict=False, minimum=16):
     """Ordered (token id, logprob) pairs preserve duplicate IDs across the wire."""
     if len(reference) != len(actual) or len(actual) < minimum:
@@ -417,7 +425,7 @@ def step_pair(a, b):
                 row.get("spec_accept_rate") is None
                 and row["step_count"] < max(map(len, row["token_ids"])) - 1
             )
-            or len(row["token_ids"]) != len(row["top20"])
+            or not greedy_matches(row["token_ids"], row["top20"])
             or any(len(t) != len(v) for t, v in zip(row["token_ids"], row["top20"]))
         ):
             raise ValueError("invalid numeric coverage")

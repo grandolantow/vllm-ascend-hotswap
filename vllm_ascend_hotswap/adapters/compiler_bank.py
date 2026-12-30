@@ -5,6 +5,7 @@ from types import CodeType
 from collections import Counter
 import copy
 import sys
+import os
 
 from ..core.types import CompilerWitness, ConsistencyError, digest
 from .compiler import _MISSING, _restore_attributes, ScopedVllmBackendObserver
@@ -95,6 +96,7 @@ def configuration(worker):
         extra=Semantic()(getattr(cfg, "additional_config", None)),
         descriptors=worker.caps.descriptors,
         abi=sys.implementation.cache_tag,
+        cann=os.getenv("VAHS_CANN_VERSION", os.getenv("ASCEND_TOOLKIT_HOME", "")),
         versions={
             name: str(getattr(sys.modules.get(name), "__version__", None))
             for name in ("torch", "torch_npu", "vllm", "vllm_ascend", "triton")
@@ -171,14 +173,9 @@ class CompilerSnapshotBank:
         return {k for k, b in self.pool.committed_banks.items() if b.compiler_snapshot is not None}
 
     def reserve(self, version):
-        if version in self.pool.committed_banks or len(self.pool.committed_banks) < self.max_banks:
-            return
-        # Only an unused prewarm is disposable before the decision.
-        for key, bank in list(self.pool.committed_banks.items()):
-            if bank.state.value == "prewarmed" and key != self.pool.baseline:
-                self.pool.release_bank(self.pool.committed_banks.pop(key))
-                return
-        raise ConsistencyError("compiler bank capacity protects Base and parent", server_untouched=True)
+        # Staging owns a separate slot. Keep both the baseline and the serving
+        # parent intact through every negative vote, including failed prewarms.
+        self.pool.eviction_candidate(version, prewarm=True)
 
     def save(self, worker, bank, code, parent, regions=None):
         hook = worker.hook

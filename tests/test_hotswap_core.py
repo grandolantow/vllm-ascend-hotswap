@@ -709,7 +709,7 @@ class Lifecycle(unittest.TestCase):
                     step_count=16,
                     timing_source="device_event",
                     nonfinite_count=0,
-                    token_ids=[[1] * 16] * 16,
+                    token_ids=[[0] * 16] * 16,
                     top20=[[[(k, -float(k + 1)) for k in range(20)]] * 16] * 16,
                 )
         a, b = pairs[0]

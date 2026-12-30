@@ -2,7 +2,7 @@
 
 import math
 from dataclasses import replace
-from ..core.cold_verify import top20_metrics
+from ..core.cold_verify import greedy_matches, top20_metrics
 from ..core.types import ConsistencyError
 
 
@@ -23,7 +23,7 @@ def numeric(probe, request, outputs, strict=False):
     if "expected_top20" not in request:
         return probe
     actual = ranked(outputs)
-    if any(len(a) != len(t) for a, t in zip(actual, probe.token_ids, strict=True)):
+    if not greedy_matches(probe.token_ids, actual):
         raise ConsistencyError("incomplete numeric probe")
     try:
         metrics = top20_metrics(request["expected_top20"], actual, strict=strict)

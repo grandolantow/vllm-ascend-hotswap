@@ -164,7 +164,7 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             refs.extend(
                 (
                     weakref.ref(self.worker.bank.compiler_snapshot),
-                    weakref.ref(self.worker.bank.artifact[1]),
+                    weakref.ref(self.worker.bank.artifact[descriptor_key(fixtures.DESC)]),
                 )
             )
             await self.tx.rollback()
@@ -263,6 +263,72 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(receipt.witness.plan_b_ir_equivalent and receipt.witness.clean_graph_verified)
         self.assertEqual(self.count, 3)
         await self.tx.rollback()
+
+    async def test_prewarmed_clean(self):
+        self.compiled()
+        await self.tx.prewarm(self.intent)
+        # Retain the committed prewarm through the decision, retire only Pass 1.
+        self.f.captures.clear()
+        result=await self.tx.apply(replace(self.intent,recapture_clean_graph=True))
+        self.assertTrue(result.witness.clean_graph_verified)
+        self.assertIsNone(self.worker.bank.artifact)
+        await self.tx.rollback()
+
+    async def test_failed_replacement_preserves_prewarm(self):
+        self.compiled()
+        warm=await self.tx.prewarm(self.intent)
+        bank=self.worker.banks.committed_banks[warm.staged_version]
+        epoch=self.worker.hook.epoch
+        for op in (self.tx.apply,self.tx.prewarm):
+            self.worker.fault="materialize"
+            with self.assertRaises(ConsistencyError):
+                await op(replace(self.intent,slots={"attention@1":fixtures.SLOT+"\nother=2"}))
+            self.assertIs(self.worker.banks.committed_banks[warm.staged_version],bank)
+            self.assertEqual(self.worker.hook.epoch,epoch)
+        self.assertTrue((await self.tx.apply(self.intent)).is_verified)
+
+    async def test_module_restore_held_by_wrapper(self):
+        self.compiled()
+        mod=ModuleType("w1_restore")
+        source="def op(x):return x+1"
+        exec(source,vars(mod))
+        change=replace(self.intent,slots={},modules=(ModulePatch(mod.__name__,"ops.py",source,source.replace("+1","+2")),))
+        graph=self.f.runner._dummy_run.side_effect
+        def compile_graph(n):
+            graph(n)
+            if self.count>1:
+                self.worker.hook.observe.slots=[0]
+        self.f.runner._dummy_run.side_effect=compile_graph
+        def capture(runner,*args,**kw):
+            mod.op(1)
+            runner.cudagraph_manager.graphs[fixtures.DESC]=fixtures.Graph(va.ROUTES[0])
+            return {}
+        with patch.dict(sys.modules,{mod.__name__:mod}),patch.object(va,"_capture_model",capture),patch.object(va,"compiled_touch",return_value=lambda i:va.ROUTES[i].add_(1)):
+            await self.tx.prewarm(change)
+            base=self.worker.bank.compiler_snapshot
+            self.assertRegex(base.code_sha256,r"^[a-f0-9]{64}$")
+            self.wrapper.retained=[mod.op]
+            self.f.torch._dynamo.reset.side_effect=AssertionError
+            self.worker.fault="activate"
+            with self.assertRaises(ConsistencyError):
+                await self.tx.apply(change)
+            self.assertEqual(self.worker.hook.epoch,0)
+            await self.tx.apply(change)
+            self.assertEqual(mod.op(1),3)
+            self.wrapper.retained.append(mod.op)
+            await self.tx.rollback()
+            self.assertEqual(mod.op(1),2)
+            self.assertFalse(self.worker.hook._versions)
+
+    async def test_resealed_wrong_base(self):
+        self.compiled()
+        await self.tx.apply(self.intent)
+        bank=self.worker.banks.committed_banks["Base"]
+        snap=replace(bank.compiler_snapshot,code_sha256="f"*64)
+        bank.compiler_snapshot=replace(snap,seal=snap.checksum())
+        with self.assertRaises(ConsistencyError):
+            await self.tx.rollback()
+        self.assertNotEqual(self.tx.head,"Base")
 
     async def test_noop(self):
         self.compiled()
@@ -563,11 +629,27 @@ class Proof(unittest.TestCase):
                         probe_id="excluded",
                         excluded_descriptor="b",
                         parity_ok=True,
-                        token_ids=((1,), (1,)),
+                        token_ids=((1,2), (1,2)), decode_shape=(6,2),
                     )
                 ],
             )
         )
+
+    def test_prefill_and_shape_are_insufficient(self):
+        self.plan.excluded_descriptors=("b",)
+        self.b.bucket_replays["b"]=10
+        self.b.graph_replays-=2
+        for cells in self.b.symbol_bucket_markers.values():
+            cells["b"]=10
+        p=NS(probe_id="negative",excluded_descriptor="b",parity_ok=True,token_ids=((1,),(1,)),decode_shape=(6,2))
+        self.assertFalse(bucket_proof(self.plan,self.a,self.b,[p]))
+        p.token_ids=((1,2),(1,2))
+        p.decode_shape=(4,2)
+        self.assertFalse(bucket_proof(self.plan,self.a,self.b,[p]))
+
+    def test_missing_draft(self):
+        self.plan.draft_targets=("draft:x",)
+        self.assertFalse(self.check())
 
     def test_excluded_cell(self):
         self.plan.excluded_descriptors = ("b",)
@@ -768,7 +850,7 @@ class Numbers(unittest.TestCase):
             spec_proposed_tokens=100,
             spec_accepted_tokens=80,
             spec_accept_rate=0.8,
-            token_ids=[[1] * 16] * 16,
+            token_ids=[[0] * 16] * 16,
             nonfinite_count=0,
             top20=self.top,
         )
@@ -932,6 +1014,19 @@ class Harness(unittest.TestCase):
             for i in range(10)
         ]
         self.assertEqual(metrics.compiled_convergence(rows)["net_kib"], 0)
+        from copy import deepcopy
+        for k,n in (("worker0",4097),("driver",2049)):
+            bad=deepcopy(rows)
+            bad[-1]["processes"][k]["VmRSS"]+=n
+            with self.assertRaises(RuntimeError):
+                metrics.compiled_convergence(bad)
+        bad=deepcopy(rows)
+        bad[-1]["devices"][1]["device_mb"]+=5
+        with self.assertRaises(RuntimeError):
+            metrics.compiled_convergence(bad)
+        bad=deepcopy(rows)
+        bad[0]["processes"]["worker1"]["VmRSS"]+=200000
+        self.assertEqual(metrics.compiled_convergence(bad)["slope_kib"],0)
         retained = []
         for r in rows:
             retained.append(bytearray(1 << 20))

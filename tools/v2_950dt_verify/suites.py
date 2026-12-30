@@ -1,0 +1,289 @@
+"""Amortized, live-only Wave 1 and Wave 2 runs. Persist raw receipts before thresholds."""
+import asyncio
+from dataclasses import replace
+import os
+import time
+
+from vllm_ascend_hotswap import ConsistencyError, NativeArtifactRef, Verdict
+from vllm_ascend_hotswap.core.graph_bank import reclaim_memory
+from vllm_ascend_hotswap.core.types import to_wire
+from . import probes, metrics
+from .common import atomic, require
+from .live import intent,read
+
+
+def equivalent(index=0,norm=False):
+    patch=probes.source(norm)[2]
+    # Actual math in FX, exactly representable in BF16. Vary the constant and the code digest.
+    scale=2**(index%10+1)
+    expr=f"((x * {scale}.0) / {scale}.0)"
+    if norm:
+        key="torch_npu.npu_rms_norm(x,"
+        # Preserve the norm producer/consumer edges. Change only its input expression.
+        src=patch.original_source.replace(key,f"torch_npu.npu_rms_norm({expr},")
+    else:
+        key="torch_npu.npu_swiglu(x)"
+        src=patch.original_source.replace(key,f"torch_npu.npu_swiglu({expr})")
+    require(key in patch.original_source,"operator shape unsupported")
+    return replace(patch,new_source=src)
+
+
+async def pair(s,change,expected=None,warm=False):
+    if warm:
+        receipt=await s.tx.prewarm(change)
+        require(receipt.verdict==Verdict.PREWARMED,"prewarm failed")
+    a=await s.switch(change,expected)
+    rb=await s.switch(restore=expected)
+    if warm:
+        require(receipt.staged_version==a["receipt"]["version"] and
+                all(r["compiler_witness"]["compiler_source"]=="snapshot_restore" for r in a["receipt"]["witness"]["ranks"]),"prewarm miss")
+    return dict(apply=a,rollback=rb)
+
+
+async def bank(s,norm=False):
+    rows=[]
+    for i in range(5):
+        for j in range(2):
+            row=await pair(s,intent(modules=(equivalent(2*i+j,norm),)),warm=j==0)
+            rows.append(row)
+            atomic("HW-11/receipts.json",rows)
+    for row in rows:
+        rb=row["rollback"]
+        require(rb["elapsed_ms"]<600 and not any(rb["capture_profile_ms"]) and all(
+            r["compiler_witness"]["compiler_source"]=="snapshot_restore" for r in rb["receipt"]["witness"]["ranks"]),"rollback budget or source")
+    return [r["rollback"]["elapsed_ms"] for r in rows]
+
+
+async def w1_q32_suite(s):
+    cold=read("cold_norm")["canaries"]
+    change=intent(modules=(probes.source(True)[2],))
+    boot=s.rpc("cache","norm")
+    first=await s.compiled()
+    atomic("HW-09/norm.json",first)
+    for i in range(4):
+        row=await pair(s,replace(change,recapture_clean_graph=True),cold)
+        require(row["apply"]["receipt"]["witness"]["clean_graph_verified"],"Plan B")
+        atomic(f"HW-08/clean-{i}.json",row)
+    for i in range(2):
+        atomic(f"HW-03/compiled-{i}.json",await pair(s,change,cold))
+    module=change.modules[0]
+    noop=replace(module,new_source=module.original_source.replace("self.variance_epsilon","(self.variance_epsilon if True else 99.0)"))
+    negatives=[]
+    for m,reason in ((noop,"invalid recompile"),(module,"parity")):
+        negatives.append(await s.negative(intent(modules=(m,),recapture_clean_graph=True),reason))
+    atomic("HW-08/negatives.json",negatives)
+    contamination=s.rpc("cache_negatives")
+    atomic("HW-13/contamination.json",contamination)
+    cache=[]
+    for i in range(5):
+        active=await s.switch(change,cold)
+        cache.append(s.rpc("cache","norm")[0])
+        require(all(r["compiler_witness"]["boot_aot_loaded_delta"]==0 for r in active["receipt"]["witness"]["ranks"]),"boot reload")
+        await s.switch(restore=cold)
+        require(s.rpc("cache","norm")[0]["allow"]==boot[0]["allow"],"AOT policy drift")
+    atomic("HW-13/cache.json",cache)
+    require(len({r["last"]["cache_key"] for r in cache})==1 and boot[0]["boot_aot"],"missing populated AOT or unstable key")
+    return dict(rollback_ms=await bank(s,True),cache=cache)
+
+
+def patterns():
+    silu=equivalent()
+    norm=equivalent(norm=True)
+    call="torch_npu.npu_swiglu(x)"
+    helper="def _vahs_helper(x):\n    return x * 1.0\n"
+    def caller(prefix):
+        return replace(silu,new_source=prefix+silu.original_source.replace(call,"torch_npu.npu_swiglu(_vahs_helper(x))"))
+    triton="""import triton
+import triton.language as tl
+@triton.jit
+def _vahs_copy(X, Y, n, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(Y+i, tl.load(X+i, mask=i<n, other=0), mask=i<n)
+"""
+    # Insert a real k[grid] in the launcher, avoiding a third target.
+    import re
+    def launch(m):
+        pad=m[1]
+        return f"{pad}y = torch.empty_like(x)\n{pad}_vahs_copy[((x.numel()+255)//256,)](x,y,x.numel(),BLOCK=256)\n{pad}{m[2]}torch_npu.npu_swiglu(y)"
+    source,count=re.subn(r"(?m)^([ \t]+)(return |out = )torch_npu\.npu_swiglu\(x\)",launch,silu.original_source)
+    require(count==1,"unexpected SwiGLU launcher")
+    return dict(independent=(silu,norm),same=(caller(helper),),
+        cross=(caller(f"from {norm.module_name} import _vahs_helper\n"),replace(norm,new_source=norm.original_source+"\n"+helper)),
+        triton=(replace(silu,new_source=triton+source),))
+
+
+async def w1_tp2_suite(s):
+    require(s.sizes==[1,2,4],"TP2 descriptor set")
+    for name,modules in patterns().items():
+        for i in range(5):
+            row=await pair(s,intent(modules=modules))
+            ranks=row["apply"]["receipt"]["witness"]["ranks"]
+            require(len(ranks)==2 and all(len(r["symbol_bucket_markers"])==2 and
+                all(len(cells)==3 for cells in r["symbol_bucket_markers"].values()) for r in ranks),"missing 12-cell matrix")
+            atomic(f"HW-06/{name}-{i}.json",row)
+    caps=(await s.tx.inspect())[0].capabilities
+    negative=[dict(s.base[2],id=f"excluded-{i}",excluded_descriptor=key)
+              for key,desc in caps.descriptors.items() if desc[1]==4 for i in range(3)]
+    require(len(negative)==3,"excluded descriptor")
+    for i in range(5):
+        update={"cuda_graph_bs":[1,2]}
+        change=intent(modules=(equivalent(i),),launch_updates=update)
+        a=await s.switch(change,[*s.base[:2],*negative,s.base[-1]])
+        require(s.rpc("runtime")==[update]*2,"rank readback mismatch")
+        atomic(f"HW-07/compound-{i}.json",dict(apply=a,rollback=await s.switch()))
+    refs={r["name"]:NativeArtifactRef(**r) for r in read("native/manifest")}
+    cold=read("cold_native")["canaries"]
+    for label in ("v1_exact","v2_causal_scale","v3_retiled_exact"):
+        expected=cold if label=="v2_causal_scale" else s.base
+        # A TP1 cold reference supplies the numerical oracle; exercise all three TP2 sizes.
+        if label=="v2_causal_scale":
+            require({p["request"]["batch"] for p in expected}>={1,2,4},"cold native missing TP2 batch sizes")
+        a=await s.switch(intent(native_artifacts=(refs[label],)),expected)
+        atomic(f"HW-10/{label}.json",dict(apply=a,block0=s.rpc("block0"),rollback=await s.switch(restore=expected)))
+    chain=[]
+    for key in ("v1_exact","v2_causal_scale",None,None):
+        change=replace(intent(native_artifacts=(refs[key],)),base_version=s.tx.head) if key else None
+        kw=dict(probes=cold if key=="v2_causal_scale" else s.base,restore_probes=cold if len(chain)==2 else s.base)
+        receipt=await (s.tx.apply(change,**kw) if change else s.tx.rollback(**kw))
+        require(receipt.is_verified,"native chain")
+        chain.append(to_wire(receipt))
+    require(s.tx.head=="Base" and chain[0]["version"]==chain[2]["version"],"wrong parent")
+    atomic("HW-10/chain.json",chain)
+    return dict(rollback_ms=await bank(s))
+
+
+async def m3_rss10(s):
+    pids=s.rpc("trim")
+    core=metrics.engine_pid(pids,s.llm.llm_engine.engine_core.call_utility("orsi_reclaim_host_memory"),os.getpid())
+    def sample():
+        devices=s.link.memory()
+        anatomy=s.link.rss_anatomy()
+        processes=dict(driver=metrics.proc(os.getpid()),engine_core=metrics.proc(core))
+        for j,(pid,_) in enumerate(pids):
+            require(devices[j]["pid"]==pid,"worker drift")
+            processes[f"worker{j}"]=dict(metrics.proc(pid),anatomy=anatomy[j])
+        return dict(processes=processes,devices=devices)
+    rows=[]
+    for i in range(13):
+        if i==10:
+            s.rpc("delayed_control")
+        change=intent(modules=(equivalent(i),))
+        if i>=10:
+            warm=await s.tx.prewarm(intent(modules=(equivalent(i+4),)))
+            require(warm.verdict==Verdict.PREWARMED,"delayed release control")
+        points=[sample()]
+        a=await s.switch(change)
+        points.append(sample())
+        rb=await s.switch()
+        require(rb["elapsed_ms"]<600 and not any(rb["capture_profile_ms"]),"RSS rollback recompiled or slow")
+        points.append(sample())
+        delta=metrics.difference(s.logits("reclaimed"),s.original)
+        s.rpc("trim")
+        require(s.llm.llm_engine.engine_core.call_utility("orsi_reclaim_host_memory")["ok"],"host reclaim")
+        reclaim_memory()
+        points.append(sample())
+        rows.append(dict(**points[-1],candidate=a["receipt"]["version"],rollback_diff=delta,points=points))
+        atomic(f"HW-12A/cycle-{i+1}.json",dict(row=rows[-1],apply=a,rollback=rb))
+    return dict(convergence=metrics.compiled_convergence(rows[:10]),control=rows[10:])
+
+
+async def shadow(s,change,overlap=False,work=1):
+    await s.tx.prepare_next(change)
+    start=time.monotonic()
+    times=[]
+    eval_end=start
+    while time.monotonic()-start<300:
+        rows=await s.tx.prepare_status()
+        require(all(r["state"] in ("RUNNING","READY") for r in rows),str(rows))
+        if all(r["state"]=="READY" for r in rows):
+            break
+        if overlap and len(times)<work:
+            times.append(s.tpot())
+            eval_end=time.monotonic()
+        else:
+            await asyncio.sleep(.5)
+    else:
+        raise TimeoutError("shadow build")
+    if overlap:
+        while len(times)<work:
+            times.append(s.tpot())
+            eval_end=time.monotonic()
+    fx=s.rpc("shadow_evidence")
+    return dict(jobs=rows,fx=fx,tpot=times,end=eval_end if overlap else time.monotonic(),start=start)
+
+
+async def w2_q32_suite(s):
+    base=intent(modules=(equivalent(norm=True),))
+    reference=await pair(s,base)
+    digest=reference["apply"]["receipt"]["witness"]["ranks"][0]["compiler_witness"]["compiler_artifact_digest_after"]
+    for i in range(3):
+        proof=await shadow(s,base)
+        try:
+            for rank in proof["fx"]:
+                require(rank[0]["fx"]==digest,"shadow IR mismatch")
+                metrics.w8_fusions(rank[0]["matches"])
+            atomic(f"HW-14/shadow-{i}.json",proof)
+        finally:
+            await s.tx.cancel_prepare()
+    units=max(1,round((proof["jobs"][0]["finished"]-proof["jobs"][0]["started"])/(s.tpot()*64/1000)))
+    pairs=[]
+    for i in range(5):
+        change=intent(modules=(equivalent(i+1,True),))
+        runs={}
+        for background in ((True,False) if i%2 else (False,True)):
+            begin=time.monotonic()
+            if background:
+                proof=await shadow(s,change,True,units)
+                run=await pair(s,change)
+                require(all(r["compiler_witness"]["verified_shadow_aot_loaded_delta"]>0 and
+                            r["compiler_witness"]["backend_compilations_delta"]==0 for r in run["apply"]["receipt"]["witness"]["ranks"]),"shadow fallback")
+                times=proof["tpot"]
+            else:
+                times=[s.tpot() for _ in range(units)]
+                run=await pair(s,change)
+            runs["async" if background else "serial"]=dict(run=run,times=times,wall=time.monotonic()-begin-run["rollback"]["elapsed_ms"]/1000)
+        pairs.append(metrics.overlap_pair(proof,runs))
+        atomic(f"HW-15/pair-{i}.json",dict(proof=proof,runs=runs,metrics=pairs[-1]))
+    atomic("HW-16/metrics.json",pairs)
+    trials=[]
+    for i in range(10):
+        change=intent(modules=(equivalent(i,True),))
+        trial=await s.tx.stage(change,probes=s.base,restore_probes=s.base)
+        tx=trial["tx_id"]
+        if i==0:
+            for invalid in (lambda:s.tx.abort("wrong"),lambda:s.tx.stage(change,probes=s.base,restore_probes=s.base)):
+                try:
+                    await invalid()
+                except ConsistencyError:
+                    pass
+                else:
+                    raise RuntimeError("accepted invalid trial")
+        await s.tx.observe_start(tx)
+        for _ in range(20):
+            require(s.link.infer({})==s.base[0]["expected"],"trial drift")
+        evidence=await s.tx.observe_stop(tx)
+        atomic(f"HW-17/window-{i}.json",evidence)
+        if i%2:
+            result=await s.tx.abort(tx)
+        else:
+            result=await s.tx.commit(tx,evidence_ref=f"HW-17/window-{i}.json")
+            await s.switch()
+        ref=f"HW-17/window-{i}.json"
+        replay=await (s.tx.abort(tx) if i%2 else s.tx.commit(tx,evidence_ref=ref))
+        require(replay==result,"decision replay drift")
+        try:
+            await (s.tx.commit(tx,evidence_ref=ref) if i%2 else s.tx.abort(tx))
+        except ConsistencyError:
+            pass
+        else:
+            raise RuntimeError("accepted conflicting replay")
+        require(s.tx.status(tx)["state"]==result["state"],"lost ACK reconciliation")
+        trials.append(result)
+        atomic("HW-17/trials.json",trials)
+    ttl=await s.tx.stage(base,probes=s.base,restore_probes=s.base,ttl_s=1)
+    await asyncio.wait_for(asyncio.shield(s.tx.timer),timeout=90)
+    status=s.tx.status(ttl["tx_id"])
+    atomic("HW-17/ttl.json",status)
+    require(status["state"]=="RESTORED" and not status["pending"],"TTL cleanup failed")
+    metrics.check_overlap(pairs)
+    return dict(pairs=pairs,trials=trials)

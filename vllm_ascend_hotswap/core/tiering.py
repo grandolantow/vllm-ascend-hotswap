@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import ast
+from importlib.util import resolve_name
 import re
 from pathlib import Path
 
@@ -125,6 +126,28 @@ def reverse_intent(version, body):
     )
 
 
+def functions(body, prefix=""):
+    for node in body:
+        if isinstance(node, ast.ClassDef):
+            yield from functions(node.body, prefix + node.name + ".")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield prefix + node.name, node
+
+
+def imports_for(patch):
+    result = {}
+    for node in ast.parse(patch.new_source).body:
+        if isinstance(node, ast.ImportFrom):
+            base = resolve_name("." * node.level + (node.module or ""), patch.module_name.rpartition(".")[0])
+            for alias in node.names:
+                result[alias.asname or alias.name] = base + "." + alias.name
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                result[alias.asname or root] = alias.name if alias.asname else root
+    return result
+
+
 def plan_patch(intent, caps, *, escaped_references=(), rollback_of=None):
     rollback = rollback_of is not None
     if rollback and canonical(reverse_intent(intent.base_version, rollback_of)) != canonical(intent):
@@ -141,17 +164,17 @@ def plan_patch(intent, caps, *, escaped_references=(), rollback_of=None):
         prefix = patch.module_name + "."
         definitions = _definitions(patch.new_source)
         for name in changed:
-            if definitions[name][0].startswith(("Assign(", "AnnAssign(")):
+            node = definitions[name][0]
+            if node.startswith(("Import(", "ImportFrom(")) or (
+                node.startswith(("Assign(", "AnnAssign(")) and not re.search(r"value=(Lambda|Call\(func=(?:Name\(id='partial'|Attribute\(.*attr='partial'))", node)
+            ):
                 auxiliary.add(prefix + name)
-        for node in ast.walk(ast.parse(patch.new_source)):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                deps = {
-                    prefix + n.id for n in ast.walk(node) if isinstance(n, ast.Name) and n.id in changed
-                }
-                if deps:
-                    dependencies[prefix + node.name] = sorted(deps)
-                    if deps & auxiliary and node.name in definitions:
-                        symbols.add(prefix + node.name)
+        for name, node in functions(ast.parse(patch.new_source).body):
+            deps = {prefix + n.id for n in ast.walk(node) if isinstance(n, ast.Name) and n.id in changed}
+            if deps:
+                dependencies[prefix + name] = sorted(deps)
+                if deps & auxiliary:
+                    symbols.add(prefix + name)
         path = patch.rel_path
         if (
             any(
@@ -264,20 +287,19 @@ def plan_patch(intent, caps, *, escaped_references=(), rollback_of=None):
         reasons.append("lowered operator")
     for patch in intent.modules:
         body = ast.parse(patch.new_source).body
-        imports = {
-            alias.asname or alias.name: f"{node.module}.{alias.name}"
-            for node in body
-            if isinstance(node, ast.ImportFrom)
-            for alias in node.names
-        }
-        for node in body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                target = patch.module_name + "." + node.name
-                uses = {
-                    imports[n.id] for n in ast.walk(node) if isinstance(n, ast.Name) and n.id in imports
-                }
-                if uses & symbols:
-                    dependencies[target] = sorted(set(dependencies.get(target, ())) | (uses & symbols))
+        imports = imports_for(patch)
+        for name, node in functions(body):
+            target = patch.module_name + "." + name
+            uses = set()
+            for n in ast.walk(node):
+                if isinstance(n, (ast.Name, ast.Attribute)):
+                    root, dot, suffix = ast.unparse(n).partition(".")
+                    if root in imports:
+                        uses.add(imports[root] + dot + suffix)
+            if uses & symbols:
+                dependencies[target] = sorted(set(dependencies.get(target, ())) | (uses & symbols))
+                if uses & auxiliary:
+                    symbols.add(target)
     targets = sorted(symbols - auxiliary)
     native = [r.target_symbol.replace(":", ".") for r in intent.native_artifacts]
     if (
@@ -316,6 +338,7 @@ def plan_patch(intent, caps, *, escaped_references=(), rollback_of=None):
         descriptors=inventory,
         excluded_descriptors=tuple(sorted(excluded)),
         executable_targets=tuple(targets),
+        draft_targets=tuple("draft:" + name for name in targets if name.rpartition(".")[0] in caps.draft_classes),
         auxiliary_symbols=tuple(sorted(auxiliary)),
         dependencies=dependencies,
         launch_updates=intent.launch_updates,

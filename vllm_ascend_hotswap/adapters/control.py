@@ -318,7 +318,7 @@ class AsyncVllmAscendHotSwapAdapter:
                         excluded_descriptor=p.get("excluded_descriptor", ""),
                     )
                 )
-                outcomes[-1] = numeric(outcomes[-1], p, outputs, stage == "restored" or plan.rollback)
+                outcomes[-1] = numeric(outcomes[-1], p, outputs, stage == "restored" or plan.rollback or getattr(plan,"recapture_clean_graph",False) or p.get("strict", False))
             outcomes = with_spec(outcomes, before, await counters())
             if self.prefix_cache:
                 await self.flush_cache()

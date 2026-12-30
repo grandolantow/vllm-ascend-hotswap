@@ -39,6 +39,9 @@ def fusion_edges(tree):
         def classify(node):
             if isinstance(node, ast.Name):
                 return values.get(node.id, "input")
+            if isinstance(node, ast.BinOp) and isinstance(node.right,ast.Constant):
+                # Scaling the raw model input does not introduce a norm-to-quant edge.
+                return "input" if classify(node.left)=="input" else "other"
             if isinstance(node, ast.Subscript):
                 return classify(node.value)
             if isinstance(node, ast.Call):
@@ -231,6 +234,13 @@ def specification(worker, intent, term, epoch):
     return dict(
         identity=identity,
         targets=list(plan.executable_targets),
+        factory_config=dict(model=base.model_ref, dtype=str(getattr(model,"dtype","bfloat16")).removeprefix("torch."),
+            quantization=getattr(model,"quantization",None), tensor_parallel_size=getattr(base,"tp_size",1),
+            trust_remote_code=True, enable_expert_parallel=getattr(base,"ep_enabled",False),
+            language_model_only=True, enable_prefix_caching=False,
+            compilation_config=dict(mode=3,cudagraph_mode="FULL_DECODE_ONLY",
+                cudagraph_capture_sizes=list(worker.caps.captured_buckets)),
+            additional_config=to_wire(getattr(worker.cfg, "additional_config", {}) or {})),
         model=model.hf_config.to_dict(),
         parameters=shapes,
         config=config,
@@ -246,6 +256,7 @@ def spawn(spec, path, device, cancel, deadline):
     env = {
         **os.environ,
         "ASCEND_RT_VISIBLE_DEVICES": "" if device is None else str(device),
+        "ASCEND_VISIBLE_DEVICES": "" if device is None else str(device),
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "VLLM_CACHE_ROOT": str(path),
         "TORCHINDUCTOR_CACHE_DIR": str(path),
@@ -348,6 +359,7 @@ class ShadowJobs:
                         bundle = self.store.publish(identity, self.job["job_id"], artifact, fx)
                         self.job.update(
                             path=path,
+                            fx_digest=digest(fx["regions"]),
                             shadow_backend="cpu_fake" if path == "cpu" else "npu_context",
                             fallback_reason="device context required" if path == "device" else None,
                             bundles=[*self.job["bundles"], bundle],

@@ -49,6 +49,7 @@ def plan(
     input_tokens=None,
     output_tokens=None,
     concurrency=None,
+    campaign=None,
 ):
     input_tokens = (16384 if i else 4096) if input_tokens is None else input_tokens
     output_tokens = (512 if i else 256) if output_tokens is None else output_tokens
@@ -112,7 +113,10 @@ def plan(
         OPEN_RSI_ENGINE_GENERATION=slot,
         VAHS_ENGINE_GENERATION=slot,
     )
-    comp = {"cudagraph_mode": "FULL_DECODE_ONLY"}
+    if campaign:
+        env.update(VAHS_SHADOW_FACTORY="tools.v2_950dt_verify.shadow_factory:build",
+                   VAHS_CANN_VERSION=os.environ["VAHS_CANN_VERSION"] if "VAHS_CANN_VERSION" in os.environ else "9.3")
+    comp = {"cudagraph_mode": "FULL_DECODE_ONLY", "mode": 3}
     if not i:
         comp["cudagraph_capture_sizes"] = [1, 2, 4, 8, 16]
     flags = [
@@ -194,7 +198,7 @@ def plan(
         shared_prefix_tokens=input_tokens * 95 // 100 if i else 0,
         objective="max_output_tok_s" if i else "min_tpot_itl",
         flags=flags,
-        docker=docker(name, cards, work, env, cmd, stage_b=True, image=image, model=model),
+        docker=docker(name, cards, work, env, cmd, stage_b=True, image=image, model=model, campaign=campaign),
     )
 
 
@@ -226,6 +230,7 @@ for flags in json.loads(sys.argv[1]):
             "docker",
             "run",
             "--rm",
+            *(["--label","vahs.campaign="+os.environ["VAHS_CAMPAIGN"]] if os.getenv("VAHS_CAMPAIGN") else []),
             "--network=none",
             *(
                 arg
@@ -285,34 +290,36 @@ def client(root, p):
 def start(root, plans):
     preflight(plans)
     require(not any((root / p["slot"]).exists() for p in plans), "use a fresh --out for start")
-    try:
-        for p in plans:
+    def launch(p):
+        lease()
+        work = Path(p["work"])
+        (work / "cache").mkdir(parents=True)
+        atomic(root / (p["ring"] + ".launch.json"), dict(model=p["model"], image=p["image"]))
+        token = secrets.token_urlsafe(32)
+        (root / (p["ring"] + ".token")).write_text(token)
+        env = dict(os.environ, VAHS_CONTROL_TOKEN=token, OPEN_RSI_CONTROL_TOKEN=token)
+        cid = subprocess.check_output(p["docker"], text=True, env=env).strip()
+        (root / (p["ring"] + ".cid")).write_text(cid)
+        c = client(root, p)
+
+        def alive():
             lease()
-            work = Path(p["work"])
-            (work / "cache").mkdir(parents=True)
-            atomic(root / (p["ring"] + ".launch.json"), dict(model=p["model"], image=p["image"]))
-            token = secrets.token_urlsafe(32)
-            (root / (p["ring"] + ".token")).write_text(token)
-            env = dict(os.environ, VAHS_CONTROL_TOKEN=token, OPEN_RSI_CONTROL_TOKEN=token)
-            cid = subprocess.check_output(p["docker"], text=True, env=env).strip()
-            (root / (p["ring"] + ".cid")).write_text(cid)
-            c = client(root, p)
+            return (
+                subprocess.check_output(
+                    ["docker", "inspect", "-f", "{{.State.Running}}", cid], text=True
+                ).strip()
+                == "true"
+            )
 
-            def alive():
-                lease()
-                return (
-                    subprocess.check_output(
-                        ["docker", "inspect", "-f", "{{.State.Running}}", cid], text=True
-                    ).strip()
-                    == "true"
-                )
-
-            c.ready(600, alive)
-            require(c.control("tx_status") == dict(head="Base", pending=False), "unclean boot")
-            emit(work, "start", phase="ready", **telemetry(work))
+        c.ready(600, alive)
+        require(c.control("tx_status") == dict(head="Base", pending=False), "unclean boot")
+        emit(work, "start", phase="ready", **telemetry(work))
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(launch, plans))
         with (root / "watchdog.log").open("a") as log:
             watcher = subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), "--out", str(root), "--watch"],
+                [sys.executable, str(Path(__file__).resolve()), "--out", str(root), "--watch", "--ring", plans[0]["ring"] if len(plans)==1 else "both"],
                 start_new_session=True,
                 stdin=subprocess.DEVNULL,
                 stdout=log,
@@ -747,6 +754,7 @@ def execute(root, p, action, patch):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", nargs="?", choices=COMMANDS, default="start")
+    parser.add_argument("--single-ring", action="store_true")
     parser.add_argument("--ring", choices=(*RINGS, "both"), default="both")
     parser.add_argument("--out", type=Path, default=Path("/data/hotswap_bench_live/stage_b_v2"))
     parser.add_argument("--image", default=os.getenv("STAGE_B_IMAGE", IMAGE))
@@ -760,6 +768,8 @@ def main():
     parser.add_argument("--watch", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     root = args.out.resolve()
+    if args.single_ring and args.ring == "both":
+        parser.error("--single-ring requires --ring ring0 or --ring ring1")
     plans = [
         plan(
             i,
@@ -770,6 +780,7 @@ def main():
             input_tokens=args.input_tokens,
             output_tokens=args.output_tokens,
             concurrency=args.concurrency,
+            campaign=os.getenv("VAHS_CAMPAIGN"),
         )
         for i in range(2)
         if args.ring in ("both", RINGS[i])
@@ -790,13 +801,13 @@ def main():
     root.mkdir(parents=True, exist_ok=True)
     if args.command == "start":
         signal.signal(signal.SIGTERM, signal.default_int_handler)
-        require(len(plans) == 2, "start owns both rings")
+        require(len(plans) == 2 or args.single_ring, "single launch requires --single-ring")
         require(
             not (root / STOP).exists() and not (root / "STOP_REQUESTED").exists(), "use a fresh --out"
         )
         result = start(root, plans)
     elif args.command == "stop":
-        require(len(plans) == 2, "stop owns both rings")
+        require(len(plans) == 2 or args.single_ring, "single stop requires --single-ring")
         result = stop(root, plans)
     else:
         if args.command == "apply_patch" and not args.patch:

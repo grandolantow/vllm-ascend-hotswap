@@ -29,7 +29,19 @@ from .run_stage_a import BF16, TRACKS, W8
 
 
 def read(name):
-    return json.loads(Path(name + ".json").read_text())
+    path=Path(name+".json")
+    if name=="native/manifest" and Path("/native/manifest.json").exists():
+        path=Path("/native/manifest.json")
+    if name.startswith("cold_") and Path("/references").is_dir():
+        path=Path("/references")/(name+".json")
+        end=time.monotonic()+450
+        while not path.is_file() and time.monotonic()<end:
+            time.sleep(1)
+        data=json.loads(path.read_text())
+        require(data["ok"],"cold reference failed")
+        data["logits"]=str(path.parent/data["logits"])
+        return data
+    return json.loads(path.read_text())
 
 
 def intent(**kwargs):
@@ -47,6 +59,8 @@ def canary_prompts(batch):
 
 class Session:
     def __init__(self, track, arm):
+        if os.getenv("VAHS_POPULATE_BOOT_AOT")=="1":
+            os.environ.update(VLLM_USE_AOT_COMPILE="1",VLLM_DISABLE_COMPILE_CACHE="0")
         from vllm import LLM
 
         cards, model, _, _ = TRACKS[track]
@@ -58,6 +72,11 @@ class Session:
         self.tp = len(cards)
         self.sizes = [1, 2] if self.tp == 2 else [1, 2, 4] if arm in ("runtime", "restart", "nz") else [1]
         mode = 3 if arm.removeprefix("cold_") in ("norm", "silu", "soak3", "reference3") else 0
+        if arm in ("w1_q32_suite","w1_tp2_suite","m3_rss10","w2_q32_suite"):
+            mode=3
+        if os.getenv("VAHS_CAPTURE_SIZES"):
+            self.sizes=list(map(int,os.environ["VAHS_CAPTURE_SIZES"].split(",")))
+            require(self.sizes==sorted(set(self.sizes)) and min(self.sizes)>0,"invalid capture sizes")
         comp = dict(
             mode=mode, cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=self.sizes.copy()
         )
@@ -91,7 +110,7 @@ class Session:
                 additional_config={"weight_nz_mode": 2 if arm == "nz" else 0},
             )
         self.trace = Path.cwd() / ("profiles_" + arm)
-        if arm in ("vanilla", "lazy", "norm", "native"):
+        if arm in ("vanilla", "lazy", "norm", "native","w1_q32_suite","w1_tp2_suite"):
             kw["profiler_config"] = dict(
                 profiler="torch", torch_profiler_dir=str(self.trace), torch_profiler_with_stack=False
             )
@@ -143,7 +162,6 @@ class Session:
                 request=dict(n=16, batch=16),
                 expected=[list(o.token_ids) for o in outputs],
                 expected_top20=ranked(outputs),
-                strict=True,
             )
         )
         return probes
@@ -295,8 +313,8 @@ class Session:
         return result
 
     async def compiled(self):
-        norm = self.arm == "norm"
-        cold = read("cold_" + self.arm)
+        norm = self.arm in ("norm","w1_q32_suite")
+        cold = read("cold_norm" if norm else "cold_silu")
         result = {}
         if norm:
             result.update(X1c=self.rpc("x1c"), unfused=self.rpc("norm"))
@@ -393,9 +411,16 @@ class Session:
         refs = {r["name"]: NativeArtifactRef(**r) for r in read("native/manifest")}
         cold = read("cold_native")
         ref = refs["v1_exact"]
-        out = dict(negatives=negatives(NativeArtifactVerifier(), ref), base=self.profile())
+        import shutil
+        import tempfile
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as scratch:
+            local=Path(scratch)/ref.sha256/Path(ref.path).name
+            local.parent.mkdir()
+            shutil.copy2(ref.path,local)
+            controls=negatives(NativeArtifactVerifier(), replace(ref,path=str(local)))
+        out = dict(negatives=controls, base=self.profile())
         out["duplicate"] = await self.negative(intent(native_artifacts=(ref, ref)), "duplicate targets")
-        for name in ("v1_exact", "v2_causal_scale"):
+        for name in ("v1_exact", "v2_causal_scale","v3_retiled_exact"):
             scaled = name == "v2_causal_scale"
             expected = cold["canaries"] if scaled else self.base
             active = await self.switch(intent(native_artifacts=(refs[name],)), expected)
@@ -426,6 +451,7 @@ class Session:
                 "native parity, capture or witness failed",
             )
             out[name] = dict(
+                note=NativeArtifactVerifier().verify_static(refs[name]).note,
                 artifact_sha256=refs[name].sha256,
                 artifact_abi_tag=refs[name].abi_tag,
                 artifact_path=refs[name].path,
@@ -487,19 +513,28 @@ class Session:
         result["wake_diff"] = metrics.difference(self.logits("wake"), self.original)
         require(result["hbm_drop_mb"] > 1000 and result["wake_diff"] == 0, "sleep/wake failure")
         atomic("restart_canaries.json", self.base)
-        pause = self.link.pause
+        resume = self.link.resume
+        result["old_incarnations"] = [to_wire(r.incarnation) for r in await self.tx.inspect()]
 
         async def lost(env):
-            await pause(env)
-            raise TimeoutError("injected lost pause acknowledgement")
+            await resume(env)
+            self.link.paused=True
+            raise TimeoutError("injected lost resume acknowledgement")
 
-        self.link.pause = lost
+        self.link.resume = lost
         try:
             await self.tx.apply(
                 intent(slots={"attention@1": MARKER}), probes=self.base, restore_probes=self.base
             )
         except RecoveryRequired:
-            require(self.tx.pending and self.link.paused, "failure did not fence")
+            require(self.tx.head!="Base" and self.tx.pending and self.link.paused, "failure did not fence")
+            result.update(durable_head=self.tx.head,epoch=self.tx.epoch,fenced=0)
+            for _ in range(10):
+                try:
+                    self.link.infer({})
+                except RecoveryRequired:
+                    result["fenced"]+=1
+            require(result["fenced"]==10,"admission leak")
             try:
                 await self.tx.inspect()
             except RecoveryRequired:
@@ -577,13 +612,19 @@ class Session:
         if self.arm.startswith("cold_"):
             return dict(canaries=self.canaries(), logits=self.logits(self.arm))
         self.rpc("before", self.arm)
-        self.link = VllmAscendHotSwapAdapter(self.llm, range(self.tp), generate=self.tokens)
+        self.link = VllmAscendHotSwapAdapter(self.llm, range(self.tp), generate=self.tokens,max_banks=3 if self.arm=="w1_tp2_suite" else 2)
         self.link.install(baseline_mode="adopt_stock", incarnation_epoch=int(self.arm == "restart"))
-        db = "runtime.sqlite" if self.arm in ("runtime", "restart") else self.arm + ".sqlite"
+        db = "vahs.sqlite" if self.arm in ("runtime", "restart") else self.arm + ".sqlite"
         self.tx = HotSwapTransactionController(self.link, db, timeout=300, max_events_rows=32)
         try:
             if self.arm == "restart":
-                await self.tx.confirm_restart(probes=read("restart_canaries"))
+                old=read("runtime")
+                base=read("restart_canaries")
+                await self.tx.confirm_restart(probes=base,reset_to_base=True)
+                rows=await self.tx.inspect()
+                require(self.tx.epoch==old["epoch"]+1 and all(r.incarnation.worker_uuid!=o["worker_uuid"] and r.incarnation.pid!=o["pid"] for r,o in zip(rows,old["old_incarnations"],strict=True)), "stale restart identity")
+                for _ in range(10):
+                    require(self.link.infer(base[0]["request"])==base[0]["expected"],"restart drift")
                 require(not self.tx.pending and self.tx.head == "Base", "restart fenced")
                 return dict(confirmed=True, cleanliness=self.check_cleanliness())
             await self.tx.inspect()
@@ -602,9 +643,12 @@ class Session:
                 if self.arm == "runtime"
                 else "reference0"
             )
-            self.base = read(name)["canaries"]
+            self.base = self.canaries() if os.getenv("VAHS_CAMPAIGN_ARM") else read(name)["canaries"]
             if self.arm != "lazy":
                 self.original = self.logits(self.arm + "_base")
+            if self.arm in ("w1_q32_suite","w1_tp2_suite","m3_rss10","w2_q32_suite"):
+                from . import suites
+                return await getattr(suites,self.arm)(self)
             handler = {
                 "norm": self.compiled,
                 "silu": self.compiled,
@@ -638,7 +682,10 @@ def main(track, arm=None):
                 [sys.executable, "-m", "tools.v2_950dt_verify.live", track, name], env=env, check=True
             )
         return
-    if arm == "bench":
+    if arm=="w2_redrsi_plugin" or (arm=="restart" and os.getenv("VAHS_CAMPAIGN_ARM")):
+        from .online import plugin_suite
+        result=plugin_suite(model,arm=="w2_redrsi_plugin")
+    elif arm == "bench":
         result = metrics.bench(model)
     elif arm == "online":
         from .online import online

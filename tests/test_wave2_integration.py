@@ -437,7 +437,11 @@ class Wire(unittest.IsolatedAsyncioTestCase):
         async def generate(*args):
             for _ in range(2):
                 f.runner.cudagraph_manager.run_fullgraph(fixtures.DESC)
-            yield NS(outputs=[NS(token_ids=[1])])
+            if args[1].logprobs:
+                row = {k:NS(rank=k,logprob=-float(k)) for k in range(1,21)}
+                yield NS(outputs=[NS(token_ids=[1]*16,logprobs=[row]*16)])
+            else:
+                yield NS(outputs=[NS(token_ids=[1])])
 
         client = NS(engine_core=NS(call_utility_all_async=call), generate=generate)
         app = NS(state=NS(engine_client=client), routes=[], add_middleware=Mock())
@@ -476,6 +480,8 @@ class Wire(unittest.IsolatedAsyncioTestCase):
             else:
                 attach_control(app)
             probes = [dict(id="p", prompts=["q"], max_tokens=1, expected_digest=digest([[1]]))]
+            probes.append(dict(id="numeric",prompts=["q"]*16,max_tokens=16,expected_digest=digest([[1]*16]*16),
+                expected_top20=[[[(k,-float(k)) for k in range(1,21)]]*16]*16))
             row = await invoke("tx_stage", probes=probes, restore_probes=probes, intent=to_wire(f.intent))
             self.addCleanup(app.state.vahs.close)
             gate = app.add_middleware.call_args.kwargs["gate"]

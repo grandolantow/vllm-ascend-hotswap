@@ -1,6 +1,8 @@
 """Transactional binding of reviewed, side-effect-free module definitions."""
 
 import ast
+import builtins
+from importlib.util import resolve_name
 import copy
 import gc
 import functools
@@ -11,7 +13,7 @@ import weakref
 from collections import Counter
 from contextlib import ExitStack
 
-from .tiering import _definitions, analyze_python_ast_diff
+from .tiering import _definitions, analyze_python_ast_diff, imports_for
 from .types import ConsistencyError, HotSwapError, digest
 
 
@@ -353,21 +355,22 @@ def scan_references(
         expected = [(id(o), k) for o, k in (*aliases, *forwards)]
         original_id = id(vars(owner)[key])
 
-        def recheck():
+        def recheck(*, inventory_only=False):
             try:
-                verify_bindings()
+                verify_bindings(inventory_only)
             except BaseException as exc:
                 # The deferred scan runs after the compiler has been reset.
                 exc.server_untouched = False
                 raise
 
-        def verify_bindings():
+        def verify_bindings(inventory_only):
             new_aliases, new_methods = scan_references(
                 owner,
                 key,
                 instances,
                 engine_modules=engine_modules,
                 rebind_module_aliases=rebind_module_aliases,
+                deferred_checks=[] if inventory_only else None,
             )
             if (
                 id(vars(owner)[key]) != original_id
@@ -474,6 +477,49 @@ def _reject_top_level_imperatives(source):
     declarations(ast.parse(source).body)
 
 
+def stage_modules(patches, *, deletions=(), **options):
+    """Execute dependency-first against private import views. Never publish via sys.modules."""
+    views, staged = {}, []
+    pending = {p.module_name: p for p in patches}
+    if len(pending) != len(patches):
+        _cold("duplicate candidate module")
+
+    def view(name):
+        if name not in views:
+            obj = views[name] = types.ModuleType(name)
+            vars(obj).update(vars(sys.modules[name]))
+            parent, _, key = name.rpartition(".")
+            if parent and parent in sys.modules:
+                setattr(view(parent), key, obj)
+        return views[name]
+
+    def candidate_import(name, globals=None, locals=None, fromlist=(), level=0):
+        absolute = resolve_name("."*level + name, globals["__package__"]) if level else name
+        root = absolute if fromlist else absolute.split(".")[0]
+        if absolute in views:
+            return views[root]
+        return builtins.__import__(name, globals, locals, fromlist, level)
+
+    while pending:
+        # Ordinary mutually recursive functions resolve through the live dictionaries
+        # after atomic activation. Stage providers of imported defaults first.
+        def unresolved(p):
+            return sum(any(dep == name or dep.startswith(name+".") for name in pending)
+                       for dep in imports_for(p).values())
+        patch = min(pending.values(), key=unresolved)
+        name = patch.module_name
+        pending.pop(name)
+        item = stage_module_patch(sys.modules[name], patch,
+            allowed_deletions=tuple(k.removeprefix(name+".") for k in deletions if k.startswith(name+".")),
+            import_hook=candidate_import if views else None, **options)
+        staged.append(item)
+        if pending:
+            for owner, key, value in item.changes:
+                if owner is sys.modules[name]:
+                    setattr(view(name), key, value)
+    return staged
+
+
 def stage_module_patch(
     module,
     patch,
@@ -482,6 +528,7 @@ def stage_module_patch(
     counters=None,
     engine_modules=None,
     allowed_deletions=(),
+    import_hook=None,
     rebind_module_aliases=False,
     deferred_checks=None,
 ):
@@ -545,6 +592,8 @@ def stage_module_patch(
     def execute():
         # Keep the namespace, edits and loop temporaries out of the refcount scan.
         ns = live.copy()
+        if import_hook:
+            ns["__builtins__"] = dict(vars(builtins), __import__=import_hook)
         deletions = []
         for path in sorted(removed):
             *parents, key = path.split(".")
@@ -601,6 +650,8 @@ def stage_module_patch(
             ):
                 classes(live[key], value, key + ".")
             elif key in changed:
+                if import_hook and isinstance(value, types.ModuleType):
+                    value = sys.modules.get(value.__name__, value)
                 edits.append((module, key, value))
         changes = []
         for o, k, v in edits:

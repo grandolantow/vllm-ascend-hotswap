@@ -1,7 +1,7 @@
 """Evaluate baseline, post-capture and inference windows independently on every rank."""
 
 from dataclasses import replace
-from .cold_verify import top20_metrics
+from .cold_verify import greedy_matches, top20_metrics
 import math
 import re
 from .types import (
@@ -78,6 +78,7 @@ def numeric_coverage(probes, strict=False):
             or p.mean_kl is None
             or p.p99_abs_logprob_diff is None
             or len(p.token_ids) != p.batch_size
+            or not greedy_matches(p.token_ids, p.top20)
             or len(p.top20) != p.batch_size
             or any(len(t) != len(v) for t, v in zip(p.token_ids, p.top20))
             or strict
@@ -233,7 +234,12 @@ def bucket_proof(plan, before, after, probes):
                 p.excluded_descriptor == key
                 and p.parity_ok
                 and p.token_ids
-                and len(p.token_ids) == plan.descriptors[key][1]
+                and key in plan.descriptors
+                and len(p.token_ids) == plan.descriptors[key][1] * getattr(getattr(after,"logical_state",None),"dp_size",1)
+                and all(len(seq) >= 2 for seq in p.token_ids)
+                and (plan.descriptors[key][0] == plan.descriptors[key][1]
+                     or tuple(plan.descriptors[key]) in getattr(after, "decode_shapes", ())
+                     or getattr(p, "decode_shape", ()) == tuple(plan.descriptors[key]))
                 for p in probes
             ):
                 return False
@@ -242,12 +248,13 @@ def bucket_proof(plan, before, after, probes):
         if after.markerless:
             continue
         symbols = set(plan.executable_targets or ("attention",))
+        symbols.update(getattr(plan, "draft_targets", ()))
         symbols.update(s for s in after.symbol_bucket_markers if s.startswith("draft:"))
         if key in excluded:
             symbols.update(after.symbol_bucket_markers)
         if (
             plan.executable_targets
-            and "attention@" + str(plan.descriptors[key][0]) in plan.affected_slots
+            and "attention@" + str(plan.descriptors.get(key, (key,))[0]) in plan.affected_slots
         ):
             symbols = {*symbols, "attention"}
         for symbol in symbols:
@@ -463,8 +470,8 @@ class WitnessGate:
         if fallback:
             errors.append("GRAPH_DISCONTINUITY")
         accurate = parity(active.probes)
-        if plan.requires_compiler_invalidation or plan.recapture_clean_graph:
-            accurate &= numeric_coverage(active.probes, plan.rollback)
+        if plan.recapture_decode_graph or plan.requires_compiler_invalidation or any(p.top20 for p in active.probes):
+            accurate &= numeric_coverage(active.probes, plan.rollback or plan.recapture_clean_graph)
         if not accurate:
             errors.append(f"candidate parity missing or failed: {_failed_probes(active.probes)}")
         compiled = plan.requires_compiler_invalidation

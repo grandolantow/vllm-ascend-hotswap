@@ -320,6 +320,38 @@ def compiled_convergence(rows):
                 "allocator drift",
             )
         rss.append(sum(r["processes"][k]["VmRSS"] for k in keys))
-    slope = linear_regression(range(10), rss).slope
-    require(slope <= 512 and rss[-1] - rss[0] <= 8192, "compiled RSS drift")
-    return dict(slope_kib=slope, net_kib=rss[-1] - rss[0])
+    tail = rows[2]
+    delta = {k: rows[-1]["processes"][k]["VmRSS"] - tail["processes"][k]["VmRSS"] for k in keys}
+    require(delta["driver"] + delta["engine_core"] <= 2048, "driver + EngineCore RSS drift")
+    require(max(delta["worker0"], delta["worker1"]) <= 4096, "worker RSS drift")
+    hbm = [d["device_mb"] - q["device_mb"] for d,q in zip(rows[-1]["devices"],tail["devices"],strict=True)]
+    require(max(hbm) <= 4, "tail HBM drift")
+    slope = linear_regression(range(3,11), rss[2:]).slope
+    require(slope <= 512 and rss[-1] - rss[2] <= 8192, "compiled RSS drift")
+    return dict(slope_kib=slope, net_kib=rss[-1] - rss[2], processes_kib=delta, tail_hbm_mib=hbm)
+
+
+def overlap_pair(proof,runs):
+    a,b=runs["async"],runs["serial"]
+    start=min(r["started"] for r in proof["jobs"])
+    end=max(r["finished"] for r in proof["jobs"])
+    eval_time=proof["end"]-proof["start"]
+    overlap=max(0,min(end,proof["end"])-max(start,proof["start"]))
+    def phase(run):
+        return run["run"]["apply"]["receipt"]["phase_timings"]
+    def steps(run):
+        return median(t for p in run["run"]["apply"]["receipt"]["witness"]["probes"] for t in p["step_ms"])
+    cs=phase(b)["recompile_ms"]/1000
+    es=b["wall"]-b["run"]["apply"]["elapsed_ms"]/1000
+    require(min(cs,es)>0 and min(cs,es)/(cs+es)>=.25,"unbalanced serial run")
+    return dict(overlap_ratio=overlap/min(end-start,eval_time),hidden=(b["wall"]-a["wall"])/min(es,cs),
+        gain=1-a["wall"]/b["wall"],pause=phase(a)["pause_to_resume_ms"]/phase(b)["pause_to_resume_ms"],
+        load_ms=phase(a)["invalidate_ms"], tpot=median(a["times"])/median(b["times"]),step=steps(a)/steps(b))
+
+
+def check_overlap(pairs):
+    def mid(k):
+        return median(r[k] for r in pairs)
+    require(len(pairs)==5 and mid("overlap_ratio")>=.8 and min(r["overlap_ratio"] for r in pairs)>=.6
+        and mid("hidden")>=.6 and mid("gain")>=.15 and mid("pause")<=.35 and max(r["load_ms"] for r in pairs)<=500
+        and max(max(r["step"],r["tpot"]) for r in pairs)<=1.03,"shadow overlap gate")

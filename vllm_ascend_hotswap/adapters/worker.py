@@ -188,9 +188,11 @@ class Worker:
         self.strategy = {1: "hot_fast", 2: "recapture", 3: "runtime_reconfig", 4: "generation_swap"}[
             plan.effective_tier
         ]
-        if plan.requires_compiler_invalidation and self.target not in self.banks.committed_banks:
+        resident = self.banks.committed_banks.get(self.target)
+        self.replace_prewarm = bool(plan.recapture_clean_graph and resident and resident.state.value == "prewarmed")
+        if plan.requires_compiler_invalidation and (not resident or self.replace_prewarm):
             self.strategy = "recompile_and_recapture"
-        elif plan.recapture_decode_graph and self.target in self.banks.committed_banks:
+        elif plan.recapture_decode_graph and resident and not self.replace_prewarm:
             self.strategy = "reuse"
         self.buckets = () if self.strategy == "reuse" else plan.affected_buckets or ()
         self.evicted = None
@@ -550,7 +552,11 @@ class SerialAdapter:
         # None requests a structural-only restored witness. Empty tuples still
         # run the adapter's default canary after materialization.
         if stage in ("active", "restored", "restart") and probes is not None:
-            outcomes = tuple(self.probe(stage, probes))
+            self.strict_probe = plan.rollback or plan.recapture_clean_graph
+            try:
+                outcomes = tuple(self.probe(stage, probes))
+            finally:
+                self.strict_probe = False
         ranks = self.rpc(envelope, stage)
         outcomes = with_steps(outcomes, ranks)
         return WitnessReport(

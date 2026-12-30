@@ -100,6 +100,8 @@ class Bank:
     symbol_bucket_markers: dict = field(default_factory=dict)
     symbol_bucket_tags: dict = field(default_factory=dict)
     compiler_snapshot: Any = None
+    binding_symbols: tuple = ()
+    candidate_key: str = ""
 
     @property
     def descriptor_graphs(self):
@@ -210,8 +212,8 @@ class GraphBankPool:
     def inventory(self):
         return {k: b.state.value for k, b in self.committed_banks.items()}
 
-    def begin(self, tx, version):
-        if self.suspended_for_sleep or self.staged_banks or version in self.committed_banks:
+    def begin(self, tx, version, *, replace_prewarm=False):
+        if self.suspended_for_sleep or self.staged_banks or (version in self.committed_banks and not (replace_prewarm and self.committed_banks[version].state == State.PREWARMED)):
             raise ConsistencyError("busy or already resident")
         bank = self.staged_banks[tx] = Bank(version)
         return bank
@@ -238,7 +240,7 @@ class GraphBankPool:
         return bank
 
     def select(self, tx, version):
-        bank = self.committed_banks.get(version) or self.staged_banks.get(tx)
+        bank = self.staged_banks.get(tx) or self.committed_banks.get(version)
         if (
             not bank
             or bank.version != version
@@ -255,6 +257,10 @@ class GraphBankPool:
         candidates = [key for key in self.committed_banks if key not in (self.baseline, active)]
         if not candidates:
             raise ConsistencyError("no unpinned bank for prewarm", server_untouched=True)
+        if any(b.compiler_snapshot for b in self.committed_banks.values()):
+            if self.active in candidates and len(candidates) > 1:
+                candidates.remove(self.active)
+            return candidates[0]
         # Dict order breaks ties by last commit. Retain full banks over partial ones.
         return min(
             candidates,
@@ -281,7 +287,9 @@ class GraphBankPool:
             self.active = version
         elif version not in self.committed_banks:
             bank.state = State.PREWARMED
-        self.committed_banks.pop(version, None)
+        replaced = self.committed_banks.pop(version, None)
+        if replaced is not None and replaced is not bank:
+            self.release_bank(replaced)
         old = self.committed_banks.pop(victim) if victim is not None else None
         self.committed_banks[version] = bank
         if old is not None:

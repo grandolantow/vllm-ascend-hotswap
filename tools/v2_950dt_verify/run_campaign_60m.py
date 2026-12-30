@@ -1,0 +1,200 @@
+"""Host only. Run on blue-4-3 with RSI_JOB=RSI-1h-0925 after actual lock acquisition."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+from tools.v2_950dt_verify import common as host
+from tools.v2_950dt_verify.run_stage_a import TRACKS
+from tools.dual4_ds41_rsi import ring_manager as rings
+
+# A dependency owns its cards until docker wait AND removal complete.
+SLOTS = [
+    ("w1_q32_suite",0,1,2,(),("08","09","03","11","13")),
+    ("w2_q32_suite",1,1,2,(),("14","15","16","17")),
+    ("cold_norm",2,1,2,(),("09",)),
+    ("cold_native",3,1,3,(),("02",)),
+    ("w2_redrsi_plugin",2,2,6,("cold_norm","cold_native"),("18","19")),
+    ("w1_tp2_suite",4,2,6,(),("06","07","10","11")),
+    ("m3_rss10",6,2,6,(),("12A",)),
+    ("native",6,1,3,("m3_rss10","cold_native"),("02",)),
+    ("runtime",7,1,4,("m3_rss10",),("03","04","18")),
+]
+A_END=25*60
+B_END=2850
+LIMIT=3000
+MOD="tools.v2_950dt_verify.live"
+
+
+def plan(root,campaign):
+    root=root.resolve()
+    build=root/"HW-01"
+    native=build/"native"
+    def cpu(name,script):
+        return ["docker","run","--name",campaign+"-"+name,"--label","vahs.campaign="+campaign,
+            "--network=none","--ipc=private","-v",f"{host.ROOT}:{host.SUITE}:ro",
+            "-v",f"{native}:/native","-v",f"{build}:/work","-w","/work",
+            "-v","/usr/local/Ascend/driver:/usr/local/Ascend/driver:ro",
+            "-v","/data/weight:/data/weight:ro","-e","ASCEND_RT_VISIBLE_DEVICES=",
+            "-e","VLLM_USE_V2_MODEL_RUNNER=1","-e","HF_HUB_OFFLINE=1","-e","PYTHONPATH="+host.SUITE,
+            host.IMAGE,"bash","-c",host.BOOT,"preflight","bash","-ec",script]
+    ds=[rings.plan(i,root/"rings",campaign=campaign) for i in range(2)]
+    cpu_cmds=[cpu("build",f"bash {host.SUITE}/va_ascendc_hotswap/build.sh /native && python3 -m tools.v2_950dt_verify.dso_budget"),
+              cpu("probe","python3 -m tools.v2_950dt_verify.container_probe")]
+    slots={}
+    for arm,first,width,track,after,ids in SLOTS:
+        cards=list(range(first,first+width))
+        work=root/arm
+        name=campaign+"-"+arm
+        numa="0,1" if first<4 else "2,3"
+        port=31870+first
+        env=dict(VAHS_ARM=arm,VAHS_CAMPAIGN_ARM=1,VLLM_HTTP_PORT=port,MASTER_PORT=32500+first,VLLM_PORT=18100+first,
+             HCCL_IF_BASE_PORT=29000+first*64,OMP_NUM_THREADS=4,VAHS_ENABLE_CANN_ALLGATHER_GUARD=int(width>1),
+             VAHS_ENABLE_SCHED_HOOK=1,OPEN_RSI_SPIKE_ENABLE_SCHED_HOOK=1,
+             VAHS_POPULATE_BOOT_AOT=int(first==0),VAHS_CANN_VERSION=os.getenv("VAHS_CANN_VERSION","9.3"))
+        if width==2 or arm in ("cold_native","native"):
+            env["VAHS_CAPTURE_SIZES"]="1,2,4"
+        if first==1:
+            env.update(VAHS_SHADOW_FACTORY="tools.v2_950dt_verify.shadow_factory:build",VAHS_SHADOW_DEVICE="1")
+        key=next(k for k in TRACKS if k.startswith(f"t{track}_"))
+        command=["python3","-m",MOD,key,arm]
+        if arm=="runtime":
+            command=["bash","-ec",f"python3 -m {MOD} {key} runtime && VAHS_ARM=restart python3 -m {MOD} {key} restart"]
+        if arm=="w2_redrsi_plugin":
+            command=["bash","-ec",f"mkdir /work/pkg; cp -R {host.SUITE}/vllm_ascend_hotswap {host.SUITE}/pyproject.toml {host.SUITE}/*.py /work/pkg/; python3 -m pip install --no-index --no-deps --no-build-isolation /work/pkg; exec python3 -m {MOD} {key} {arm}"]
+        refs={"w1_q32_suite":"cold_norm","native":"cold_native","w1_tp2_suite":"cold_native"}.get(arm)
+        docker=host.docker(name,cards,work,env,command,campaign=campaign,numa=numa,
+            native_dir=native if arm in ("native","cold_native","w1_tp2_suite") else None,
+            mount_redrsi=arm=="w2_redrsi_plugin",references=root/refs if refs else None)
+        slots[arm]=dict(cards=cards,after=after,work=str(work),port=port,numa=numa,docker=docker,hw=ids)
+    for arm,slot in slots.items():
+        cmd=slot["docker"]
+        host.require(f"--cpunodebind={slot['numa']}" in cmd and f"VLLM_HTTP_PORT={slot['port']}" in cmd,"missing isolation")
+        for other,prior in slots.items():
+            if arm!=other and other not in slot["after"] and arm not in prior["after"]:
+                host.require(set(slot["cards"]).isdisjoint(prior["cards"]) and slot["port"]!=prior["port"],"overlap")
+    host.require(len(set(d["ports"]["http"] for d in ds))==2 and
+                 sorted(c for d in ds for c in d["cards"])==list(range(8)),"DS conflict")
+    for cmd in [*cpu_cmds,*(s["docker"] for s in slots.values()),*(d["docker"] for d in ds)]:
+        host.require("vahs.campaign="+campaign in cmd,"unowned command")
+        for i,arg in enumerate(cmd):
+            if arg=="-v":
+                source,target,*mode=cmd[i+1].split(":")
+                host.require(Path(source).is_absolute() and Path(target).is_absolute() and
+                          (mode==["ro"] or Path(source).is_relative_to(root)),"unsafe mount")
+    return dict(campaign=campaign,preflight=cpu_cmds,wave_a=slots,wave_b=ds,
+        cutoffs_s=dict(wave_a=A_END,work=B_END,teardown=LIMIT),teardown="HW-21")
+
+
+def run(root, spec):
+    start=time.monotonic()
+    campaign=spec["campaign"]
+    def left(end):
+        seconds=start+end-time.monotonic()
+        if seconds<=0:
+            raise TimeoutError(f"cutoff T+{end}s")
+        return seconds
+    def call(cmd,end,log):
+        with log.open("wb") as f:
+            proc=subprocess.Popen(cmd,stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
+            try:
+                if proc.wait(timeout=left(end)):
+                    raise RuntimeError(f"failed, see {log}")
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid,signal.SIGKILL)
+                    proc.wait(timeout=2)
+    def slot(arm):
+        row=spec["wave_a"][arm]
+        work=Path(row["work"])
+        end=A_END-30
+        left(end)
+        cid=subprocess.check_output(row["docker"],text=True,timeout=min(left(end),30)).strip()
+        try:
+            status=subprocess.check_output(["docker","wait",cid],text=True,timeout=left(end)).strip()
+            host.require(status=="0", f"{arm} exited {status}")
+            for name in ([arm,"restart"] if arm=="runtime" else [arm]):
+                host.require(json.loads((work/(name+".json")).read_text())["ok"],"missing result")
+        finally:
+            host.retire(cid,work/"worker_tail.log")
+    errors={}
+    build=root/"HW-01"
+    (build/"native").mkdir(parents=True)
+    for s in spec["wave_a"].values():
+        (Path(s["work"])/"cache").mkdir(parents=True)
+    host.atomic(root/"plan.json",spec)
+    os.environ["VAHS_CAMPAIGN"]=campaign
+    def interrupted(*_):
+        raise KeyboardInterrupt
+    previous=signal.signal(signal.SIGTERM,interrupted)
+    try:
+        host.preflight_campaign(build)
+        for ring in spec["wave_b"]:
+            host.atomic(build/(ring["ring"]+".json"),ring["flags"])
+        with ThreadPoolExecutor(2) as pool:
+            jobs=[pool.submit(call,cmd,90,build/f"cpu-{i}.log") for i,cmd in enumerate(spec["preflight"])]
+            for job in jobs:
+                job.result()
+        for cid in host.campaign_ids(campaign):
+            host.retire(cid,build/(cid+".log"))
+        from concurrent.futures import wait, FIRST_COMPLETED
+        pending=dict(spec["wave_a"])
+        with ThreadPoolExecutor(5) as pool:
+            running={}
+            while pending or running:
+                for arm,row in list(pending.items()):
+                    if not set(row["after"]).intersection(set(running.values())|pending.keys()):
+                        running[pool.submit(slot,arm)]=arm
+                        pending.pop(arm)
+                for job in wait(running,return_when=FIRST_COMPLETED).done:
+                    arm=running.pop(job)
+                    if job.exception():
+                        errors[arm]=repr(job.exception())
+                    host.atomic(root/"progress.json",dict(errors=errors,remaining=sorted([*pending,*running.values()])))
+        host.idle(host.smi(range(8)))
+        host.lease(minimum=int(left(B_END))+120)
+        args=["--out",str(root/"rings"),"--ring","both"]
+        call([sys.executable,str(Path(rings.__file__)),"start",*args],B_END,root/"boot.log")
+        call([sys.executable,str(Path(rings.__file__).with_name("run_ds_hw.py")),*args,
+              "--deadline",str(start+B_END)],B_END,root/"ds.log")
+    finally:
+        signal.signal(signal.SIGTERM,signal.SIG_IGN)
+        (root/"rings").mkdir(exist_ok=True)
+        (root/"rings"/"STOP_REQUESTED").touch()
+        host.atomic(root/"errors.json",errors)
+        try:
+            host.seal_campaign(root,campaign)
+        finally:
+            signal.signal(signal.SIGTERM,previous)
+    host.require(not errors and time.monotonic()-start<=LIMIT,f"incomplete campaign {errors}")
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out",type=Path)
+    parser.add_argument("--lease-minutes",type=int,default=50,choices=[50])
+    parser.add_argument("--dry-run",action="store_true")
+    args=parser.parse_args()
+    if not args.dry_run and not args.out:
+        parser.error("live run requires a fresh --out")
+    root=(args.out or Path("/data/vahs-dry-run")).resolve()
+    spec=plan(root,"vahs-"+uuid.uuid4().hex[:12])
+    if args.dry_run:
+        print(json.dumps(dict(dry_run=True,**spec)))
+        return
+    host.require(os.getenv("RSI_JOB")=="RSI-1h-0925","expected RSI_JOB=RSI-1h-0925")
+    host.lease(minimum=3300)
+    os.umask(0o077)
+    root.mkdir(parents=True,exist_ok=False)
+    run(root,spec)
+
+
+if __name__=="__main__":
+    main()

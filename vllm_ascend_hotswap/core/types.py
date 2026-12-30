@@ -283,6 +283,7 @@ class PlanResult:
     dependencies: dict[str, list[str]] = field(default_factory=dict)
     descriptors: dict[str, list[int]] = field(default_factory=dict)
     excluded_descriptors: tuple[str, ...] = ()
+    draft_targets: tuple[str, ...] = ()
     recapture_clean_graph: bool = False
 
 
@@ -304,6 +305,7 @@ class AdapterCapabilities:
     eviction_policy: Literal["deferred_on_commit"] = "deferred_on_commit"
     evict_on_rollback: bool = True
     descriptors: dict[str, list[int]] = field(default_factory=dict)
+    draft_classes: tuple[str, ...] = ()
     prefix_cache: bool = False
 
     def __post_init__(self):
@@ -385,6 +387,7 @@ class RankWitness:
     symbol_bucket_tags: dict[str, dict[str, int]] = field(default_factory=dict)
     prefill_calls: int = 0
     descriptor_graphs: dict[str, int] = field(default_factory=dict)
+    decode_shapes: tuple[tuple[int, ...], ...] = ()
     step_ms: tuple[float, ...] = ()
     bucket_replays: dict[str, int] = field(default_factory=dict)
     capture_hits: dict[str, int] = field(default_factory=dict)
@@ -448,6 +451,7 @@ class ProbeOutcome:
     spec_accept_rate: float | None = None
     timing_source: str = ""
     excluded_descriptor: str = ""
+    decode_shape: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

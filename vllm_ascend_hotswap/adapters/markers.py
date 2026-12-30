@@ -1,5 +1,7 @@
 """Capture-only routes. ACL graphs retain the device addresses, never these routes."""
 
+import inspect
+from functools import wraps
 from ..core.types import ConsistencyError
 from ..core.graph_bank import descriptor_key
 
@@ -59,6 +61,41 @@ class CaptureDescriptors(list):
         super().__init__(group)
         self.select = select
 
+    @staticmethod
+    def bind(stack, manager, select):
+        # V2's base capture() constructs a per-descriptor forward. Bind here,
+        # after sorting/materialization, including warmups and repeated calls.
+        for cls in type(manager).__mro__:
+            capture = vars(cls).get("capture")
+            if not capture or "create_forward_fn" not in inspect.signature(capture).parameters:
+                continue
+
+            @wraps(capture)
+            def routed(owner, create_forward_fn, *args, **kwargs):
+                if owner is not manager:
+                    return capture(owner, create_forward_fn, *args, **kwargs)
+
+                def factory(desc, *a, **kw):
+                    forward = create_forward_fn(desc, *a, **kw)
+                    def run(*inputs, **options):
+                        select(descriptor_key(desc))
+                        try:
+                            return forward(*inputs, **options)
+                        finally:
+                            select(None)
+                    return run
+                return capture(owner, factory, *args, **kwargs)
+            stack.patch(cls, "capture", routed)
+            return True
+        return False
+
+    def __getitem__(self, index):
+        desc = super().__getitem__(index)
+        if isinstance(index, slice):
+            return type(self)(desc, self.select)
+        self.select(descriptor_key(desc))
+        return desc
+
     def __reversed__(self):
         for desc in super().__reversed__():
             self.select(descriptor_key(desc))
@@ -71,13 +108,22 @@ class CaptureDescriptors(list):
 
 
 class KernelLaunch:
-    def __init__(self, kernel, mark):
+    def __init__(self, kernel, mark, compiled=False):
+        self.compiled = compiled
         self.kernel, self.mark = kernel, mark
 
     def __getattr__(self, key):
         return getattr(self.kernel, key)
 
     def __getitem__(self, grid):
+        if self.compiled:
+            # Keep the actual JITFunction as the subscript operand in Dynamo.
+            kernel, mark = self.kernel, self.mark
+            def traced(*args, **kwargs):
+                result = kernel[grid](*args, **kwargs)
+                mark()
+                return result
+            return traced
         launch = self.kernel[grid]
 
         def invoke(*args, **kwargs):

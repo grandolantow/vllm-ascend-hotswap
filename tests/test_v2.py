@@ -138,7 +138,7 @@ class Adapter(SerialAdapter):
         tokens = ((2 if self.fail_clean and stage == "active" and self.workers[0].clean else 1,),)
         rows = [ProbeOutcome("p", 1, tokens, digest(tokens), digest(tokens), True, 0)]
         plan = self.workers[0].plan
-        if plan and (plan.recapture_clean_graph or plan.requires_compiler_invalidation):
+        if plan and plan.recapture_decode_graph:
             # Fixed simulated cold reference for the numeric protocol.
             ids = ((1,) * 16,) * 16
             top = ((tuple((k, -float(k)) for k in range(1, 21)),) * 16,) * 16
@@ -234,7 +234,7 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         if self.w.clean:
             self.assertTrue(self.captures[0].retired)
         self.attn.forward()
-        graph = Graph(self.w.bucket_markers.get(1))
+        graph = Graph(self.w.bucket_markers.get(va.descriptor_key(DESC)))
         runner.cudagraph_manager.graphs[DESC] = graph
         self.captures.append(graph)
         return {}
@@ -290,7 +290,11 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         async def generate(prompt, sampling, request_id):
             for _ in range(2):
                 self.runner.cudagraph_manager.run_fullgraph(DESC)
-            yield NS(outputs=[NS(token_ids=[1, 2, 3])])
+            if sampling.logprobs:
+                row = {k: NS(rank=k,logprob=-float(k)) for k in range(1,21)}
+                yield NS(outputs=[NS(token_ids=[1]*16,logprobs=[row]*16)])
+            else:
+                yield NS(outputs=[NS(token_ids=[1, 2, 3])])
 
         client = NS(engine_core=NS(call_utility_all_async=call), generate=generate)
         app = NS(state=NS(engine_client=client), add_api_route=Mock(), add_middleware=Mock())
@@ -304,6 +308,9 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             attach_control(app)
             endpoint = app.add_api_route.call_args.args[1]
             probes = [dict(id="test", prompts=["q"], max_tokens=3, expected_digest=digest([[1, 2, 3]]))]
+
+            probes.append(dict(id="numeric",prompts=["q"]*16,max_tokens=16,expected_digest=digest([[1]*16]*16),
+                expected_top20=[[[(k,-float(k)) for k in range(1,21)]]*16]*16))
 
             async def payload():
                 return dict(
@@ -426,6 +433,14 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertTrue(check(y, y).plan_b_ir_equivalent)
+        for contaminated in (replace(y,marker_slots=(0,)), replace(y,region_nodes={"0":[("add",2)]})):
+            with self.assertRaises(CompiledOpBypassError):
+                check(contaminated,contaminated)
+        for graphs in ({},verified.ranks[0].graph_map):
+            def swapped(w):
+                return replace(w,ranks=(replace(w.ranks[0],graph_map=graphs),))
+            with self.assertRaises(WitnessRejectedError):
+                evaluate(instance, plan, arm, compiled(verified,x),swapped(compiled(post,y)),swapped(compiled(active,y)))
         with self.assertRaisesRegex(CompiledOpBypassError, "missing clean witness y"):
             check(None, None)
         with self.assertRaisesRegex(CompiledOpBypassError, "b!=y compiler_epoch"):
@@ -1165,7 +1180,7 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(self.boot._candidates), {(1, 0), (2, 0)})
             for d in runner.cudagraph_manager._capture_descs["FULL"]:
                 self.w.stats.capture_call_counts["attention@" + str(d.num_tokens)] += 1
-                runner.cudagraph_manager.graphs[d] = Graph(self.w.bucket_markers.get(d.num_tokens))
+                runner.cudagraph_manager.graphs[d] = Graph(self.w.bucket_markers.get(va.descriptor_key(d)))
             return {}
 
         with patch.object(va, "_capture_model", capture):
@@ -1185,7 +1200,7 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
                             rows[0],
                             probe_id="excluded",
                             batch_size=2,
-                            token_ids=((1,), (1,)),
+                            token_ids=((1,2), (1,2)),
                             excluded_descriptor=va.descriptor_key(second),
                         )
                     )
@@ -1219,7 +1234,7 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         def capture(runner, *args, **kwargs):
             for d in runner.cudagraph_manager._capture_descs["FULL"]:
                 self.assertEqual(mod.op(1), 2)
-                graph = Graph(self.w.bucket_markers.get(d.num_tokens))
+                graph = Graph(self.w.bucket_markers.get(va.descriptor_key(d)))
                 runner.cudagraph_manager.graphs[d] = graph
                 self.captures.append(graph)
             return {}
@@ -1254,7 +1269,7 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(manager.capture_sizes, [3, 6, 9])
             for d in manager._capture_descs["FULL"]:
                 self.w.stats.capture_call_counts[f"attention@{d.num_tokens}"] += 1
-                manager.graphs[d] = Graph(self.w.bucket_markers[d.num_tokens])
+                manager.graphs[d] = Graph(self.w.bucket_markers[va.descriptor_key(d)])
             return {}
 
         def probe(*args):
@@ -1262,16 +1277,20 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
                 for _ in range(2):
                     self.runner.cudagraph_manager.run_fullgraph(d)
             row = ProbeOutcome("decode", 1, ((1,),), "ok", "ok", True, 0)
+            ids = ((1,)*16,)*16
+            top = ((tuple((k,-float(k)) for k in range(1,21)),)*16,)*16
+            numeric = ProbeOutcome("numeric",16,ids,digest(ids),digest(ids),True,0,
+                top20=top,expected_top20=top,mean_kl=0,p99_abs_logprob_diff=0)
             return (
-                [row]
+                [row, numeric]
                 if self.w.plan.rollback
                 else [
-                    row,
+                    row, numeric,
                     replace(
                         row,
                         probe_id="excluded",
                         batch_size=3,
-                        token_ids=((1,),) * 3,
+                        token_ids=((1,2),) * 3, decode_shape=(9,3),
                         excluded_descriptor=va.descriptor_key(descs[2]),
                     ),
                 ]
@@ -2392,7 +2411,7 @@ assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
             self.assertFalse(turbo._ALLOC_LIFETIME_IDS)
 
     def test_plan_b_mode3_observer_resets_and_renames_symbols_only(self):
-        from vllm_ascend_hotswap.adapters.compiler import _analyze_fx_graph, _is_touch
+        from vllm_ascend_hotswap.adapters.compiler import _analyze_fx_graph
 
         class SymInt:
             def __init__(self, expr):
@@ -2436,7 +2455,6 @@ assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
             "<OpOverload(op='vahs_witness.touch', overload='default')>",
             NS(_schema=NS(name="vahs_witness::touch", overload_name="")),
         ):
-            self.assertTrue(_is_touch(target))
             self.assertNotEqual(_analyze_fx_graph(graph("s0", "s1", target))[0], expected)
         for different in (
             graph("s0", "s0"),
@@ -2504,7 +2522,9 @@ assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
 
         first, matches = _analyze_fx_graph(graph("a", with_witness=True))
         self.assertNotEqual(_analyze_fx_graph(graph("b"))[0], first)
-        validate_w8a8_fusions(matches)
+        with self.assertRaises(ConsistencyError):
+            validate_w8a8_fusions(matches)
+        validate_w8a8_fusions(_analyze_fx_graph(graph("a"))[1])
         for op in ("mul", "opaque", "add"):
             fingerprint, broken = _analyze_fx_graph(graph("a", op))
             self.assertNotEqual(first, fingerprint)
@@ -2534,7 +2554,7 @@ assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
         add = "add_rms_norm_bias"
         qk = "npu_rms_norm"
         quant = [norm(add, "npu_quantize.default") for _ in range(127)]
-        norm(add, "vahs_witness.touch.default", "output")
+        norm(add, "output")
         rotary = [norm(qk, "view", "aten._unsafe_view.default", "npu_rotary_mul") for _ in range(128)]
         norm(qk, "quantize")
 
