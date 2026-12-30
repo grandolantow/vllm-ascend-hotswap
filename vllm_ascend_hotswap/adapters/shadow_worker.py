@@ -11,37 +11,31 @@ from ..core.types import ModulePatch, ConsistencyError
 from .fingerprint import binding_digest
 
 
-def bind_candidate(spec, model, stack):
+def bind_candidate(spec, model, stack, *, draft=None):
     """Apply the same staged bindings and slot numbering as the live compiler."""
-    from types import SimpleNamespace
-    from ..core.binding import HotBinder, stage_modules
-    from .vllm_ascend import VllmWorker
+    from ..core.binding import HotBinder
+    from .patching import stage_python
+    from .vllm_ascend import marker_injector
 
     if spec["intent"]["native_artifacts"]:
         raise ConsistencyError("native DSO registration requires synchronous compilation")
     patches = [ModulePatch(**m) for m in spec["intent"]["modules"]]
     for patch in patches:
         import_module(patch.module_name)
-    staged = stage_modules(patches, instances=tuple(model.modules()), rebind_module_aliases=True, deferred_checks=[])
+    instances = tuple(model.modules())
+    if draft is not None:
+        instances += tuple(draft.modules())
+    staged = stage_python(patches, instances, deferred_checks=[])
     code = binding_digest(staged)
     binder = HotBinder()
     binder.prepare("shadow", staged)
     binder.activate("shadow")
     stack.callback(binder.finish, "shadow", False)
     if not spec["identity"]["clean_flag"]:
-
-        class Capture:
-            _operator_groups = VllmWorker._operator_groups
-            _patch_one = VllmWorker._patch_one
-            runner = None
-            clean = False
-            plan = SimpleNamespace(requires_compiler_invalidation=True)
-
-        capture = Capture()
-        capture.intent=SimpleNamespace(modules=patches)
-        capture.model, capture.binder = model, binder
-        for slot, symbol in enumerate(spec["targets"]):
-            capture._patch_one(stack, symbol, slot)
+        injector = marker_injector(model, draft, binder, patches, compiled=True, clean=False)
+        # Check marker cleanup against candidate methods before restoring Base.
+        marker_stack = stack.enter_context(HookStack())
+        injector.patch_target(marker_stack, spec["targets"])
     return code
 
 

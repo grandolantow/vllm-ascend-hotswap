@@ -14,37 +14,7 @@ from ..core.types import CompilerWitness, ConsistencyError, digest
 from .compiler import _MISSING, _restore_attributes, ScopedVllmBackendObserver
 from .fingerprint import Semantic
 from .markers import validate_storage
-
-FIELDS = (
-    "_compiled_callable",
-    "_compiled_bytecode",
-    "compiled",
-    "first_compile",
-    "compiled_codes",
-    "_allow_aot_compile",
-    "aot_compiled_fn",
-    "was_aot_compile_fn_loaded_from_disk",
-    "_aot_compilation_path",
-    "_aot_cache_dir",
-)
-
-
-def wrappers(runner):
-    from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
-
-    root = runner.get_model()
-    models = [root, getattr(getattr(runner, "speculator", None), "model", None)]
-    tree = {
-        id(m): m
-        for model in models
-        if model is not None
-        for m in (model, *getattr(model, "modules", lambda: ())())
-    }
-    return tuple(
-        m
-        for m in tree.values()
-        if isinstance(m, TorchCompileWithNoGuardsWrapper) or hasattr(m, "_allow_aot_compile")
-    )
+from .quirks import WRAPPER_STATE_FIELDS as FIELDS, snapshot_targets as wrappers
 
 
 def state(modules):

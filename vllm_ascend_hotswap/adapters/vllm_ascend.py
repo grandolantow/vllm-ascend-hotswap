@@ -4,31 +4,51 @@ from contextlib import contextmanager, nullcontext
 import gc
 from dataclasses import replace
 import json
-from types import MethodType, ModuleType
 import weakref
 import copy
 import hashlib
-import marshal
 import os
 from pathlib import Path
 import sys
 from time import monotonic_ns
 from uuid import uuid4
 
+# Keep historical facade imports available to integrations and diagnostics.
+from .compiler_bank import configuration as configuration, executable as executable, state as state
+from .fingerprint import (
+    binding_digest as binding_digest,
+    Semantic as Semantic,
+    comparable as comparable,
+    callable_code as callable_code,
+)
+from .markers import KernelLaunch as KernelLaunch
+from .native import native_binding as native_binding, native_locations as native_locations
+from .compiler import verify_slots as verify_slots
+from ..core.binding import stage_modules as stage_modules
+from .compiler_lifecycle import CompilerLifecycle
+from .patching import MarkerInjector, activate_bindings, stage_bindings, slot_digest, binding_code
+from .targets import TargetResolver, resolve_symbol
+from .quirks import (
+    VLLM_ENV_KEYS,
+    sample_tensor_bytes as _sample_tensor_bytes,
+    is_decode_only as _decode_only,
+    first_input_norm as first_input_norm,
+    edited_fused_norm as edited_fused_norm,
+    find_text_attention,
+)
 from .numeric import numeric, speculation, spec_totals, with_spec
-from .compiler_bank import CompilerSnapshotBank, configuration, executable, state
-from .fingerprint import binding_digest, Semantic, comparable, callable_code
-from .markers import ROUTES, CaptureDescriptors, KernelLaunch, compiled_touch, validate_storage
-from .native import NativeArtifactVerifier, native_binding, resolve_symbol, native_locations
-from .compiler import ScopedVllmBackendObserver, verify_slots
+from .compiler_bank import CompilerSnapshotBank
+from .markers import ROUTES, CaptureDescriptors, compiled_touch, validate_storage
+from .native import NativeArtifactVerifier
+from .compiler import ScopedVllmBackendObserver
 from .worker import SerialAdapter, Worker
 from .runtime import SleepExtension, VllmRuntimeController, rss_anatomy, allow_nz2
-from ..core.binding import build_slot, stage_modules
+from ..core.binding import build_slot
 from ..core.graph_bank import descriptor_key, graph_identity_map, reset_graph, reclaim_memory
 from ..core.types import (
     to_wire,
     AdapterCapabilities,
-    CompiledOpBypassError,
+    CompiledOpBypassError as CompiledOpBypassError,
     ConsistencyError,
     LogicalState,
     MemorySnapshot,
@@ -47,8 +67,8 @@ from .hooks import HookStack, observe, assert_post_tx_clean, compiler_cleanlines
 from .runtime import TurboCaMemGenerationHook as TurboCaMemGenerationHook
 from .compiler import (
     NativeCompilerCacheHook,
-    validate_w8a8_fusions,
-    CompilerInvalidationError,
+    validate_w8a8_fusions as validate_w8a8_fusions,
+    CompilerInvalidationError as CompilerInvalidationError,
     _compilation_mode,
     _restore_attributes,
     _MISSING,
@@ -95,10 +115,11 @@ def hsb_memory(devices=None, *, npu=None):
     return dict(device=str(visible[index]), pid=os.getpid(), **to_wire(snap))
 
 
-def slot_digest(slots):
-    """Hash the installed code objects independently of the requested manifest and graph map."""
-    return digest(
-        {key: hashlib.sha256(marshal.dumps(fn.__code__)).hexdigest() for key, fn in slots.items()}
+def marker_injector(model, draft, binder, patches, *, compiled, clean, stats=None):
+    """Resolve facade hooks at each capture, including in the shadow interpreter."""
+    return MarkerInjector(
+        TargetResolver(model, draft, resolve_symbol, first_input_norm),
+        binder, compiled, clean, patches, compiled_touch, edited_fused_norm, stats,
     )
 
 
@@ -130,48 +151,6 @@ class _Sampler:
     def __call__(self, *args, **kw):
         self.worker.stats.infer_call_counts["policy"] += 1
         return self.original(*args, **kw)
-
-
-def _sample_tensor_bytes(raw, torch, limit=65536):
-    """Sample up to `limit` raw storage bytes without triggering ACLNN format casts on NZ/C0_16."""
-    dev = getattr(raw, "device", None)
-    dev_type = getattr(dev, "type", None)
-    if dev_type == "npu":
-        try:
-            import acl
-            import ctypes
-        except ImportError:
-            acl = None
-        if acl is not None:
-            st = raw.untyped_storage()
-            nbytes = int(st.nbytes())
-            offset = min(int(raw.storage_offset()) * int(raw.element_size()), nbytes)
-            n = min(nbytes - offset, limit)
-            if n <= 0:
-                if raw.numel() > 0:
-                    raise RuntimeError("empty NPU storage for non-empty parameter")
-                return b""
-            ptr = int(st.data_ptr())
-            if ptr == 0:
-                raise RuntimeError("null NPU storage pointer for non-empty parameter")
-            buf = (ctypes.c_ubyte * n)()
-            ret = acl.rt.memcpy(ctypes.addressof(buf), n, ptr + offset, n, 2)
-            if ret != 0:
-                raise RuntimeError(f"acl.rt.memcpy D2H weight sample failed: rc={ret}")
-            return bytes(buf)
-    elif dev_type == "cpu":
-        st = raw.untyped_storage()
-        nbytes = int(st.nbytes())
-        offset = min(int(raw.storage_offset()) * int(raw.element_size()), nbytes)
-        n = min(nbytes - offset, limit)
-        return bytes(st[offset : offset + n]) if n > 0 else b""
-    # Keep rank >= 2 before .to("cpu") so CANN aclnnNpuFormatCast(NZ->ND) preserves Nz-dim == ND-dim + 2.
-    sample = (
-        raw.reshape(-1)[:limit].to("cpu").contiguous()
-        if len(raw.shape) <= 1
-        else raw.to("cpu").reshape(-1)[:limit].contiguous()
-    )
-    return sample.view(torch.uint8).numpy().tobytes()
 
 
 def _sample_weights(model, torch):
@@ -234,30 +213,6 @@ def _capture_pool(platform, backend, pool):
         for owner, attr in _pool_attributes(platform, backend):
             stack.patch(owner, attr, pool)
         yield
-
-
-def _decode_only():
-    try:
-        from vllm.forward_context import get_forward_context
-
-        metadata = get_forward_context().attn_metadata
-    except (ImportError, AssertionError, AttributeError, RuntimeError):
-        return True  # Unknown mode cannot excuse an eager fallback.
-
-    def decode(meta):
-        if isinstance(meta, (tuple, list)):
-            return all(map(decode, meta))
-        if (
-            isinstance(meta, dict)
-            and not {"num_prefills", "num_prefill_tokens", "is_prefill", "decode_only"} & meta.keys()
-        ):
-            return all(map(decode, meta.values()))
-        get = meta.get if isinstance(meta, dict) else lambda k: getattr(meta, k, None)
-        if get("decode_only") is False:
-            return False
-        return not any(get(k) for k in ("num_prefills", "num_prefill_tokens", "is_prefill"))
-
-    return decode(metadata)
 
 
 @contextmanager
@@ -471,29 +426,6 @@ def excluded_window(probe):
     return tuple(group)
 
 
-def edited_fused_norm(patches):
-    import ast
-    def calls(src):
-        return [ast.dump(node) for node in ast.walk(ast.parse(src))
-                if isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute)
-                and node.func.attr=="npu_add_rms_norm"]
-    return any(calls(m.original_source)!=calls(m.new_source) for m in patches)
-
-
-def first_input_norm(group, layer=0):
-    """Select the same text decoder site for live capture, shadow and diagnostics."""
-    matches = [
-        (path, module)
-        for path, module in group
-        if ("." + path).endswith(f".layers.{layer}.input_layernorm")
-        and not any(part.startswith(("vision","visual","mtp","draft","speculat","multi_token"))
-                    or part.endswith(("_mtp","_vision")) for part in path.lower().split("."))
-    ]
-    if len(matches) != 1:
-        raise ConsistencyError(f"no unique text decoder layer-{layer} input norm")
-    return matches[0]
-
-
 class VllmWorker(Worker):
     """One process per rank. Selective capture shares only untouched descriptors and metadata."""
 
@@ -645,12 +577,7 @@ class VllmWorker(Worker):
         self.boot_map = {} if eager else graph_identity_map(manager.graphs.items())
 
     def attention(self):
-        return next(
-            m
-            for path, m in self.model.named_modules()
-            if path.endswith(".self_attn")
-            and not set(path.split(".")) & {"vision", "visual", "vision_model"}
-        )
+        return find_text_attention(self.model)
 
     def reclaim(self):
         import torch
@@ -731,14 +658,7 @@ class VllmWorker(Worker):
             ),
             "vllm_envs_restored": tuple(
                 (os.getenv(key), field(envs, key))
-                for key in (
-                    "VLLM_CACHE_ROOT",
-                    "VLLM_USE_AOT_COMPILE",
-                    "VLLM_DISABLE_COMPILE_CACHE",
-                    "VLLM_USE_MEGA_AOT_ARTIFACT",
-                    "ASCEND_CACHE_PATH",
-                    "TORCHINDUCTOR_CACHE_DIR",
-                )
+                for key in VLLM_ENV_KEYS
             ),
         }
 
@@ -880,22 +800,7 @@ class VllmWorker(Worker):
             )
         if self._active_tx_id and self.activated:
             if self._paired_graph():
-                if self.trial_hooks is None:
-                    if self.recompiled:
-                        self.hook.assert_no_aot_bypass()
-                    if self.snapshot_restore and self.hook._counts() != self.restore_counts:
-                        raise CompiledOpBypassError("Dynamo activity during snapshot restore")
-                    if self.snapshot_restore and self.hook._loaded() != self.restore_loads:
-                        raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
-                elif self.recompiled or self.snapshot_restore:
-                    # Open trials have no resident loader hooks. Still check real counters
-                    # where available, and always validate the pinned callable below.
-                    self.hook.check_trial_loads(self.restore_loads if self.snapshot_restore else self.hook.aot_loaded_before)
-                snap, modules = self.snapshots.validate(
-                    self, self.bank, self._bank_code(self.bank, self.slots)
-                )
-                if executable(state(modules)) != snap.artifact_sha256:
-                    raise ConsistencyError("post-probe compiler drift")
+                CompilerLifecycle(self).validate_post_probe()
             if self.plan.deleted_members:
                 absent = []
                 for patch in self.intent.modules:
@@ -1126,150 +1031,36 @@ class VllmWorker(Worker):
             self.bucket_markers = self.capturing_slots = None
             self.native_verifier.buffers.clear()
 
+    def _draft_model(self):
+        return getattr(getattr(self.runner, "speculator", None), "model", None)
+
+    def _targets(self):
+        return TargetResolver(self.model, self._draft_model(), resolve_symbol, first_input_norm)
+
+    def _markers(self):
+        return marker_injector(
+            self.model, self._draft_model(), self.binder,
+            getattr(getattr(self, "intent", None), "modules", ()),
+            compiled=self.plan.requires_compiler_invalidation,
+            clean=self.clean, stats=getattr(self, "stats", None),
+        )
+
     def patch_target(self, stack, sizes):
         targets = getattr(self.plan, "executable_targets", self.plan.affected_symbols)
         native = {m.ref.target_symbol for m in self.native_meta}
-        for slot, symbol in enumerate(targets):
-            if symbol not in native:
-                self._patch_one(stack, symbol, slot)
+        self._markers().patch_target(stack, targets, native)
 
     def _operator_groups(self, owner):
-        draft = getattr(getattr(self.runner, "speculator", None), "model", None)
-        groups = []
-        for model in (self.model, draft):
-            if model is None:
-                continue
-            named = getattr(model, "named_modules", None)
-            rows = named() if callable(named) else (("", m) for m in model.modules())
-            instances = [(p, m) for p, m in rows if isinstance(m, owner)]
-            if instances:
-                groups.append(instances)
-        return groups
+        return self._targets().operator_groups(owner)
 
     def _draft_slots(self, targets):
-        # The low 16 slots identify targets. The second lane proves that a
-        # shared class also ran in the draft, independently of the main model.
-        if not targets or getattr(getattr(self.runner, "speculator", None), "model", None) is None:
-            return {}
-        native = {m.ref.target_symbol for m in self.native_meta}
-        slots = {}
-        for i, symbol in enumerate(targets):
-            if symbol in native:
-                continue
-            owner, key = resolve_symbol(symbol)
-            if (
-                isinstance(owner, type)
-                and not isinstance(vars(owner)[key], (staticmethod, classmethod))
-                and len(self._operator_groups(owner)) == 2
-            ):
-                slots[16 + i] = "draft:" + symbol
-        return slots
+        return self._targets().draft_slots(targets, {m.ref.target_symbol for m in self.native_meta})
 
     def _patch_one(self, stack, symbol, slot):
-        owner, key = resolve_symbol(symbol)
-        raw = vars(owner)[key]
-        descriptor = type(raw) if isinstance(raw, (staticmethod, classmethod)) else None
-        fn = raw.__func__ if descriptor else raw
-        groups = []
-        if isinstance(owner, type) and not descriptor:
-            groups = self._operator_groups(owner)
-            if not groups:
-                raise ConsistencyError("missing live operator")
-        instances = [row for group in groups for row in group]
-        if not callable(fn) and not hasattr(fn, "__getitem__"):
-            raise ConsistencyError("non-callable target")
-
-        input_norm = key == "forward_oot" and getattr(owner, "__name__", "") in (
-            "AscendRMSNorm", "AscendGemmaRMSNorm"
-        )
-
-        if input_norm:
-            import inspect
-            sig=inspect.signature(fn)
-            params=list(sig.parameters)
-            residual_arg=sig.parameters.get("residual")
-            if not params or params[0]!="self" or any(p.kind in (p.VAR_KEYWORD,p.VAR_POSITIONAL)
-                                                     for p in sig.parameters.values()):
-                raise ConsistencyError("ambiguous norm signature")
-            fused=edited_fused_norm(getattr(getattr(self,"intent",None),"modules",()))
-            if fused and residual_arg is None:
-                raise ConsistencyError("missing fused norm residual")
-            position=params.index("residual") if residual_arg else -1
-            default=residual_arg.default if residual_arg else None
-            compiling=getattr(getattr(sys.modules.get("torch"),"compiler",None),"is_compiling",lambda:False)
-
-        def representative(group):
-            if input_norm:
-                return first_input_norm(group,int(fused))[1]
-            return next(
-                (m for p, m in group if p == "model.norm" or p.endswith(".model.norm")),
-                group[0][1],
-            )
-
-        selected = representative(groups[0]) if groups else None
-        draft = representative(groups[1]) if len(groups) == 2 else None
-        if draft is not None and draft is selected:
-            raise ConsistencyError("ambiguous shared draft operator")
-        compiled = self.plan.requires_compiler_invalidation
-        if compiled and self.clean:
-            return
-        mark_op = compiled_touch() if compiled else None
-
-        def mark(index=slot):
-            if mark_op is not None:
-                mark_op(index)
-            else:
-                if not self.clean and index in ROUTES:
-                    ROUTES[index].add_(1)
-                if self.stats.capturing():
-                    self.stats.capture_call_counts[symbol if index == slot else "draft:" + symbol] += 1
-
-        def marked(*args, **kwargs):
-            if input_norm:
-                # Dynamo needs the marker before the norm. Eager failures must
-                # never accrue execution credit, including binding failures.
-                tracing=compiling()
-                if tracing:
-                    instance=args[0] if args else kwargs["self"]
-                    residual=args[position] if 0<=position<len(args) else kwargs.get("residual",default)
-                else:
-                    bound=sig.bind(*args,**kwargs)
-                    bound.apply_defaults()
-                    instance=bound.arguments["self"]
-                    residual=bound.arguments.get("residual")
-                    out=fn(*args,**kwargs)
-                if (residual is not None)==fused:
-                    if instance is selected:
-                        mark()
-                    elif draft is not None and instance is draft:
-                        mark(16+slot)
-                return fn(*args,**kwargs) if tracing else out
-            out = fn(*args, **kwargs)
-            if selected is None or args[0] is selected:
-                mark()
-            elif draft is not None and args[0] is draft:
-                mark(16 + slot)
-            return out
-
-        wrapper = marked
-        if type(fn).__name__ in ("JITFunction", "Autotuner", "Heuristics"):
-            wrapper = KernelLaunch(fn, mark, compiled)
-        stack.patch(owner, key, descriptor(wrapper) if descriptor else wrapper)
-        for mod, alias, _ in (getattr(self.binder, "previous", None) or ([],))[0]:
-            if isinstance(mod, ModuleType) and vars(mod).get(alias) is fn:
-                stack.patch(mod, alias, wrapper)
-        for _, inst in instances:
-            if getattr(getattr(inst, "_forward_method", None), "__func__", None) is fn:
-                stack.patch(inst, "_forward_method", MethodType(wrapper, inst))
+        self._markers().patch_one(stack, symbol, slot)
 
     def _binding_code(self, symbols, slots):
-        codes = []
-        for symbol in symbols:
-            owner, key = resolve_symbol(symbol)
-            fn = vars(owner).get(key)
-            code = callable_code(fn)
-            codes.append((symbol, Semantic()(code if code else fn)))
-        return digest([slot_digest(slots), codes])
+        return binding_code(symbols, slots, resolve_symbol)
 
     def fingerprint(self):
         return digest([self._binding_code(self.plan.affected_symbols, self.slots), [m.ref.sha256 for m in self.native_meta]])
@@ -1318,12 +1109,7 @@ class VllmWorker(Worker):
         self.recompiled = False
         self.runtime_before = None
         self.snapshot_restore = False
-        if self._paired_graph():
-            self.snapshots.reserve(self.target)
-            if self.plan.rollback and self.target == self.banks.baseline and self.strategy != "reuse":
-                raise CompilerInvalidationError("resident Base missing")
-            if self.strategy == "reuse" and not self.banks.committed_banks[self.target].compiler_snapshot:
-                raise CompilerInvalidationError("missing committed compiler snapshot")
+        CompilerLifecycle(self).reserve()
         if self.intent.launch_updates or self.intent.env_updates:
             if self.runtime is None:
                 self.runtime = VllmRuntimeController(self.raw_worker, defer_dispatch=True)
@@ -1366,292 +1152,39 @@ class VllmWorker(Worker):
             )
         if self.plan.recapture_clean_graph and self.baseline_mode != "adopt_stock":
             raise ConsistencyError("clean graphs cannot be externally marked", server_untouched=True)
-        checks = [] if self.plan.requires_compiler_invalidation else None
-
-        def prepare_bindings(staged):
-            if checks:
-                # Saving old methods in the undo journal would itself perturb getrefcount.
-                self._deferred = (checks, staged)
-            else:
-                self.binder.prepare(self._active_tx_id, staged)
-
-        if self.native_meta and not self.plan.rollback:
-            for meta in self.native_meta:
-                native_locations(self, meta, deferred_checks=checks)
-        self.next_slots = self.slots.copy()
-        if self.manifest["kind"] == "rollback":
-            self.next_slots = self._parent_slots()
-        else:
-            self.next_slots.update({k: build_slot(source) for k, source in self.intent.slots.items()})
-        if (
-            self.plan.rollback
-            and (self.intent.modules or self.intent.parent_native_artifacts)
-            and self.intent.base_version not in self.binder.journals
-        ):
-            raise ConsistencyError(
-                "missing binding journal", needs_cold_restart=True, server_untouched=True
-            )
-        if self.plan.rollback and self.intent.base_version in self.binder.journals:
-            staged = [
-                self.binder.inverse(
-                    self.intent.base_version,
-                    None if self.plan.recapture_decode_graph else self.stats,
-                    deferred_checks=checks,
-                )
-            ]
-            prepare_bindings(staged)
-            return
-        staged = stage_modules(self.intent.modules, instances=self.binding_instances(),
-            deferred_checks=checks, rebind_module_aliases=True,
-            deletions=self.plan.deleted_members if self.plan.rollback else (),
-            counters=None if self.plan.recapture_decode_graph else self.stats)
-        if isinstance(self.hook, NativeCompilerCacheHook) and self.plan.requires_compiler_invalidation:
-            self.binding_digest = binding_digest(staged)
-        prepare_bindings(staged)
+        stage_bindings(self)
 
     def _parent_slots(self):
         return {k: build_slot(v) for k, v in self.manifest["restore"].get("slots", {}).items()}
 
     def _activate_bindings(self):
-        if getattr(self, "_deferred", None) is not None:
-            checks, staged = self._deferred
-            for recheck in checks:
-                if self.strategy == "reuse":
-                    # Resident snapshots and Dynamo retain the previous function.
-                    # Verify the complete alias and bound-method inventory without reset.
-                    recheck(inventory_only=True)
-                else:
-                    recheck()
-            self.binder.prepare(self._active_tx_id, staged)
-            self._deferred = None
-        if getattr(self, "native_meta", ()) and not self.plan.rollback:
-            items = [native_binding(self, m) for m in self.native_meta]
-            occupied = {(id(o), k) for o, k, _ in self.binder.previous[0]}
-            for item in items:
-                for o, k, _ in item.changes:
-                    if (id(o), k) in occupied:
-                        raise ConsistencyError("conflicting native binding")
-                    occupied.add((id(o), k))
-            self.binder.staged.extend(items)
-            for item in items:
-                self.binder.previous[0].extend((o, k, vars(o)[k]) for o, k, _ in item.changes)
-                self.binder.previous[1].extend(item.instances)
-                self.binder.previous[2].extend((inst, inst._forward_method) for inst, _ in item.instances)
-        self.binder.activate(self._active_tx_id)
+        activate_bindings(self)
 
     def _compiler_identity(self):
-        modules = [
-            Semantic()(compile(m.new_source, "<candidate>", "exec", dont_inherit=True))
-            for m in self.intent.modules
-        ]
-        slots = {
-            k: Semantic()(compile(v, "<slot>", "exec", dont_inherit=True))
-            for k, v in self.manifest["slots"].items()
-        }
-        return digest(
-            [
-                modules,
-                self.binding_digest,
-                slots,
-                [m.ref.sha256 for m in self.native_meta],
-                self.plan.executable_targets,
-            ]
-        )
+        return CompilerLifecycle(self).identity()
 
     def _compiler_base(self):
-        hook = self.hook
-        hook.capacity = self.banks.max_banks
-        hook.cache_context = [configuration(self), self.plan.executable_targets]
-        hook.rank_key = (self.identity.rank, self.identity.tp_rank, self.identity.dp_rank)
-        current = self.bank.compiler_snapshot
-        if current is not None:
-            _, modules = self.snapshots.validate(self, self.bank, self._bank_code(self.bank, self.slots))
-            if executable(state(modules)) != current.artifact_sha256:
-                raise ConsistencyError("serving compiler state drift")
-        if current is None or (
-            self.plan.requires_compiler_invalidation and not comparable(current.regions, current.regions)
-        ):
-            before = hook.fingerprint_regions()
-            if (
-                self.plan.requires_compiler_invalidation
-                and isinstance(hook.observe, ScopedVllmBackendObserver)
-                and not comparable(before, before)
-            ):
-                if self.sealed:
-                    raise ConsistencyError("shadow requires prior Base FX calibration")
-                # Sample only under the transaction fence, with the original bindings.
-                hook.invalidate_regions([digest(before)], (), clean=True)
-                try:
-                    before = hook.fingerprint_regions()
-                    matches = hook.observe.matches.copy()
-                    self.base_times = (hook.invalidate_ms, hook.recompile_ms)
-                    if not comparable(before, before):
-                        raise CompiledOpBypassError("missing Base FX reference")
-                finally:
-                    hook.restore()
-                hook.observe.restore(before.copy(), matches)
-            if current is None:
-                self.bank.binding_symbols = self.plan.affected_symbols
-            self.snapshots.save(
-                self,
-                self.bank,
-                self._bank_code(self.bank, self.slots),
-                current.parent_version if current else "",
-                before,
-            )
+        CompilerLifecycle(self).ensure_base_calibrated()
 
     def build(self):
-        if isinstance(self, VllmWorker) and self._paired_graph():
-            self._compiler_base()
-            if self.strategy == "reuse":
-                bank = self.banks.committed_banks[self.target]
-                if not self.plan.rollback and bank.candidate_key != self._compiler_identity():
-                    raise ConsistencyError("compiler binding mismatch")
-                if self.plan.requires_compiler_invalidation:
-                    self._activate_bindings()
-                code = self._bank_code(bank, self.next_slots)
-                snap, _ = self.snapshots.validate(self, bank, code)
-                if not self.plan.requires_compiler_invalidation:
-                    # Opaque/L3 edits share the already active executable.
-                    if snap.artifact_sha256 != self.bank.compiler_snapshot.artifact_sha256:
-                        raise ConsistencyError("graph-only reuse changed compiler state")
-                else:
-                    self.snapshot_restore = True
-                    self.compiler = self.snapshots.restore(self, bank, code)
-                    if self.runtime_before is not None and not strict_rpc_ok(
-                        self.runtime.reconfigure(self.runtime_expected, self.manifest["kind"])
-                    ):
-                        raise ConsistencyError("runtime update failed")
-                    return
-        if getattr(self, "_deferred", None) is None:
+        restored = CompilerLifecycle(self).try_restore_snapshot()
+        if not restored and getattr(self, "_deferred", None) is None:
             VllmWorker._activate_bindings(self)
         if self.runtime_before is not None:
             if not strict_rpc_ok(self.runtime.reconfigure(self.runtime_expected, self.manifest["kind"])):
                 raise ConsistencyError("runtime update failed")
-        VllmWorker.materialize_graph(self)
+        if not restored:
+            VllmWorker.materialize_graph(self)
 
     def materialize_graph(self):
-        with HookStack() as stack:
-
-            def after_reset():
-                if getattr(self, "_deferred", None) is not None:
-                    self._activate_bindings()
-                if (
-                    isinstance(self, VllmWorker)
-                    and self.buckets
-                    and self.plan.affected_symbols
-                    and not self.clean
-                ):
-                    if self._paired_graph():
-                        self._capture_code = self._binding_code(self.plan.affected_symbols, self.next_slots)
-                    self.patch_target(stack, self.buckets)
-
-            if isinstance(self, VllmWorker) and self._paired_graph() and not self.clean:
-                # Compute after binding and before capture-only marker wrappers.
-                self._capture_code = None
-            if self.plan.requires_compiler_invalidation:
-                before = (
-                    self.hook.fingerprint_regions()
-                    if not getattr(self, "clean", False)
-                    else self.before_regions
-                )
-                self.before_regions = before
-                self.recompiled = True
-                self.hook.invalidate_regions(
-                    [self._compiler_identity()]
-                    if isinstance(self, VllmWorker) and isinstance(self.hook, NativeCompilerCacheHook)
-                    else [self.target, *[m.new_source for m in self.intent.modules]],
-                    self.plan.affected_symbols,
-                    **(
-                        {
-                            "clean": getattr(self, "clean", False),
-                            "after_reset": after_reset,
-                            "sealed": self.sealed[int(self.clean)]
-                            if getattr(self, "sealed", ())
-                            else None,
-                        }
-                        if isinstance(self.hook, NativeCompilerCacheHook)
-                        else ({"after_reset": after_reset} if isinstance(self, VllmWorker) else {})
-                    ),
-                )
-                if isinstance(self, VllmWorker) and not self.clean and isinstance(self.hook, NativeCompilerCacheHook):
-                    self.hook.invalidate_ms += self.base_times[0]
-                    self.hook.recompile_ms += self.base_times[1]
-                if getattr(self, "_deferred", None) is not None:
-                    raise ConsistencyError("compiler skipped post-reset reference checks")
-            if self.buckets:
-                self.capture_profile_ms = {}
-                self.banks.begin(self._active_tx_id, self.target, replace_prewarm=getattr(self,"replace_prewarm",False))
-                self._capture(
-                    self._active_tx_id,
-                    self.target,
-                    self.buckets,
-                    self.next_slots,
-                    self.bank.manager,
-                    self.bank.params,
-                )
-            if self.plan.requires_compiler_invalidation:
-                if hasattr(self.hook, "assert_no_aot_bypass"):
-                    self.hook.assert_no_aot_bypass()
-                ok, self.compiler = self.hook.verify_recompiled(before)
-                from ..core.witness import valid_aot
-
-                if (
-                    not valid_aot(self.compiler)
-                    if hasattr(self.compiler, "compiler_source")
-                    else self.compiler.aot_artifacts_loaded_delta != 0
-                ):
-                    raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
-                if not ok:
-                    raise CompiledOpBypassError("invalid recompile")
-                if (
-                    any("AscendRMSNorm" in name for name in self.plan.affected_symbols)
-                    and "w8a8" in str(self.cfg.model_config.model).lower()
-                ):
-                    validate_w8a8_fusions(self.compiler.fx_fusion_pass_matches)
-
-            if self.buckets:
-                bank = self.banks.staged_banks[self._active_tx_id]
-                bank.captured_digest = slot_digest(self.next_slots)
-                if isinstance(self, VllmWorker) and self._paired_graph():
-                    bank.binding_symbols = self.plan.affected_symbols
-                    bank.candidate_key = self._compiler_identity()
-                    code = digest([bank.candidate_key, self._capture_code]) if self._capture_code else self._bank_code(bank, self.next_slots)
-                    if not self.plan.requires_compiler_invalidation:
-                        self.snapshots.save(
-                            self, bank, code, self.intent.base_version
-                        )
-                        if (
-                            bank.compiler_snapshot.artifact_sha256
-                            != self.bank.compiler_snapshot.artifact_sha256
-                        ):
-                            raise ConsistencyError("graph-only capture changed compiler state")
-                        return
-                    if isinstance(self.hook.observe, ScopedVllmBackendObserver):
-                        required = (
-                            set()
-                            if self.clean
-                            else {
-                                i
-                                for i, t in enumerate(self.plan.executable_targets)
-                                if t not in {m.ref.target_symbol for m in self.native_meta}
-                            }
-                        )
-                        if not self.clean:
-                            required.update(self._draft_slots(self.plan.executable_targets))
-                        verify_slots(self.compiler.marker_slots, required)
-                    self.snapshots.save(self, bank, code, self.intent.base_version)
-                    self.compiler = replace(
-                        self.compiler, executable_sha256=bank.compiler_snapshot.artifact_sha256
-                    )
+        CompilerLifecycle(self).materialize()
 
     def recapture_clean(self):
         self.strip()
         self.drain()
         self.bank = self.old[2]
         self._select()
-        if self.recompiled:
-            self.hook.restore()
+        CompilerLifecycle(self).undo_recompile()
         self.banks.abort(self._active_tx_id)
         self.clean = True
         self.materialize_graph()
@@ -1686,12 +1219,7 @@ class VllmWorker(Worker):
         ):
             raise RecoveryRequired("runtime restoration failed")
         self.slots = self.saved_slots
-        if self.snapshot_restore:
-            self.snapshots.restore(self, self.bank, self._bank_code(self.bank, self.slots))
-        if self.recompiled:
-            self.hook.restore()
-        if isinstance(self.hook, NativeCompilerCacheHook):
-            self.hook.epoch = self._saved_epoch
+        CompilerLifecycle(self).restore()
         self.runner.sampler = self.saved_sampler
         if self.plan.recapture_decode_graph:
             self._select()
@@ -1708,20 +1236,11 @@ class VllmWorker(Worker):
 
     def finish(self, commit):
         if getattr(self, "_deferred", None) is not None:
-            self.binder.rollback_of = None
+            self.binder.clear_rollback_marker()
         self._deferred = None
         self.saved_slots = self.next_slots = None
-        if commit and isinstance(self.hook, NativeCompilerCacheHook):
-            if self.recompiled:
-                self.hook.commit(self.target, self.intent.base_version if self.plan.rollback else None)
-            if self.target == "Base":
-                self.hook._versions.clear()
-                self.hook.restore_boot_policy()
-            elif isinstance(self, VllmWorker) and (self.recompiled or self.snapshot_restore):
-                self.hook._versions = [k for k, b in self.banks.committed_banks.items()
-                    if k != self.banks.baseline and b.compiler_snapshot and b.state.value != "prewarmed"]
-                if self.snapshot_restore:
-                    self.hook._disabled_aot.update(self.hook._boot_aot_allow)
+        if commit:
+            CompilerLifecycle(self).commit()
         if commit and self.runtime_before is not None:
             if self.plan.rollback:
                 self.runtime_history.pop(self.intent.base_version)
@@ -1729,12 +1248,7 @@ class VllmWorker(Worker):
                 self.runtime_history[self.target] = self._runtime_values(self.runtime_before)
         self.saved_sampler = None
         self.snapshot_restore = False
-        if isinstance(self.hook, NativeCompilerCacheHook) and isinstance(
-            self.hook.observe, ScopedVllmBackendObserver
-        ):
-            self.hook.observe.nodes = {}
-        if getattr(self, "compiler", None) and getattr(self.compiler, "region_nodes", None):
-            self.compiler = replace(self.compiler, region_nodes={})
+        CompilerLifecycle(self).release_observations()
 
 
 class HybridRsiVllmExtension(SleepExtension):

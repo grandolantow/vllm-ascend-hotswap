@@ -216,7 +216,7 @@ class Worker:
                 # preceding initializer or slot builder in the same vote.
                 if len(intent.modules) > 1 or has_slots:
                     exc.server_untouched = False
-                if self.binder._active_tx_id == env.tx_id:
+                if self.binder.active_tx_id == env.tx_id:
                     self.binder.finish(env.tx_id, False)
                 self.old = self.target = self._active_tx_id = None
                 raise
@@ -455,7 +455,7 @@ class Worker:
                 raise RecoveryRequired("invalid prewarm promotion")
             if hasattr(self, "strip"):
                 self.strip()
-            if self.binder._active_tx_id:
+            if self.binder.active_tx_id:
                 self.binder.finish(env.tx_id, commit, self.target)
             if not commit:
                 self.logical, self.identity, self.bank, self.compiler = self.old

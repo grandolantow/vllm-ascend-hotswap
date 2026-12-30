@@ -16,6 +16,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from ..core.types import ConsistencyError, NativeArtifactRef
+from .targets import resolve_symbol as resolve_symbol
 from ..core.binding import StagedBindings, scan_references
 
 
@@ -312,17 +313,6 @@ class NativeArtifactVerifier:
             _NATIVE_IMPLEMENTATIONS[id(overload)] = (overload, meta.ref.target_symbol, sha)
             self.ops[sha] = op
         return self.ops[sha]
-
-
-def resolve_symbol(symbol):
-    parts = symbol.replace(":", ".").split(".")
-    for i in range(len(parts) - 1, 0, -1):
-        owner = sys.modules.get(".".join(parts[:i]))
-        if owner is not None:
-            for key in parts[i:-1]:
-                owner = vars(owner)[key]
-            return owner, parts[-1]
-    raise ConsistencyError("unknown target", server_untouched=True)
 
 
 def native_locations(worker, meta, *, deferred_checks=None):

@@ -65,7 +65,7 @@ def can_share_cross_process_ipc(weights):
 def capture_weight_descriptors(model, weight_epoch=0):
     import torch
     import torch_npu
-    from .vllm_ascend import _sample_tensor_bytes
+    from .quirks import sample_tensor_bytes as _sample_tensor_bytes
 
     if hasattr(torch, "npu") and callable(getattr(torch.npu, "synchronize", None)):
         try:

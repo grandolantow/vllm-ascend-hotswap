@@ -1,3 +1,11 @@
+from .quirks import (
+    _MISSING as _MISSING,
+    patch_vllm_envs as _patch_vllm_envs,
+    reset_targets,
+    WRAPPER_STATE_FIELDS,
+    VLLM_CACHE_ROOT,
+    compiler_overrides,
+)
 from .build_cache import BuildCache
 from .fingerprint import Semantic, comparable, region, cache_key
 from .hooks import HookStack
@@ -10,10 +18,8 @@ from ..core.types import (
 )
 from itertools import chain
 from contextlib import ExitStack
-from importlib import import_module
 from time import monotonic_ns
 from pathlib import Path
-from typing import Callable, Any
 import os
 import re
 from types import CodeType
@@ -291,37 +297,6 @@ class CompilerInvalidationError(ConsistencyError):
     """Native compilation could not be invalidated safely."""
 
 
-_MISSING = object()
-
-
-def _patch_vllm_envs(overrides: dict[str, tuple[str, Any]]) -> Callable[[], None]:
-    """vLLM may already have cached typed values via module __getattr__."""
-    cached = vars(import_module("vllm.envs"))
-    saved = [
-        (mapping, k, mapping.get(k, _MISSING)) for k in overrides for mapping in (os.environ, cached)
-    ]
-
-    def restore():
-        for mapping, key, value in saved:
-            if value is _MISSING:
-                mapping.pop(key, None)
-            else:
-                mapping[key] = value
-        for mapping, key, value in saved:
-            actual = mapping.get(key, _MISSING)
-            if actual != value if mapping is os.environ else actual is not value:
-                raise RecoveryRequired(f"leaked compiler setting {key}")
-
-    try:
-        for key, (text, typed) in overrides.items():
-            os.environ[key] = text
-            cached[key] = typed
-    except BaseException:
-        restore()
-        raise
-    return restore
-
-
 def _restore_attributes(owner, attrs):
     for name, value in attrs.items():
         if value is _MISSING:
@@ -340,7 +315,7 @@ class NativeCompilerCacheHook:
         self.opaque_ops = tuple(opaque_ops)
         self.runner, self.observe, self.ops = runner, observe, lowered_ops
         self.config = runner.vllm_config.compilation_config
-        root = self.config.cache_dir or os.getenv("VLLM_CACHE_ROOT") or tempfile.gettempdir()
+        root = self.config.cache_dir or os.getenv(VLLM_CACHE_ROOT) or tempfile.gettempdir()
         self.root = Path(root).expanduser().resolve()
         if self.root == Path.cwd():
             self.root = Path(tempfile.gettempdir()) / "hybridrsi-compile"
@@ -376,46 +351,19 @@ class NativeCompilerCacheHook:
         self, affected_modules, affected_symbols, *, clean=False, after_reset=None, sealed=None
     ):
         import torch
-        from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper, reset_compile_wrapper
+        from vllm.compilation.wrapper import reset_compile_wrapper
         from vllm.config import set_current_vllm_config
 
         started = monotonic_ns()
         model = self.runner.get_model()
         self.mode = _compilation_mode(self.config.mode)
-        # Snapshot the recursive walk before reset can mutate the tree. Include
-        # the root even for custom walkers and reset shared wrappers only once.
-        walk = getattr(model, "modules", None)
-        children = walk() if callable(walk) else None
-        try:
-            iterator = iter(children)
-        except TypeError:  # A plain mock may expose a non-iterable modules() result.
-            iterator = iter(())
-        modules = {id(m): m for m in chain((model,), iterator)}.values()
         draft = getattr(getattr(self.runner, "speculator", None), "model", None)
-        if draft is not None and callable(getattr(type(draft), "modules", None)):
-            modules = {id(m): m for m in chain(modules, (draft,), draft.modules())}.values()
-        wrappers = [m for m in modules if isinstance(m, TorchCompileWithNoGuardsWrapper)]
-        targets = list(wrappers)
-        if not isinstance(model, TorchCompileWithNoGuardsWrapper) and hasattr(
-            model, "_allow_aot_compile"
-        ):
-            targets.append(model)
+        wrappers, targets = reset_targets(model, draft)
         if self.mode != "0" and not wrappers:
             raise CompilerInvalidationError(
                 f"mode={self.mode}: no TorchCompileWithNoGuardsWrapper found for invalidation"
             )
-        keys = (
-            "_compiled_callable",
-            "_compiled_bytecode",
-            "compiled_codes",
-            "compiled",
-            "first_compile",
-            "_allow_aot_compile",
-            "aot_compiled_fn",
-            "was_aot_compile_fn_loaded_from_disk",
-            "_aot_compilation_path",
-            "_aot_cache_dir",
-        )
+        keys = WRAPPER_STATE_FIELDS
         self.saved = [
             (
                 m,
@@ -441,14 +389,7 @@ class NativeCompilerCacheHook:
             cache_dir = str(self.build_cache.begin(key))
         local_dir = str(Path(cache_dir) / "private")
         inductor_dir = str(Path(local_dir) / "inductor")
-        overrides = {
-            "VLLM_DISABLE_COMPILE_CACHE": ("1", True),
-            "VLLM_USE_AOT_COMPILE": ("0", False),
-            "VLLM_USE_MEGA_AOT_ARTIFACT": ("0", False),
-            "VLLM_CACHE_ROOT": (cache_dir, cache_dir),
-            "ASCEND_CACHE_PATH": (local_dir, local_dir),
-            "TORCHINDUCTOR_CACHE_DIR": (inductor_dir, inductor_dir),
-        }
+        overrides = compiler_overrides(cache_dir, local_dir, inductor_dir)
         self._last_targets = targets
         self._undo = ExitStack()
         self._undo.callback(setattr, self, "epoch", self.epoch)
@@ -766,3 +707,13 @@ class NativeCompilerCacheHook:
                 self.restore_boot_policy()
         self._undo = ExitStack()
         self.saved = []
+
+    def complete_policy(self, version, *, resident_versions=None, restored=False):
+        """Reconcile AOT permissions only after the committed bank set is final."""
+        if version == "Base":
+            self._versions.clear()
+            self.restore_boot_policy()
+        elif resident_versions is not None:
+            self._versions = list(resident_versions)
+            if restored:
+                self._disabled_aot.update(self._boot_aot_allow)
