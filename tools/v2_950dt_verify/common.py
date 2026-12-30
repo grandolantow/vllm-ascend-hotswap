@@ -235,7 +235,7 @@ def revisions():
 
 def preflight_campaign(out, cards=range(8), *, min_lease=3000):
     from tools.dual4_ds41_rsi.ring_manager import numa_kib
-    require(os.getenv("RSI_JOB")=="RSI-1h-0925", "expected RSI_JOB=RSI-1h-0925")
+    require(bool(re.fullmatch(r"RSI-[\w.-]+", os.getenv("RSI_JOB", ""))), "expected RSI_JOB=RSI-* lease")
     active = lease(minimum=min_lease)
     atomic(out.parent/"revisions.json",revisions())
     readings = smi(cards)

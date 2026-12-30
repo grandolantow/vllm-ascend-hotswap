@@ -11,6 +11,7 @@ from threading import Event
 import time
 from urllib.request import Request, build_opener, ProxyHandler
 
+from vllm_ascend_hotswap.core.cold_verify import greedy_matches, top20_metrics
 from vllm_ascend_hotswap.core.types import digest
 from .common import EXTENSION, MARKER, SUITE, require
 
@@ -263,11 +264,23 @@ def http_probes(client, sizes):
         with client.open("/v1/completions",args) as response:
             choices=sorted(json.load(response)["choices"],key=lambda c:c["index"])
         ids=[c["token_ids"] for c in choices]
-        require(len(ids)==n and all(len(x)==count for x in ids),"missing golden rows")
+        require([c["index"] for c in choices] == list(range(n))
+                and all(len(x)==count for x in ids), "missing golden rows")
         p=dict(id=f"bs{n}",prompts=prompts,max_tokens=count,expected_digest=digest(ids))
         if n==16:
-            p["expected_top20"]=[[[[int(k.removeprefix("token_id:")),v] for k,v in row.items()]
-                                  for row in c["logprobs"]["top_logprobs"]] for c in choices]
+            # Completions exposes a map, not vLLM's explicit per-token rank.
+            # Stable sorting preserves the server's order within exact ties.
+            top = [
+                [
+                    [[int(k.removeprefix("token_id:")), v]
+                     for k, v in sorted(row.items(), key=lambda item: item[1], reverse=True)]
+                    for row in c["logprobs"]["top_logprobs"]
+                ]
+                for c in choices
+            ]
+            require(greedy_matches(ids, top), "golden tokens disagree with Top-20")
+            top20_metrics(top, top, strict=True)
+            p["expected_top20"] = top
         probes.append(p)
     return probes
 

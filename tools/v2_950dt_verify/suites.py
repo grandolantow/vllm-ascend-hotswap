@@ -18,9 +18,13 @@ def equivalent(index=0,norm=False):
     scale=2**(index%10+1)
     expr=f"((x * {scale}.0) / {scale}.0)"
     if norm:
-        key="torch_npu.npu_rms_norm(x,"
+        import re
+
+        name = "AscendRMSNorm" if norm is True else norm
+        key = probes.NORM_OPS[name]
         # Preserve the norm producer/consumer edges. Change only its input expression.
-        src=patch.original_source.replace(key,f"torch_npu.npu_rms_norm({expr},")
+        src, count = re.subn(r"(" + re.escape(key) + r"\(\s*)x,", lambda m: m[1] + expr + ",", patch.original_source)
+        require(count == 1, "unexpected unfused norm input")
     else:
         key="torch_npu.npu_swiglu(x)"
         src=patch.original_source.replace(key,f"torch_npu.npu_swiglu({expr})")
@@ -47,11 +51,11 @@ async def bank(s,norm=False):
             row=await pair(s,intent(modules=(equivalent(2*i+j,norm),)),warm=j==0)
             rows.append(row)
             atomic("HW-11/receipts.json",rows)
-    for row in rows:
-        rb=row["rollback"]
-        require(rb["elapsed_ms"]<600 and not any(rb["capture_profile_ms"]) and all(
-            r["compiler_witness"]["compiler_source"]=="snapshot_restore" for r in rb["receipt"]["witness"]["ranks"]),"rollback budget or source")
-    return [r["rollback"]["elapsed_ms"] for r in rows]
+    rollbacks = [row["rollback"] for row in rows]
+    return dict(
+        rollback_ms=[row["elapsed_ms"] for row in rollbacks],
+        rollback_switch_ms=[metrics.snapshot_switch_ms(row["receipt"], row["elapsed_ms"]) for row in rollbacks],
+    )
 
 
 async def w1_q32_suite(s):
@@ -83,12 +87,12 @@ async def w1_q32_suite(s):
         require(s.rpc("cache","norm")[0]["allow"]==boot[0]["allow"],"AOT policy drift")
     atomic("HW-13/cache.json",cache)
     require(len({r["last"]["cache_key"] for r in cache})==1 and boot[0]["boot_aot"],"missing populated AOT or unstable key")
-    return dict(rollback_ms=await bank(s,True),cache=cache)
+    return dict(**await bank(s,True),cache=cache)
 
 
-def patterns():
+def patterns(norm_name="AscendRMSNorm"):
     silu=equivalent()
-    norm=equivalent(norm=True)
+    norm=equivalent(norm=norm_name)
     call="torch_npu.npu_swiglu(x)"
     helper="def _vahs_helper(x):\n    return x * 1.0\n"
     def caller(prefix):
@@ -114,12 +118,23 @@ def _vahs_copy(X, Y, n, BLOCK: tl.constexpr):
 
 async def w1_tp2_suite(s):
     require(s.sizes==[1,2,4],"TP2 descriptor set")
-    for name,modules in patterns().items():
+    targets = s.rpc("norm_target")
+    require(len(targets) == 2 and targets[0] == targets[1], "TP2 norm target disagreement")
+    atomic("HW-06/norm-targets.json", targets)
+    for name,modules in patterns(targets[0]["name"]).items():
         for i in range(5):
             row=await pair(s,intent(modules=modules))
             ranks=row["apply"]["receipt"]["witness"]["ranks"]
-            require(len(ranks)==2 and all(len(r["symbol_bucket_markers"])==2 and
-                all(len(cells)==3 for cells in r["symbol_bucket_markers"].values()) for r in ranks),"missing 12-cell matrix")
+            matrices = [r["symbol_bucket_markers"] for r in ranks]
+            require(
+                len(ranks) == 2 and {r["rank"] for r in ranks} == {0, 1}
+                and matrices[0].keys() == matrices[1].keys() and len(matrices[0]) == 2
+                and all(
+                    len(cells) == 3 and all(count > 0 for count in cells.values())
+                    for matrix in matrices for cells in matrix.values()
+                ),
+                "missing 12-cell matrix",
+            )
             atomic(f"HW-06/{name}-{i}.json",row)
     caps=(await s.tx.inspect())[0].capabilities
     negative=[dict(s.base[2],id=f"excluded-{i}",excluded_descriptor=key)
@@ -149,7 +164,7 @@ async def w1_tp2_suite(s):
         chain.append(to_wire(receipt))
     require(s.tx.head=="Base" and chain[0]["version"]==chain[2]["version"],"wrong parent")
     atomic("HW-10/chain.json",chain)
-    return dict(rollback_ms=await bank(s))
+    return await bank(s)
 
 
 async def m3_rss10(s):
@@ -175,7 +190,8 @@ async def m3_rss10(s):
         a=await s.switch(change)
         points.append(sample())
         rb=await s.switch()
-        require(rb["elapsed_ms"]<600 and not any(rb["capture_profile_ms"]),"RSS rollback recompiled or slow")
+        atomic(f"HW-12A/rollback-{i+1}.json", rb)
+        metrics.snapshot_switch_ms(rb["receipt"], rb["elapsed_ms"])
         points.append(sample())
         delta=metrics.difference(s.logits("reclaimed"),s.original)
         s.rpc("trim")

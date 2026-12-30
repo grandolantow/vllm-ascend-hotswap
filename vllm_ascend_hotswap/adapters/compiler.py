@@ -198,19 +198,23 @@ def _boot_region(module, i):
             if isinstance(code, (CodeType, bytes)):
                 parts.append((name, digest(Semantic()(code))))
     path = getattr(module, "_aot_compilation_path", None)
+    has_aot = (
+        getattr(module, "was_aot_compile_fn_loaded_from_disk", False) is not False
+        or getattr(module, "aot_compiled_fn", None) is not None
+    )
     if isinstance(path, (str, os.PathLike)) and path:
         try:
             with Path(path).open("rb") as f:
+                has_aot = True  # Any failure after opening the artifact is fatal.
                 parts.append(("aot", hashlib.file_digest(f, "sha256").hexdigest()))
-        except IsADirectoryError:
-            pass  # A directory is not executable content. Base FX is sampled under the fence.
-        except OSError:
-            raise ConsistencyError("unreadable boot AOT")
-    return region(
-        "boot_aot" if path or getattr(module, "aot_compiled_fn", None) is not None else "boot_bytecode",
-        i,
-        digest(parts),
-    )
+        except (FileNotFoundError, IsADirectoryError) as exc:
+            # vLLM can reserve a destination without ever saving an artifact.
+            # Only an unused destination can fall back to fenced Base FX.
+            if has_aot:
+                raise ConsistencyError("unreadable boot AOT") from exc
+        except OSError as exc:
+            raise ConsistencyError("unreadable boot AOT") from exc
+    return region("boot_aot" if has_aot else "boot_bytecode", i, digest(parts))
 
 
 class ScopedVllmBackendObserver:

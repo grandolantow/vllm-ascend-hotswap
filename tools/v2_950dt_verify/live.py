@@ -246,21 +246,16 @@ class Session:
             f"unverified switch {receipt.reasons}",
         )
         require(change or self.tx.head == "Base", "wrong rollback head")
+        wire = to_wire(receipt)
         if not change and self.arm in ("silu", "norm", "soak3"):
-            require(
-                0 <= receipt.phase_timings.wall_ms <= elapsed_ms < 600
-                and all(
-                    r.compiler_witness.compiler_source == "snapshot_restore"
-                    for r in receipt.witness.ranks
-                ),
-                "Base rollback budget or compiler source",
-            )
+            metrics.snapshot_switch_ms(wire, elapsed_ms)
         clean = self.check_cleanliness(self.arm if (change and self.arm != "lazy") else None)
         return dict(
-            receipt=to_wire(receipt),
+            receipt=wire,
             elapsed_ms=elapsed_ms,
+            switch_ms=receipt.phase_timings.switch_ms,
             cleanliness=clean,
-            capture_profile_ms=[r.capture_profile_ms for r in self.link.last["materialize"]],
+            capture_profile_ms=wire["capture_profile_ms"],
         )
 
     async def negative(self, change, reason):

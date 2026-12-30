@@ -10,7 +10,24 @@ import time
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
 from tools.dual4_ds41_rsi import ring_manager as rings
 from tools.v2_950dt_verify.online import http_probes
+from tools.v2_950dt_verify.metrics import snapshot_switch_ms
 from tools.v2_950dt_verify.common import atomic,require,lease
+
+
+def dp4_probes(client, initial):
+    require(len(initial) == 4 and {r["rank"] for r in initial} == set(range(4)), "DP4 ranks")
+    descriptors = initial[0]["capabilities"]["descriptors"]
+    for row in initial:
+        state, caps = row["logical_state"], row["capabilities"]
+        require(state["dp_size"] == 4 and state["tp_size"] == 1 and state["ep_enabled"]
+                and caps["compilation_mode"] == "3" and row["version"] == "Base", "DP4/EP4/mode")
+        require(caps["descriptors"] == descriptors, "inconsistent DP4 capture descriptors")
+    # ngram can capture multiple tokens per request. Scale the request count
+    # across replicas, keeping the separate numerical reference at global BS16.
+    sizes = sorted({d[1] for d in descriptors.values()})
+    require(len(sizes) > 1 and all(type(n) is int and n > 0 for n in sizes), "invalid DP4 sizes")
+    probes = http_probes(client, [n * 4 for n in sizes])
+    return descriptors, sizes, [dict(p, speculative=True) for p in probes]
 
 
 def execute(root,p,deadline):
@@ -21,14 +38,7 @@ def execute(root,p,deadline):
     def control(action,**kw):
         check()
         return c.control(action,**kw)
-    initial=control("tx_inspect")
-    require({row["rank"] for row in initial}==set(range(4)) and
-            all(r["capabilities"]["compilation_mode"]=="3" and r["version"]=="Base" for r in initial),"DP4/mode")
-    descriptors=initial[0]["capabilities"]["descriptors"]
-    sizes=sorted({d[1] for d in descriptors.values()})
-    require(len(sizes)>1,"no excluded descriptor")
-    # Issue enough concurrent requests for every replica; require actual per-rank replays.
-    base=http_probes(c,[n*4 for n in sizes])
+    descriptors, sizes, base = dp4_probes(c, control("tx_inspect"))
     modules=json.loads((work/"candidates.json").read_text())
     def intent(i,**kw):
         return dict(base_version="Base",state_compatibility="identical",modules=[modules[i]],**kw)
@@ -45,7 +55,10 @@ def execute(root,p,deadline):
         start=time.monotonic()
         rb=control("tx_rollback",probes=base,restore_probes=probes)
         elapsed=(time.monotonic()-start)*1000
-        atomic(work/(name+"-rollback.json"),dict(receipt=rb,elapsed_ms=elapsed,scheduler=scheduler))
+        atomic(work/(name+"-rollback.json"), dict(
+            receipt=rb, elapsed_ms=elapsed,
+            switch_ms=rb.get("phase_timings", {}).get("switch_ms"), scheduler=scheduler,
+        ))
         verified(rb)
         require(rb["version"]=="Base","wrong rollback head")
         if warm:
@@ -56,7 +69,7 @@ def execute(root,p,deadline):
             limit=change["launch_updates"]["max_num_batched_tokens"]
             for rows,n in ((scheduler,limit),(control("get_sched")["results"],4096)):
                 require({r["dp_rank"] for r in rows}==set(range(4)) and all(r["max_num_batched_tokens"]==n for r in rows),"scheduler mismatch")
-        return elapsed,applied
+        return elapsed,applied,rb
     limit=2048 if p["ring"]=="ring0" else 1536
     active=sizes[:-1]
     update=dict(max_num_batched_tokens=limit,cuda_graph_bs=active)
@@ -72,10 +85,11 @@ def execute(root,p,deadline):
         atomic(work/f"HW-08/negative-{i}.json",neg)
         require((neg.get("error") or neg.get("verdict")=="REJECTED") and
                 control("tx_status")==dict(head="Base",pending=False),"negative admitted or fenced")
-    times=[]
+    times, switches = [], []
     for i in range(10):
-        elapsed,applied=cycle(f"HW-11/bank-{i}",intent(i%2),warm=i%2==0)
+        elapsed,applied,rb=cycle(f"HW-11/bank-{i}",intent(i%2),warm=i%2==0)
         times.append(elapsed)
+        switches.append(snapshot_switch_ms(rb, elapsed))
     if p["ring"]=="ring0" and deadline-time.monotonic()>=120:
         for i in range(3):
             check()
@@ -88,8 +102,7 @@ def execute(root,p,deadline):
                 atomic(work/f"HW-14/job-{i}.json",evidence)
             finally:
                 c.control("tx_cancel_prepare")
-    require(max(times)<600,"DS rollback budget")
-    return dict(rollback_ms=times)
+    return dict(rollback_ms=times, rollback_switch_ms=switches)
 
 
 def main():

@@ -462,6 +462,14 @@ class HotSwapTransactionController(TrialLifecycle):
             if prepared:
                 self.next_key = None
 
+            async def active_witness(plan):
+                # Time the controller's actual active witness window, once per pass.
+                # Concurrent ranks and batched probes must not be summed.
+                begin = monotonic_ns()
+                result = await self._witness("active", target, plan, probes)
+                phase["witness_ms"] = phase.get("witness_ms", 0.0) + (monotonic_ns() - begin) / 1e6
+                return result
+
             async def timed(name, method, *args, **kw):
                 t = monotonic_ns()
                 result = await self._call(method, *args, **kw)
@@ -566,7 +574,7 @@ class HotSwapTransactionController(TrialLifecycle):
                     minimum = max((p.get("min_replays", 2) for p in defaults), default=2)
                     if minimum > plan.min_replays:
                         plan = replace(plan, min_replays=minimum)
-                    active = await self._witness("active", target, plan, probes)
+                    active = await active_witness(plan)
                     report = WitnessGate(self.ranks).evaluate(plan, arm, post, active)
                     for r in report.ranks:
                         if (r.incarnation, r.logical_state) != (
@@ -583,7 +591,7 @@ class HotSwapTransactionController(TrialLifecycle):
                         self._rows(clean, "clean", target)
                         start_clean = monotonic_ns()
                         clean_post = await self._witness("post_apply", target, plan)
-                        served = await self._witness("active", target, plan, probes)
+                        served = await active_witness(plan)
                         report = WitnessGate(self.ranks).evaluate_clean(
                             plan, arm, report, clean_post, served
                         )
@@ -639,6 +647,7 @@ class HotSwapTransactionController(TrialLifecycle):
                     timings,
                     report,
                     staged_version=target if kind == "prewarm" else None,
+                    capture_profile_ms=tuple(r.capture_profile_ms for r in material),
                 )
             except BaseException as exc:
                 uncertain = (

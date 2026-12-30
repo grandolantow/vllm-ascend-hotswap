@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -93,6 +94,37 @@ def plan(root,campaign):
         cutoffs_s=dict(wave_a=A_END,work=B_END,teardown=LIMIT),teardown="HW-21")
 
 
+def slot_passed(directory, arm):
+    required = (arm, "restart") if arm == "runtime" else (arm,)
+    if not directory.is_dir() or directory.is_symlink():
+        return False
+    for name in required:
+        path = directory / (name + ".json")
+        if not path.is_file() or path.is_symlink():
+            return False
+        try:
+            result = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return False
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            return False
+    return True
+
+
+def reuse_slots(src, root, arms):
+    # Only completed evidence may cross runs. Never inherit a transaction journal.
+    skipped = set()
+    for arm in arms:
+        source = src / arm
+        if slot_passed(source, arm):
+            shutil.copytree(
+                source, root / arm, dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns("*.sqlite*", "*.db", "*.db-wal", "*.db-shm"),
+            )
+            skipped.add(arm)
+    return skipped
+
+
 def run(root, spec, *, reuse_refs=None, min_lease=3000, wave_a_s=A_END, work_s=B_END, limit_s=LIMIT):
     start=time.monotonic()
     campaign=spec["campaign"]
@@ -120,8 +152,7 @@ def run(root, spec, *, reuse_refs=None, min_lease=3000, wave_a_s=A_END, work_s=B
         try:
             status=subprocess.check_output(["docker","wait",cid],text=True,timeout=left(end)).strip()
             host.require(status=="0", f"{arm} exited {status}")
-            for name in ([arm,"restart"] if arm=="runtime" else [arm]):
-                host.require(json.loads((work/(name+".json")).read_text())["ok"],"missing result")
+            host.require(slot_passed(work, arm), f"{arm} missing or failed result")
         finally:
             host.retire(cid,work/"worker_tail.log")
     errors={}
@@ -131,23 +162,14 @@ def run(root, spec, *, reuse_refs=None, min_lease=3000, wave_a_s=A_END, work_s=B
         (Path(s["work"])/"cache").mkdir(parents=True)
     skipped_refs=set()
     if reuse_refs:
-        import shutil
-        src=Path(reuse_refs).resolve()
-        for sub in ("HW-01/native","cold_norm","cold_native","native","runtime"):
-            if (src/sub).exists():
-                dst=root/sub
-                shutil.copytree(src/sub,dst,dirs_exist_ok=True)
+        src = Path(reuse_refs).resolve()
+        skipped_refs = reuse_slots(src, root, spec["wave_a"])
+        # HW-01 is a build input, not a Wave A slot. Its files have no "ok" field.
+        if (src/"HW-01/native").is_dir():
+            shutil.copytree(src/"HW-01/native", build/"native", dirs_exist_ok=True)
         for fname in ("budget.json","compatibility.json"):
             if (src/"HW-01"/fname).exists():
                 shutil.copy2(src/"HW-01"/fname,build/fname)
-        for done_arm, reqs in (
-            ("cold_norm", ("cold_norm.json",)),
-            ("cold_native", ("cold_native.json",)),
-            ("native", ("native.json",)),
-            ("runtime", ("runtime.json", "restart.json")),
-        ):
-            if all((root/done_arm/f).exists() and json.loads((root/done_arm/f).read_text()).get("ok") for f in reqs):
-                skipped_refs.add(done_arm)
     host.atomic(root/"plan.json",spec)
     os.environ["VAHS_CAMPAIGN"]=campaign
     def interrupted(*_):
@@ -214,7 +236,8 @@ def main():
     if args.dry_run:
         print(json.dumps(dict(dry_run=True,**spec)))
         return
-    host.require(os.getenv("RSI_JOB")=="RSI-1h-0925","expected RSI_JOB=RSI-1h-0925")
+    import re
+    host.require(bool(re.fullmatch(r"RSI-[\w.-]+", os.getenv("RSI_JOB", ""))),"expected RSI_JOB=RSI-* lease")
     host.lease(minimum=args.min_lease_s)
     os.umask(0o077)
     root.mkdir(parents=True,exist_ok=False)

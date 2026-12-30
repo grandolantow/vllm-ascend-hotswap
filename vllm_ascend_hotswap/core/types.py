@@ -167,6 +167,12 @@ class PhaseTimings:
     recovery_ms: float = 0.0
     pause_to_resume_ms: float = 0.0
     wall_ms: float = 0.0
+    # Nested in verify_ms / clean_verify_ms. Never add this to the phase sum.
+    witness_ms: float = 0.0
+
+    @property
+    def switch_ms(self) -> float:
+        return self.wall_ms - self.witness_ms
 
     @property
     def phase_sum_valid(self) -> bool:
@@ -184,7 +190,11 @@ class PhaseTimings:
             + self.clean_verify_ms
             + self.recovery_ms
         )
-        return all(t >= 0 for t in vars(self).values()) and total <= self.wall_ms * 1.01 + 1e-6
+        return (
+            all(t >= 0 for t in vars(self).values())
+            and self.witness_ms <= min(self.wall_ms, self.verify_ms + self.clean_verify_ms + 1e-6)
+            and total <= self.wall_ms * 1.01 + 1e-6
+        )
 
 
 @dataclass(frozen=True)
@@ -501,6 +511,7 @@ class TxReceipt:
     witness: WitnessReport | None
     reasons: tuple[str, ...] = ()
     staged_version: str | None = None
+    capture_profile_ms: tuple[dict[str, Any], ...] = ()
 
     @property
     def is_verified(self):
@@ -547,7 +558,11 @@ def to_wire(value):
         return {
             **{f.name: to_wire(getattr(value, f.name)) for f in fields(value)},
             "is_verified": value.is_verified,
+            "elapsed_ms": value.phase_timings.wall_ms,
+            "switch_ms": value.phase_timings.switch_ms,
         }
+    if isinstance(value, PhaseTimings):
+        return {**vars(value), "switch_ms": value.switch_ms}
     if isinstance(value, Enum):
         return to_wire(value.value)
     if is_dataclass(value):

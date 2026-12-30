@@ -274,12 +274,16 @@ class AsyncVllmAscendHotSwapAdapter:
 
     async def witness(self, env, stage, version, plan, *, probes=()):
         outcomes = []
-        if stage in ("active", "restored", "restart") and probes is not None:
+        if stage in ("active", "restored", "restart") and probes:
             from vllm import SamplingParams
 
             async def counters():
                 readings = speculation(self.client, probes)
-                return spec_totals(await readings if isawaitable(readings) else readings)
+                if isawaitable(readings):
+                    readings = await readings
+                    if readings is None:
+                        raise ConsistencyError("missing speculation telemetry")
+                return spec_totals(readings)
 
             before = await counters()
             for p in probes:

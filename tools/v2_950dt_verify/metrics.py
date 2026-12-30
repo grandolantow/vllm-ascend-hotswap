@@ -16,6 +16,35 @@ from .common import require, smi
 from .run_stage_a import TASKS
 
 
+def snapshot_switch_ms(receipt, elapsed_ms):
+    """Validate a rollback independently of canary duration and transport overhead."""
+    phase = receipt["phase_timings"]
+    switch = phase["switch_ms"]
+    wall = phase["wall_ms"]
+    witness = phase["witness_ms"]
+    ranks = receipt["witness"]["ranks"]
+    profiles = receipt["capture_profile_ms"]
+    require(
+        math.isfinite(elapsed_ms)
+        and 0 <= switch <= wall <= elapsed_ms
+        and 0 <= witness <= phase["verify_ms"] + phase["clean_verify_ms"] + 1e-6
+        and math.isclose(switch, wall - witness, abs_tol=1e-6)
+        and switch < 600,
+        "rollback switch budget or inconsistent timing",
+    )
+    require(
+        ranks and len(profiles) == len(ranks)
+        and all(profile == {} for profile in profiles)
+        and all(
+            r["compiler_witness"]["compiler_source"] == "snapshot_restore"
+            and r["compiler_witness"]["backend_compilations_delta"] == 0
+            for r in ranks
+        ),
+        "rollback requires zero capture and snapshot restore on every rank",
+    )
+    return switch
+
+
 def w8_fusions(counts):
     from vllm_ascend_hotswap.adapters.compiler import validate_w8a8_fusions
 

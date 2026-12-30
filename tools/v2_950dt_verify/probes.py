@@ -3,6 +3,7 @@
 from collections import Counter
 import csv
 import inspect
+from importlib import import_module
 import math
 import json
 import re
@@ -21,20 +22,46 @@ from vllm_ascend_hotswap.core.graph_bank import reclaim_memory
 from .common import require
 
 
+NORM_OPS = {
+    "AscendGemmaRMSNorm": "DeviceOperator.npu_gemma_rms_norm",
+    "AscendRMSNorm": "torch_npu.npu_rms_norm",
+}
+
+
+def live_norm(model):
+    from vllm_ascend_hotswap.adapters.vllm_ascend import first_input_norm
+
+    layernorm = import_module("vllm_ascend.ops.layernorm")
+    path, module = first_input_norm(model.named_modules())
+    for name in NORM_OPS:
+        cls = getattr(layernorm, name, None)
+        if cls and isinstance(module, cls) and type(module).forward_oot is cls.forward_oot:
+            bound = getattr(module, "_forward_method", module.forward_oot)
+            require(getattr(bound, "__func__", None) is cls.forward_oot, "inactive norm dispatch")
+            return dict(name=name, path=path)
+    raise RuntimeError("unsupported live input norm: " + type(module).__name__)
+
+
 def source(norm):
     if norm:
-        from vllm_ascend.ops.layernorm import AscendRMSNorm as cls
-
+        name = "AscendRMSNorm" if norm is True else norm
+        require(name in NORM_OPS, "unsupported norm class")
+        cls = getattr(import_module("vllm_ascend.ops.layernorm"), name)
         method = inspect.getsource(cls.forward_oot)
-        unfused = "torch_npu.npu_rms_norm(x, self.weight, self.variance_epsilon)"
-        if unfused in method:
-            op = unfused
-            change = (
-                "torch_npu.npu_rms_norm(x, self.weight, "
-                "self.variance_epsilon + 1e-2 if self.hidden_size > 256 else self.variance_epsilon)"
-            )
-        else:
+        # Change only the non-residual call. Do not fall back to rewriting
+        # variance_epsilon in the fused add branch or in the final norm.
+        pattern = re.escape(NORM_OPS[name]) + r"\(\s*x,\s*self\.weight,\s*self\.variance_epsilon\s*,?\s*\)"
+        calls = re.findall(pattern, method)
+        if not calls and "residual" not in method and method.count("self.variance_epsilon") == 1:
+            # Legacy single-path norms have no fused branch to protect.
             op, change = "self.variance_epsilon", "(self.variance_epsilon + 1e-2)"
+        else:
+            require(len(calls) == 1, "unexpected unfused norm implementation")
+            op = calls[0]
+            epsilon = "self.variance_epsilon + 1e-2"
+            if name == "AscendRMSNorm":
+                epsilon += " if self.hidden_size > 256 else self.variance_epsilon"
+            change = op.replace("self.variance_epsilon", epsilon)
     else:
         from vllm_ascend.ops.activation import AscendSiluAndMul as cls
 
@@ -329,15 +356,9 @@ def probe(worker, op, value=None):
                 return str(exc)
         raise RuntimeError("accepted stale AOT")
     if op == "norm":
-        from vllm_ascend.ops.layernorm import AscendRMSNorm
-
-        paths = [
-            p
-            for p, m in model.named_modules()
-            if isinstance(m, AscendRMSNorm) and p.endswith("model.norm")
-        ]
-        require(len(paths) == 1, "no unique unfused norm")
-        return paths[0]
+        return live_norm(model)["path"]
+    if op == "norm_target":
+        return live_norm(model)
     if op == "trim":
         reclaim_memory(torch.npu)
         return [os.getpid(), os.getppid()]

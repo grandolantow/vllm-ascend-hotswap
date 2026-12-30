@@ -2,6 +2,7 @@
 
 import math
 from dataclasses import replace
+from inspect import getattr_static
 from ..core.cold_verify import greedy_matches, top20_metrics
 from ..core.types import ConsistencyError
 
@@ -57,9 +58,21 @@ def speculation(engine, requests):
     ):
         return None
     read = getattr(engine, "get_metrics", None)
+    if not callable(read) and (
+        type(engine).__module__.startswith("vllm.")
+        or getattr_static(engine, "engine_core", None) is not None
+    ):
+        # AsyncLLM publishes to the serving process's Prometheus registry.
+        try:
+            from vllm.v1.metrics.reader import get_metrics_snapshot as read
+        except ImportError as exc:
+            raise ConsistencyError("missing speculation telemetry") from exc
     if not callable(read):
         raise ConsistencyError("missing speculation telemetry")
-    return read()
+    metrics = read()
+    if metrics is None:
+        raise ConsistencyError("missing speculation telemetry")
+    return metrics
 
 
 def spec_totals(metrics):

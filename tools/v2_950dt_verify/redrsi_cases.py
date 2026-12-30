@@ -19,6 +19,15 @@ from . import probes
 from .suites import equivalent
 
 
+def expected_rejection(index, trial):
+    pattern = (
+        r"numeric|greedy|digest|probe|accuracy|token|KL|parity|Top-20|support|order|mismatch|drift"
+        if index == 2 else r"unchanged|bypass|identical|fingerprint|artifact|no.op|comput|invalid recompile"
+    )
+    reason = trial.get("error") or trial.get("reasons")
+    return trial.get("state") != "VERIFIED_TRIAL" and bool(re.search(pattern, str(reason), re.I))
+
+
 class ColdPlugin(RSIWorkerExtension):
     def init_worker_extension(self):
         cls,_,patch=probes.source(False)
@@ -89,8 +98,7 @@ def run(c,golden):
         row["trial"]=trial
         atomic(path,row)
         if i in (2,3):
-            require(trial.get("state")!="VERIFIED_TRIAL" and
-                    re.search("numeric|greedy|digest|probe|accuracy|token|KL|parity" if i==2 else "unchanged|bypass|identical|fingerprint|artifact|no.op|comput|invalid recompile",str(trial.get("error") or trial.get("reasons")),re.I),"wrong rejection")
+            require(expected_rejection(i, trial), "wrong rejection")
         else:
             require(trial.get("state")=="VERIFIED_TRIAL",str(trial.get("error")))
             tx=trial["tx_id"]

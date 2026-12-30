@@ -459,6 +459,19 @@ def _capture_model(
     return times
 
 
+def first_input_norm(group):
+    """Select the same text decoder site for live capture, shadow and diagnostics."""
+    matches = [
+        (path, module)
+        for path, module in group
+        if ("." + path).endswith(".layers.0.input_layernorm")
+        and not {"vision", "vision_model", "visual", "vision_tower", "vision_encoder"}.intersection(path.split("."))
+    ]
+    if len(matches) != 1:
+        raise ConsistencyError("no unique text decoder layer-0 input norm")
+    return matches[0]
+
+
 class VllmWorker(Worker):
     """One process per rank. Selective capture shares only untouched descriptors and metadata."""
 
@@ -510,7 +523,7 @@ class VllmWorker(Worker):
         mode = _compilation_mode(self.cfg.compilation_config.mode)
         if not eager and compiler is None and mode != "0":
             compiler = NativeCompilerCacheHook(
-                self.runner, ScopedVllmBackendObserver(self.runner), ("AscendRMSNorm", "AscendSiluAndMul")
+                self.runner, ScopedVllmBackendObserver(self.runner), ("AscendRMSNorm", "AscendGemmaRMSNorm", "AscendSiluAndMul")
             )
         ops = tuple(compiler.ops) if compiler else ()
         caps = AdapterCapabilities(
@@ -1111,7 +1124,13 @@ class VllmWorker(Worker):
         if not callable(fn) and not hasattr(fn, "__getitem__"):
             raise ConsistencyError("non-callable target")
 
+        input_norm = key == "forward_oot" and getattr(owner, "__name__", "") in (
+            "AscendRMSNorm", "AscendGemmaRMSNorm"
+        )
+
         def representative(group):
+            if input_norm:
+                return first_input_norm(group)[1]
             return next(
                 (m for p, m in group if p == "model.norm" or p.endswith(".model.norm")),
                 group[0][1],
@@ -1136,6 +1155,16 @@ class VllmWorker(Worker):
                     self.stats.capture_call_counts[symbol if index == slot else "draft:" + symbol] += 1
 
         def marked(*args, **kwargs):
+            # The decoder's first input norm takes the unfused branch. Keep the
+            # void marker out of norm->quant/rotary edges and off the graph tail.
+            if input_norm:
+                residual = args[2] if len(args) > 2 else kwargs.get("residual")
+                if residual is None:
+                    if args[0] is selected:
+                        mark()
+                    elif draft is not None and args[0] is draft:
+                        mark(16 + slot)
+                return fn(*args, **kwargs)
             out = fn(*args, **kwargs)
             if selected is None or args[0] is selected:
                 mark()
