@@ -116,9 +116,12 @@ def compile_unit(spec, device):
 def needs_context(error):
     import re
 
-    return isinstance(error, RuntimeError) and bool(
+    if not isinstance(error, RuntimeError) or "cpu shadow opened device" in str(error).lower():
+        return False
+    return bool(
         re.search(
-            r"\b(?:npugraph_ex|CANN)\b.{0,80}(?:requires (?:an? )?(?:NPU |device )?context|ACL_ERROR_RT_CONTEXT_NULL|context (?:is )?not initialized)\b",
+            r"\b(?:npugraph_ex|CANN)\b.{0,80}(?:requires (?:an? )?(?:NPU |device )?context|context (?:is )?not initialized)\b"
+            r"|\baclInit.{0,80}(?:107001|Invalid device ID)\b|\bACL_ERROR_RT_CONTEXT_NULL\b",
             str(error),
             re.I,
         )

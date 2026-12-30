@@ -16,6 +16,7 @@ from ..core.types import (
     ConsistencyError,
     digest,
 )
+from functools import partial
 from itertools import chain
 from contextlib import ExitStack
 from time import monotonic_ns
@@ -25,6 +26,7 @@ import re
 from types import CodeType, FunctionType, MethodType
 import tempfile
 import linecache
+import weakref
 import sys
 import hashlib
 from collections import Counter, deque
@@ -212,10 +214,24 @@ def validate_w8a8_fusions(counts):
 
 def _boot_region(module, i):
     parts = []
+    in_memory_aot_code = False
     for name in ("_compiled_callable", "_compiled_bytecode", "compiled_codes", "aot_compiled_fn"):
         item = getattr(module, name, None)
         for obj in item if isinstance(item, (list, tuple)) else (item,):
             if obj is None:
+                continue
+            if name == "aot_compiled_fn":
+                # A generic __call__ only identifies the wrapper class, not the executable.
+                artifacts = getattr(obj, "_artifacts", None)
+                for source, code in (
+                    ("fn", getattr(getattr(obj, "fn", None), "__code__", None)),
+                    ("bytecode", getattr(getattr(artifacts, "runtime_env", None), "bytecode", None)),
+                    ("original_code", getattr(artifacts, "original_code", None)),
+                    ("__code__", getattr(obj, "__code__", None)),
+                ):
+                    if isinstance(code, CodeType):
+                        parts.append((name, source, digest(Semantic()(code))))
+                        in_memory_aot_code = True
                 continue
             code = obj if isinstance(obj, (CodeType, bytes)) else getattr(obj, "__code__", None)
             if code is None:
@@ -223,22 +239,27 @@ def _boot_region(module, i):
             if isinstance(code, (CodeType, bytes)):
                 parts.append((name, digest(Semantic()(code))))
     path = getattr(module, "_aot_compilation_path", None)
-    has_aot = (
-        getattr(module, "was_aot_compile_fn_loaded_from_disk", False) is not False
-        or getattr(module, "aot_compiled_fn", None) is not None
-    )
+    loaded = bool(getattr(module, "was_aot_compile_fn_loaded_from_disk", False))
+    has_aot = loaded or getattr(module, "aot_compiled_fn", None) is not None
     if isinstance(path, (str, os.PathLike)) and path:
         try:
-            with Path(path).open("rb") as f:
-                has_aot = True  # Any failure after opening the artifact is fatal.
-                parts.append(("aot", hashlib.file_digest(f, "sha256").hexdigest()))
-        except (FileNotFoundError, IsADirectoryError) as exc:
-            # vLLM can reserve a destination without ever saving an artifact.
-            # Only an unused destination can fall back to fenced Base FX.
+            artifact = Path(path).open("rb")
+        except FileNotFoundError as exc:
+            # Saving can fail even though a freshly compiled executable is live.
+            if loaded or (has_aot and not in_memory_aot_code):
+                raise ConsistencyError("unreadable boot AOT") from exc
+        except IsADirectoryError as exc:
             if has_aot:
                 raise ConsistencyError("unreadable boot AOT") from exc
         except OSError as exc:
             raise ConsistencyError("unreadable boot AOT") from exc
+        else:
+            try:
+                with artifact:
+                    parts.append(("aot", hashlib.file_digest(artifact, "sha256").hexdigest()))
+                has_aot = True
+            except OSError as exc:
+                raise ConsistencyError("unreadable boot AOT") from exc
     return region("boot_aot" if has_aot else "boot_bytecode", i, digest(parts))
 
 
@@ -332,6 +353,14 @@ def _prune_transient_compiler_caches():
     fake = sys.modules.get("torch._subclasses.fake_tensor")
     matcher = sys.modules.get("torch._inductor.pattern_matcher")
     utils = sys.modules.get("torch._dynamo.utils")
+    shapes = sys.modules.get("torch.fx.experimental.symbolic_shapes")
+    shape_env = getattr(shapes, "ShapeEnv", None)
+    if shape_env is not None:
+        # Method LRU keys retain the whole ShapeEnv and its fake tensor graph.
+        for method in vars(shape_env).values():
+            clear = getattr(method, "cache_clear", None)
+            if callable(clear):
+                clear()
     mode = getattr(fake, "FakeTensorMode", None)
     printer = getattr(matcher, "PatternPrettyPrinter", None)
     for clear in (
@@ -417,6 +446,8 @@ class CompileResources:
         self.owners = owners
         self.refs = 1
         self.entries = []
+        self.finalizers = []
+        self.prior_finalizers = set(weakref.finalize._registry)
         namespaces = {}
         for wrapper in wrappers:
             ns = getattr(getattr(wrapper, "forward", None), "__globals__", None)
@@ -441,6 +472,22 @@ class CompileResources:
                 )
 
     def finish(self, wrappers):
+        # Guards on long-lived classes otherwise pin retired compilation graphs.
+        registry = weakref.finalize._registry
+        for fin in registry.keys() - self.prior_finalizers:
+            callback = getattr(registry.get(fin), "func", None)
+            if not isinstance(callback, partial):
+                continue
+            method = callback.func
+            owner = type(getattr(method, "__self__", None))
+            if (
+                isinstance(method, MethodType)
+                and method.__name__ == "invalidate"
+                and owner.__name__ == "CheckFunctionManager"
+                and owner.__module__.startswith("torch._dynamo")
+            ):
+                self.finalizers.append(fin)
+        self.prior_finalizers.clear()
         # Diagnostic caches are never needed to execute a resident snapshot.
         for table, prior in self.diagnostics:
             for key in table.keys() - prior.keys():
@@ -492,6 +539,9 @@ class CompileResources:
         self.refs -= 1
         if self.refs:
             return
+        for fin in self.finalizers:
+            fin.detach()
+        self.finalizers.clear()
         for table, token in self.entries:
             self.owners[token] -= 1
             if not self.owners[token]:

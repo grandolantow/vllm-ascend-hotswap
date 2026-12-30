@@ -232,57 +232,64 @@ def boot_artifact(runner):
     raise RuntimeError("missing populated boot AOT")
 
 
-def contamination(worker,case):
+def contamination(worker, case):
     from copy import copy
     from types import SimpleNamespace
     from vllm_ascend_hotswap.adapters.hooks import HookStack
     from vllm_ascend_hotswap.adapters.artifact_store import ArtifactStore
     from .common import file_sha
     import torch
-    path,namespace=boot_artifact(worker.model_runner)
-    sha=file_sha(path)
-    load=torch.compiler.load_compiled_function
-    with path.open("rb") as f:
-        stale=load(f,f_globals=namespace)
-    require(callable(stale),"unloadable boot artifact")
-    # Isolate the negative transaction. Neither the live wrapper nor its
-    # counters are overwritten. The loader guard observes real load attempts.
-    hook=copy(compiler_hook(worker))
-    with HookStack() as stack:
-        hook.guard_loaders(stack)
-        hook.aot_loaded_before=hook._loaded()
-        store=ArtifactStore()
-        stack.callback(store.close)
-        identity=dict(source_sha256=sha)
-        key=store.publish(identity,"boot-contamination",path.read_bytes(),
-                          dict(regions={"boot":sha},nodes=[sha],matches={}))
-        unit=store.root/key/"unit.aot"
-        store.open(key,identity)
-        try:
-            if case=="stale_callable":
-                hook.assert_no_aot_bypass([SimpleNamespace(aot_compiled_fn=stale)])
-            elif case=="boot_directory":
-                with path.open("rb") as f:
-                    torch.compiler.load_compiled_function(f,f_globals=namespace)
-            elif case=="load_attempt":
-                with unit.open("rb") as f:
-                    try:
-                        torch.compiler.load_compiled_function(f,f_globals=namespace)
-                    except CompiledOpBypassError:
-                        pass
-                require(hook._loader_guard[0]==1,"missing guarded loader attempt")
-                hook.assert_no_aot_bypass([])
-            elif case=="replacement":
-                replacement=unit.with_suffix(".corrupt")
-                replacement.write_bytes(unit.read_bytes()+b"corruption")
-                replacement.chmod(0o444)
-                replacement.replace(unit)
-                require(file_sha(unit)!=sha,"contamination absent")
-                store.open(key,identity)
-        except CompiledOpBypassError as exc:
-            require(file_sha(path)==sha and "AOT_TIER2_STALE_RELOAD" in str(exc),"boot drift")
-            return dict(case=case,error=str(exc),boot_sha256=sha,staged_sha256=file_sha(unit))
-    raise RuntimeError("stale AOT accepted")
+    from vllm.config import set_current_vllm_config
+
+    with set_current_vllm_config(worker.vllm_config):
+        path, namespace = boot_artifact(worker.model_runner)
+        sha = file_sha(path)
+        load = torch.compiler.load_compiled_function
+        with path.open("rb") as f:
+            stale = load(f, f_globals=namespace)
+        require(callable(stale), "unloadable boot artifact")
+        # Isolate the negative transaction. Neither the live wrapper nor its
+        # counters are overwritten. The loader guard observes real load attempts.
+        hook = copy(compiler_hook(worker))
+        with HookStack() as stack:
+            hook.guard_loaders(stack)
+            hook.aot_loaded_before = hook._loaded()
+            store = ArtifactStore()
+            stack.callback(store.close)
+            identity = dict(source_sha256=sha)
+            key = store.publish(
+                identity,
+                "boot-contamination",
+                path.read_bytes(),
+                dict(regions={"boot": sha}, nodes=[sha], matches={}),
+            )
+            unit = store.root / key / "unit.aot"
+            store.open(key, identity)
+            try:
+                if case == "stale_callable":
+                    hook.assert_no_aot_bypass([SimpleNamespace(aot_compiled_fn=stale)])
+                elif case == "boot_directory":
+                    with path.open("rb") as f:
+                        torch.compiler.load_compiled_function(f, f_globals=namespace)
+                elif case == "load_attempt":
+                    with unit.open("rb") as f:
+                        try:
+                            torch.compiler.load_compiled_function(f, f_globals=namespace)
+                        except CompiledOpBypassError:
+                            pass
+                    require(hook._loader_guard[0] == 1, "missing guarded loader attempt")
+                    hook.assert_no_aot_bypass([])
+                elif case == "replacement":
+                    replacement = unit.with_suffix(".corrupt")
+                    replacement.write_bytes(unit.read_bytes() + b"corruption")
+                    replacement.chmod(0o444)
+                    replacement.replace(unit)
+                    require(file_sha(unit) != sha, "contamination absent")
+                    store.open(key, identity)
+            except CompiledOpBypassError as exc:
+                require(file_sha(path) == sha and "AOT_TIER2_STALE_RELOAD" in str(exc), "boot drift")
+                return dict(case=case, error=str(exc), boot_sha256=sha, staged_sha256=file_sha(unit))
+        raise RuntimeError("stale AOT accepted")
 
 
 def graph_ids(manager):

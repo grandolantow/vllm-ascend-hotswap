@@ -29,56 +29,133 @@ def check(condition, reason):
 
 
 def fusion_edges(tree):
-    """Track direct norm outputs through assignments to quant/rotary consumers."""
+    """Track norm producers along reachable paths within each function."""
     edges = []
-    for fn in ast.walk(tree):
-        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        values = {}
+    definitions = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
-        def classify(node):
-            if isinstance(node, ast.Name):
-                return values.get(node.id, "input")
-            if (
-                isinstance(node, ast.IfExp)
-                and ast.unparse(node.test) == "self.hidden_size > 256"
-                and classify(node.body) == classify(node.orelse) == "input"
+    def classify(node, env):
+        if isinstance(node, ast.Name):
+            return env.get(node.id, "input")
+        if (
+            isinstance(node, ast.IfExp)
+            and ast.unparse(node.test) == "self.hidden_size > 256"
+            and classify(node.body, env) == classify(node.orelse, env) == "input"
+        ):
+            return "input"
+        if isinstance(node, ast.BinOp) and isinstance(node.right, ast.Constant):
+            return "input" if classify(node.left, env) == "input" else "other"
+        if isinstance(node, ast.Subscript):
+            return classify(node.value, env)
+        if isinstance(node, ast.Call):
+            name = ast.unparse(node.func).lower()
+            if "rmsnorm" in name or "rms_norm" in name:
+                return name
+            if isinstance(node.func, ast.Attribute) and node.func.attr in (
+                "view",
+                "reshape",
+                "contiguous",
+                "transpose",
             ):
-                return "input"
-            if isinstance(node, ast.BinOp) and isinstance(node.right,ast.Constant):
-                # Scaling the raw model input does not introduce a norm-to-quant edge.
-                return "input" if classify(node.left)=="input" else "other"
-            if isinstance(node, ast.Subscript):
-                return classify(node.value)
-            if isinstance(node, ast.Call):
-                name = ast.unparse(node.func).lower()
-                if "rmsnorm" in name or "rms_norm" in name:
-                    return name
-                if isinstance(node.func, ast.Attribute) and node.func.attr in (
-                    "view",
-                    "reshape",
-                    "contiguous",
-                    "transpose",
-                ):
-                    return classify(node.func.value)
-            return "other"
+                return classify(node.func.value, env)
+        return "other"
 
-        for node in ast.walk(fn):
-            if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-                for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
-                    for t in ast.walk(target):
-                        if isinstance(t, ast.Name):
-                            values[t.id] = classify(node.value)
-            if isinstance(node, ast.Call):
-                name = ast.unparse(node.func).lower()
-                if any(k in name for k in ("rms_norm", "rmsnorm", "quant", "rope", "rotary")):
-                    edges.append(
-                        (
-                            fn.name,
-                            name,
-                            tuple(classify(x) for x in (*node.args, *(k.value for k in node.keywords))),
-                        )
-                    )
+    def record(node, env):
+        if node is None or isinstance(node, definitions):
+            return
+        if isinstance(node, ast.Call):
+            name = ast.unparse(node.func).lower()
+            if any(k in name for k in ("rms_norm", "rmsnorm", "quant", "rope", "rotary")):
+                args = (*node.args, *(k.value for k in node.keywords))
+                edges.append((fn.name, name, tuple(classify(x, env) for x in args)))
+        for child in ast.iter_child_nodes(node):
+            record(child, env)
+
+    def bind(target, value, env):
+        if isinstance(target, ast.Name):
+            env[target.id] = value
+        elif isinstance(target, (ast.List, ast.Tuple)):
+            for item in target.elts:
+                bind(item, value, env)
+        elif isinstance(target, ast.Starred):
+            bind(target.value, value, env)
+
+    def join(paths):
+        # None denotes a terminated path. Keep different reaching producers
+        # distinct so a changed edge on just one path still fails preflight.
+        live = [path for path in paths if path is not None]
+        if not live:
+            return None
+        result = {}
+        for key in set().union(*live):
+            values = tuple(dict.fromkeys(path.get(key, "input") for path in live))
+            result[key] = values[0] if len(values) == 1 else values
+        return result
+
+    def visit_block(stmts, env):
+        for stmt in stmts:
+            if isinstance(stmt, definitions):
+                continue
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                if stmt.value is not None:
+                    record(stmt.value, env)
+                    value = classify(stmt.value, env)
+                    for target in stmt.targets if isinstance(stmt, ast.Assign) else (stmt.target,):
+                        bind(target, value, env)
+            elif isinstance(stmt, ast.If):
+                record(stmt.test, env)
+                env = join([visit_block(stmt.body, env.copy()), visit_block(stmt.orelse, env.copy())])
+            elif isinstance(stmt, (ast.Try, ast.TryStar)):
+                normal = visit_block(stmt.body, env.copy())
+                paths = []
+                for handler in stmt.handlers:
+                    record(handler.type, env)
+                    paths.append(visit_block(handler.body, env.copy()))
+                if normal is not None:
+                    paths.append(visit_block(stmt.orelse, normal))
+                live = join(paths)
+                final = visit_block(stmt.finalbody, live if live is not None else env.copy())
+                env = final if live is not None else None
+            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                body = env.copy()
+                if isinstance(stmt, ast.While):
+                    record(stmt.test, env)
+                else:
+                    record(stmt.iter, env)
+                    bind(stmt.target, "input", body)
+                # The loop may run zero times.
+                env = visit_block(stmt.orelse, join([env, visit_block(stmt.body, body)]))
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    record(item.context_expr, env)
+                env = visit_block(stmt.body, env.copy())
+            elif isinstance(stmt, ast.Match):
+                record(stmt.subject, env)
+                paths = []
+                for case in stmt.cases:
+                    record(case.guard, env)
+                    paths.append(visit_block(case.body, env.copy()))
+                    if (
+                        case.guard is None
+                        and isinstance(case.pattern, ast.MatchAs)
+                        and case.pattern.pattern is None
+                    ):
+                        break
+                else:
+                    paths.append(env)
+                env = join(paths)
+            else:
+                record(stmt, env)
+                if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+                    return None
+                if isinstance(stmt, ast.AugAssign):
+                    bind(stmt.target, "other", env)
+            if env is None:
+                return None
+        return env
+
+    for fn in ast.walk(tree):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            visit_block(fn.body, {})
     return edges
 
 

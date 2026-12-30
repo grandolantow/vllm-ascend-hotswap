@@ -1,7 +1,7 @@
 """Offline campaign contracts. Never start an accelerator, lock client or container."""
 
 import asyncio
-from contextlib import chdir
+from contextlib import chdir, contextmanager
 from dataclasses import replace
 from importlib.util import find_spec
 import json
@@ -559,12 +559,36 @@ class Evidence(unittest.TestCase):
             path = Path(d) / "boot.aot"
             wrapper = NS(_aot_compilation_path=path, forward=lambda: None)
             hook = object.__new__(compiler.NativeCompilerCacheHook)
-            torch = NS(compiler=NS(load_compiled_function=lambda f, **kw: lambda: f.name))
+            config = object()
+            active = []
+
+            @contextmanager
+            def current(cfg):
+                self.assertIs(cfg, config)
+                active.append(cfg)
+                try:
+                    yield
+                finally:
+                    self.assertIs(torch.compiler.load_compiled_function, load)
+                    active.pop()
+
+            def load(f, **kw):
+                self.assertEqual(active, [config])
+                return lambda: f.name
+
+            torch = NS(compiler=NS(load_compiled_function=load))
             counter = NS(compilation_counter=NS(num_aot_artifacts_loaded=0))
             with (
                 patch.object(compiler_bank, "wrappers", return_value=(wrapper,)),
                 patch.object(probes, "compiler_hook", return_value=hook),
-                patch.dict(sys.modules, {"torch": torch, "vllm.compilation.counter": counter}),
+                patch.dict(
+                    sys.modules,
+                    {
+                        "torch": torch,
+                        "vllm.compilation.counter": counter,
+                        "vllm.config": NS(set_current_vllm_config=current),
+                    },
+                ),
             ):
                 for _ in range(2):
                     with self.assertRaises(RuntimeError):
@@ -572,7 +596,8 @@ class Evidence(unittest.TestCase):
                     path.touch()
                 path.write_bytes(b"known AOT payload")
                 for case in ("boot_directory", "replacement", "load_attempt", "stale_callable"):
-                    row = probes.contamination(NS(model_runner=None), case)
+                    row = probes.contamination(NS(model_runner=None, vllm_config=config), case)
+                    self.assertFalse(active)
                     self.assertEqual(row["boot_sha256"] != row["staged_sha256"], case == "replacement")
                     self.assertEqual(path.read_bytes(), b"known AOT payload")
                 self.assertEqual(counter.compilation_counter.num_aot_artifacts_loaded, 0)
@@ -666,6 +691,7 @@ class Shadow(unittest.TestCase):
         spec["ascend_groups"] = {"_TP": [2]}
         modules = {
             "vllm.distributed": NS(parallel_state=state),
+            "vllm.platforms": NS(current_platform=NS()),
             "vllm_ascend.distributed.parallel_state": ascend,
         }
         with patch.dict(sys.modules, modules), HookStack() as stack:
@@ -716,6 +742,8 @@ from vllm_ascend_hotswap.adapters.hooks import HookStack
 from torch._subclasses.fake_tensor import FakeTensorMode
 state=NS()
 def model(vllm_config):
+    from vllm.platforms import current_platform
+    assert current_platform.current_device()==torch.device("cpu")
     p=vllm_config.parallel_config
     assert p.rank==state._WORLD.rank_in_group and p.data_parallel_size==state._DP.world_size
     layer=torch.nn.Linear(32,32//state._TP.world_size,bias=False)
@@ -733,6 +761,7 @@ def engine(**kw):
     return NS(create_engine_config=lambda:NS(parallel_config=NS(),model_config=NS(
         hf_config=NS(to_dict=lambda:{}),dtype=torch.float32)))
 modules={"vllm.engine.arg_utils":NS(EngineArgs=engine),"vllm.distributed":NS(parallel_state=state),
+         "vllm.platforms":NS(current_platform=NS()),
          "vllm.model_executor.model_loader.utils":NS(initialize_model=model),
          "vllm.config":NS(set_current_vllm_config=lambda cfg:nullcontext()),
          "vllm.compilation.backends":NS(VllmBackend=lambda cfg:cfg)}

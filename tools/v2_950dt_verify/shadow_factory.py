@@ -110,7 +110,22 @@ def rank_groups(p):
     return {"_" + name.upper(): ShapeGroup(name, ranks, r) for name, ranks in groups.items()}
 
 
+def _cpu_device():
+    import torch
+
+    return torch.device("cpu")
+
+
+def _guard_cpu_device(stack):
+    if not os.getenv("ASCEND_RT_VISIBLE_DEVICES"):
+        from vllm.platforms import current_platform
+
+        if getattr(current_platform, "current_device", None) is not _cpu_device:
+            stack.patch(current_platform, "current_device", _cpu_device)
+
+
 def install_parallel(spec, stack):
+    _guard_cpu_device(stack)
     from vllm.distributed import parallel_state
 
     def register(state, name, group):
@@ -242,6 +257,14 @@ def _post_load(model, cfg, fake, device):
 
 
 def build(spec, fake):
+    from vllm_ascend_hotswap.adapters.hooks import HookStack
+
+    with HookStack() as stack:
+        _guard_cpu_device(stack)
+        return _build(spec, fake)
+
+
+def _build(spec, fake):
     import torch
     from vllm.engine.arg_utils import EngineArgs
     from vllm.config import set_current_vllm_config
