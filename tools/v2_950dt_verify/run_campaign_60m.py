@@ -133,17 +133,21 @@ def run(root, spec, *, reuse_refs=None, min_lease=3000, wave_a_s=A_END, work_s=B
     if reuse_refs:
         import shutil
         src=Path(reuse_refs).resolve()
-        for sub in ("HW-01/native","cold_norm","cold_native"):
+        for sub in ("HW-01/native","cold_norm","cold_native","native","runtime"):
             if (src/sub).exists():
                 dst=root/sub
                 shutil.copytree(src/sub,dst,dirs_exist_ok=True)
         for fname in ("budget.json","compatibility.json"):
             if (src/"HW-01"/fname).exists():
                 shutil.copy2(src/"HW-01"/fname,build/fname)
-        if (root/"cold_norm"/"cold_norm.json").exists():
-            skipped_refs.add("cold_norm")
-        if (root/"cold_native"/"cold_native.json").exists():
-            skipped_refs.add("cold_native")
+        for done_arm, reqs in (
+            ("cold_norm", ("cold_norm.json",)),
+            ("cold_native", ("cold_native.json",)),
+            ("native", ("native.json",)),
+            ("runtime", ("runtime.json", "restart.json")),
+        ):
+            if all((root/done_arm/f).exists() and json.loads((root/done_arm/f).read_text()).get("ok") for f in reqs):
+                skipped_refs.add(done_arm)
     host.atomic(root/"plan.json",spec)
     os.environ["VAHS_CAMPAIGN"]=campaign
     def interrupted(*_):

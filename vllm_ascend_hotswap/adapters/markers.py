@@ -10,7 +10,6 @@ ROUTES = {}
 
 def compiled_touch():
     import torch
-    from torch._higher_order_ops import effects
 
     if not hasattr(compiled_touch, "op"):
 
@@ -26,7 +25,6 @@ def compiled_touch():
 
         op = torch.ops.vahs_witness.mark_slot.default
         torch.fx.node.has_side_effect(op)
-        compiled_touch.effect = effects._register_effectful_op(op, effects._EffectType.ORDERED)
         compiled_touch.op = mark_slot
     return torch.ops.vahs_witness.mark_slot.default
 
