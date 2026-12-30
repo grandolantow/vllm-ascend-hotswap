@@ -152,26 +152,26 @@ class DecodeSuffix(unittest.TestCase):
 
 
 class ShadowConstruction(unittest.TestCase):
-    def test_cpu_skips_nz_only_during_post_load_even_on_failure(self):
+    def test_both_shadows_skip_nz_only_during_post_load_even_on_failure(self):
         original = Mock(return_value=True)
         utils = NS(_should_trans_nz=original)
         model = NS(parameters=lambda: [], buffers=lambda: [])
 
         def process():
-            self.assertEqual(utils._should_trans_nz("weight", dtype="int8"), device == "npu")
+            self.assertFalse(utils._should_trans_nz("weight", dtype="int8"))
             if fail:
                 raise RuntimeError("layout failed")
 
         model.process_weights_after_loading = process
         with patch.dict(sys.modules, {"vllm_ascend.utils": utils, "torch": NS(no_grad=nullcontext)}):
-            for device, fail in (("cpu", False), ("cpu", True), ("npu", False)):
+            for device, fail in (("cpu", False), ("cpu", True), ("npu", False), ("npu", True)):
                 if fail:
                     with self.assertRaisesRegex(RuntimeError, "layout failed"):
                         shadow_factory._post_load(model, None, object(), device)
                 else:
                     shadow_factory._post_load(model, None, object(), device)
                 self.assertIs(utils._should_trans_nz, original)
-        original.assert_called_once()
+        original.assert_not_called()
 
     def test_adapt_patch_precedes_parameter_inventory(self):
         events = []

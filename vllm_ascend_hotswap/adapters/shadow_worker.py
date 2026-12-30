@@ -105,6 +105,7 @@ def compile_unit(spec, device):
         with (
             set_current_vllm_config(model.vllm_config),
             torch._dynamo.config.patch(enable_aot_compile=True),
+            torch.no_grad(),
         ):
             compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=False)
             unit = compiled.aot_compile((args, kwargs))

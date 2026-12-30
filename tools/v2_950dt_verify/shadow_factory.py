@@ -248,11 +248,10 @@ def _post_load(model, cfg, fake, device):
 
     check_fake()
     with torch.no_grad(), HookStack() as stack:
-        if device == "cpu":
-            utils = _ascend_utils()
-            if utils is not None:
-                # NZ conversion needs a device. Keep the rest of quantizer post-load intact.
-                stack.patch(utils, "_should_trans_nz", lambda *args, **kwargs: False)
+        utils = _ascend_utils()
+        if utils is not None:
+            # Even device shadows use FakeTensors. NZ format cast has no fake kernel.
+            stack.patch(utils, "_should_trans_nz", lambda *args, **kwargs: False)
         hook = getattr(model, "process_weights_after_loading", None)
         if callable(hook):
             hook()

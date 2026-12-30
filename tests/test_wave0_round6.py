@@ -38,17 +38,22 @@ def real_fx_metadata():
         assert original.call_count == len(hook._mutation_cache) == 2
 
 
-def real_shadow_aot():
+def real_shadow_aot(forward_only=False):
     import torch
     from torch._dynamo.aot_compile import AOTCompiledFunction
     from torch._dynamo.aot_compile_types import SerializableCallable
     from torch._guards import detect_fake_mode
 
+    class ForwardOnly(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return x.sin()
+
     class Model(torch.nn.Module):
         vllm_config = None
 
         def forward(self, x):
-            return x + 1
+            return ForwardOnly.apply(x) if forward_only else x + 1
 
     class BackendResult(SerializableCallable):
         def __init__(self, gm):
@@ -68,13 +73,14 @@ def real_shadow_aot():
     modes = []
 
     def backend(gm, inputs):
+        assert not torch.is_grad_enabled()
         modes.append(detect_fake_mode())
         return BackendResult(gm)
 
     def factory(spec, fake):
         assert detect_fake_mode() is fake
         modes.append(fake)
-        return Model().forward, (torch.empty(4),), {}, backend
+        return Model().forward, (torch.empty(4, requires_grad=forward_only),), {}, backend
 
     observer = NS(attach=Mock(), regions={"cpu": 1}, matches={}, nodes=1, slots=0, slot_regions={})
     modules = {
@@ -88,9 +94,15 @@ def real_shadow_aot():
         patch.object(shadow_worker, "bind_candidate", return_value="bound"),
         patch.object(AOTCompiledFunction, "save_compiled_function") as save,
     ):
+        assert torch.is_grad_enabled()
         shadow_worker.compile_unit({"identity": {"clean_flag": True}, "w8a8": False}, False)
+        assert torch.is_grad_enabled()
         save.assert_called_once_with("clean-unit.aot")
     assert len(modes) == 2 and modes[1] is not None and modes[0] is not modes[1]
+
+
+def real_forward_only_aot():
+    real_shadow_aot(forward_only=True)
 
 
 class ShadowTests(unittest.TestCase):
@@ -111,6 +123,9 @@ class ShadowTests(unittest.TestCase):
 
     def test_real_shadow_aot(self):
         self.run_cpu("real_shadow_aot")
+
+    def test_forward_only_autograd_function_in_shadow(self):
+        self.run_cpu("real_forward_only_aot")
 
     def test_fx_containers_have_the_same_key_as_builtin_metadata(self):
         module = "torch.fx.immutable_collections"
