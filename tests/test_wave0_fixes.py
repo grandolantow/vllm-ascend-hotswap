@@ -5,18 +5,21 @@ import asyncio
 from collections import defaultdict
 from dataclasses import replace
 import os
+from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import ModuleType, SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.v2_950dt_verify import generalized_cases as cases, probes, suites
+from tools.v2_950dt_verify import generalized_cases as cases, probes, shadow_factory, suites
 from vllm_ascend_hotswap import ConsistencyError, ModulePatch
 from vllm_ascend_hotswap.adapters import compiler, control, vllm_ascend as va
 from vllm_ascend_hotswap.adapters.compiler import _analyze_fx_graph, validate_w8a8_fusions
 from vllm_ascend_hotswap.adapters.compiler_bank import CompilerSnapshotBank
-from vllm_ascend_hotswap.adapters.shadow_compiler import fusion_edges
+from vllm_ascend_hotswap.adapters.fingerprint import Semantic
+from vllm_ascend_hotswap.adapters.shadow_compiler import fusion_edges, preflight
 from vllm_ascend_hotswap.cli import attach_control
 from vllm_ascend_hotswap.core.binding import rehome_globals
 from vllm_ascend_hotswap.core.graph_bank import Bank
@@ -89,6 +92,112 @@ class CompilerRetention(unittest.IsolatedAsyncioTestCase):
                 },
                 set(resident),
             )
+
+    def test_transient_caches_pruned_at_each_lifetime_boundary(self):
+        from functools import cache
+
+        printer = cache(lambda pattern: str(pattern))
+        fake, seen, metrics = {}, set(), []
+        modules = {
+            "torch._subclasses.fake_tensor": NS(FakeTensorMode=NS(cache=fake)),
+            "torch._inductor.pattern_matcher": NS(
+                PatternPrettyPrinter=NS(run=printer), _seen_patterns=seen
+            ),
+            "torch._dynamo.utils": NS(clear_compilation_metrics=metrics.clear),
+        }
+
+        def populate():
+            fake[1] = object()
+            printer(object())
+            seen.add(object())
+            metrics.append(1)
+
+        def cleared():
+            self.assertFalse(fake or seen or metrics or printer.cache_info().currsize)
+
+        hook = self.fixture.worker.hook
+        with patch.dict(sys.modules, modules):
+            populate()
+            hook.invalidate_regions(["first"], [])
+            cleared()
+            bank = Bank("first")
+            hook.attach_resources(bank)
+            populate()
+            hook.commit("first")
+            cleared()
+            populate()
+            self.fixture.worker.banks.release_bank(bank)
+            cleared()
+            hook.invalidate_regions(["second"], [])
+            populate()
+            hook.restore()
+            cleared()
+
+    def test_cleanup_manager_does_not_delete_a_retired_global_twice(self):
+        hook = self.fixture.worker.hook
+        key = "__builtins_dict___1"
+        other = {key: "foreign"}
+        hooks = [
+            NS(scope=self.namespace, name=key),
+            NS(scope=other, name=key),
+            NS(scope=self.namespace, name="__compiled_fn_boot"),
+        ]
+        manager = NS(instance=NS(values={42: hooks}), count=3)
+        with patch.dict(sys.modules, {"torch._dynamo.utils": NS(CleanupManager=manager)}):
+            hook.invalidate_regions(["first"], [])
+            bank = Bank("first")
+            hook.attach_resources(bank)
+            hook.commit("first")
+            self.assertEqual(len(hooks), 3)
+            self.fixture.worker.banks.release_bank(bank)
+            self.assertNotIn(key, self.namespace)
+            self.assertEqual(len(hooks), 2)
+            self.assertEqual(manager.count, 2)
+            self.assertIs(hooks[0].scope, other)
+            self.assertEqual(hooks[1].name, "__compiled_fn_boot")
+            for cleanup in manager.instance.values[42]:
+                del cleanup.scope[cleanup.name]
+
+    def test_fx_compiler_patch_restored_on_commit_and_failed_first_import(self):
+        class Compiler:
+            def _get_compiled_gm(self):
+                return 1
+
+        module = "npugraph_ex.npu_fx_compiler"
+        backend = NS(_NpuFxCompiler=Compiler)
+        original = Compiler._get_compiled_gm
+        hook = self.fixture.worker.hook
+        dummy = self.fixture.f.runner._dummy_run
+        run = dummy.side_effect
+
+        def vendor_patch():
+            original_get_compiled_gm = Compiler._get_compiled_gm
+
+            def patched_get_compiled_gm(self):
+                return original_get_compiled_gm(self) + 1
+
+            Compiler._get_compiled_gm = patched_get_compiled_gm
+
+        def compile_graph(n):
+            run(n)
+            sys.modules[module] = backend
+            vendor_patch()
+            vendor_patch()
+            self.assertEqual(Compiler()._get_compiled_gm(), 3)
+            if fail:
+                raise RuntimeError("compiler failed")
+
+        dummy.side_effect = compile_graph
+        with patch.dict(sys.modules):
+            sys.modules.pop(module, None)
+            for fail in (True, False, False):
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "compiler failed"):
+                        hook.invalidate_regions(["first"], [])
+                else:
+                    hook.invalidate_regions(["first"], [])
+                    hook.commit("first")
+                self.assertIs(Compiler._get_compiled_gm, original)
 
     async def test_prewarms_evict_and_restore_base_without_dynamo(self):
         f = self.fixture
@@ -249,6 +358,7 @@ class Candidates(unittest.TestCase):
                 **dict.fromkeys(cases.CACHE_KEYS, root),
                 ASCEND_RT_VISIBLE_DEVICES="2",
                 ASCEND_VISIBLE_DEVICES="2",
+                TORCH_DEVICE_BACKEND_AUTOLOAD="1",
             ),
             patch.object(cases, "checkpoint", return_value="model"),
             patch.object(cases.subprocess, "run") as run,
@@ -257,6 +367,10 @@ class Candidates(unittest.TestCase):
             build, budget, *others = run.call_args_list
             self.assertNotIn("env", build.kwargs)
             self.assertIn("test_dso_budget_16", budget.args[0][-1])
+            autoload = "TORCH_DEVICE_BACKEND_AUTOLOAD"
+            self.assertEqual(budget.kwargs["env"][autoload], "0")
+            self.assertEqual(os.environ[autoload], "1")
+            self.assertTrue(all(call.kwargs["env"][autoload] == "1" for call in others))
             for name in ("ASCEND_RT_VISIBLE_DEVICES", "ASCEND_VISIBLE_DEVICES"):
                 self.assertEqual(budget.kwargs["env"][name], "")
                 self.assertEqual(os.environ[name], "2")
@@ -291,6 +405,170 @@ class Candidates(unittest.TestCase):
         self.assertFalse(hasattr(original, "ASTSource"))
         self.assertEqual(clone.cache[1], [])
         self.assertEqual(original.cache[1], ["old"])
+
+    def test_triton_copied_namespace_survives_staging_teardown(self):
+        for kind in ("JITFunction", "Autotuner", "Heuristics"):
+            with self.subTest(kind=kind):
+                stage = {"tl": "staged"}
+                live = {"tl": "live"}
+                exec("def kernel(): return tl", stage)
+                original = type(kind, (), {})()
+                original.fn = stage["kernel"]
+                original.__globals__ = stage
+                original.used_global_vals = {"tl": "staged"}
+                original.hash = "stale"
+                clone = rehome_globals(original, stage, live)
+                stage.clear()
+                self.assertIs(clone.__globals__, live)
+                self.assertEqual(clone.__globals__["tl"], clone.fn())
+                self.assertEqual(clone.used_global_vals, {})
+                self.assertIsNone(clone.hash)
+                self.assertEqual(original.used_global_vals, {"tl": "staged"})
+                self.assertEqual(original.hash, "stale")
+
+    def test_shadow_dispatcher_guard_allows_feature_check_only(self):
+        f = test_v2.Transactions()
+        f.setUp()
+        self.addCleanup(f.stack.close)
+        self.addCleanup(f.tx.close)
+        module = ModuleType("wave0_norm")
+        exec(NORM, vars(module))
+
+        def candidate(call):
+            edit = ModulePatch(
+                module.__name__,
+                "norm.py",
+                NORM,
+                NORM.replace("enable_custom_op()", call + "()").replace(
+                    "x, residual, self.weight", "x * 2, residual, self.weight"
+                ),
+            )
+            return replace(f.intent, slots={}, modules=(edit,))
+
+        with patch.dict(sys.modules, {module.__name__: module}):
+            preflight(f.w, candidate("enable_custom_op"))
+            for call in (
+                "torch.library.define",
+                "ops.register_kernel",
+                "register_fake",
+                "custom_op",
+                "register_custom_op",
+                "direct_register_custom_op",
+                "ops.register_dispatch",
+            ):
+                with (
+                    self.subTest(call=call),
+                    self.assertRaisesRegex(ConsistencyError, "dispatcher registration"),
+                ):
+                    preflight(f.w, candidate(call))
+
+    def test_shadow_dp_one_omits_only_external_load_balancing_flags(self):
+        for dp in (1, 2):
+            rank = dp - 1
+            flags = {}
+
+            class EngineArgs:
+                def __init__(self, **kwargs):
+                    flags.update(kwargs)
+
+                def create_engine_config(self):
+                    return NS(parallel_config=NS(tensor_parallel_size=2, world_size_across_dp=2 * dp))
+
+            cfg = shadow_factory._parallel_config(
+                EngineArgs, {}, dict(dp=dp, dp_rank=rank, rank=rank, tp=2)
+            )
+            self.assertEqual((flags["data_parallel_size"], flags["rank"]), (dp, rank))
+            for key, value in dict(
+                data_parallel_size_local=dp, data_parallel_rank=rank, data_parallel_rank_local=rank
+            ).items():
+                self.assertEqual(getattr(cfg.parallel_config, key), value)
+                if dp == 1:
+                    self.assertNotIn(key, flags)
+                else:
+                    self.assertEqual(flags[key], value)
+
+    def test_process_group_fingerprint_uses_rank_and_size(self):
+        group = type("ProcessGroup", (), {"__module__": "torch.distributed.distributed_c10d"})
+        x = group()
+        semantic = Semantic()
+        self.assertEqual(semantic(x), ("ProcessGroup", "", None, None))
+        x.group_name, x.rank, x.size = "ep", lambda: 1, lambda: 8
+        self.assertEqual(semantic(x), ("ProcessGroup", "ep", 1, 8))
+        with self.assertRaises(ConsistencyError):
+            semantic(type("ProcessGroup", (), {"__module__": "torch.unrelated"})())
+
+    def test_fullgraph_bytecode_after_marker_strip(self):
+        # Isolate Dynamo registration and its process-wide caches from the mock workers.
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.path.insert(0,'tests'); "
+                "from test_wave0_fixes import replay_stripped_marker; replay_stripped_marker()",
+            ],
+            cwd=Path(__file__).resolve().parents[1],
+            env=dict(os.environ, TORCH_DEVICE_BACKEND_AUTOLOAD="0"),
+            check=True,
+        )
+
+
+def replay_stripped_marker():
+    from types import FunctionType
+    import torch
+    from torch._dynamo.convert_frame import register_bytecode_hook
+    from vllm_ascend_hotswap.adapters.hooks import HookStack
+    from vllm_ascend_hotswap.adapters.markers import ROUTES, compiled_touch
+    from vllm_ascend_hotswap.adapters.patching import MarkerInjector
+
+    class AscendRMSNorm(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(3.0))
+
+        def forward_oot(self, x, residual=None):
+            return (x + residual) * self.weight
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm = AscendRMSNorm()
+
+        def forward(self, x):
+            return self.norm.forward_oot(x, x)
+
+    model, draft = Model(), Model()
+    targets = NS(
+        resolve=lambda _: (AscendRMSNorm, "forward_oot"),
+        operator_groups=lambda _: [[("main", model.norm)], [("draft", draft.norm)]],
+        representatives=lambda *a, **kw: (model.norm, draft.norm),
+    )
+    injector = MarkerInjector(targets, None, True, False, (), compiled_touch, lambda _: True)
+    codes = []
+
+    def record(old, new):
+        if old is Model.forward.__code__:
+            codes.append(new)
+
+    hits = torch.zeros(1, dtype=torch.int64)
+    with patch.dict(ROUTES, {0: hits}), torch.no_grad():
+        with HookStack() as stack:
+            stack.callback(register_bytecode_hook(record).remove)
+            injector.patch_one(stack, "norm", 0)
+            marked = AscendRMSNorm.forward_oot
+            mark = dict(zip(marked.__code__.co_freevars, marked.__closure__))["mark"].cell_contents
+            for fn in (marked, mark):
+                assert not {"selected", "draft", "self"}.intersection(fn.__code__.co_freevars)
+            compiled = torch.compile(model.forward, fullgraph=True, backend="eager")
+            assert compiled(torch.tensor(2.0)).item() == 12
+            del marked, mark, fn
+        assert AscendRMSNorm.forward_oot.__closure__ is None
+        assert len(codes) == 1
+        compiler._prune_transient_compiler_caches()
+        # Replay Dynamo's optimized bytecode directly, as the no-guards wrapper
+        # does. Calling compiled() alone could silently recompile the plain method.
+        replay = FunctionType(codes[0], Model.forward.__globals__)
+        assert replay(model, torch.tensor(4.0)).item() == 24
+        assert hits.item() == 2
 
 
 class AdmissionAndScheduler(unittest.IsolatedAsyncioTestCase):

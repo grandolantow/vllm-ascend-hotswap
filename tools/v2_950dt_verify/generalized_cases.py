@@ -1034,7 +1034,12 @@ def execute(card, path):
                     "-c",
                     "from tools.v2_950dt_verify.dso_budget import Path,atomic,test_dso_budget_16; atomic('budget.json',test_dso_budget_16(Path.cwd()/'native'))",
                 ],
-                env=dict(os.environ, ASCEND_RT_VISIBLE_DEVICES="", ASCEND_VISIBLE_DEVICES=""),
+                env=dict(
+                    os.environ,
+                    ASCEND_RT_VISIBLE_DEVICES="",
+                    ASCEND_VISIBLE_DEVICES="",
+                    TORCH_DEVICE_BACKEND_AUTOLOAD="0",
+                ),
                 check=True,
             )
     if card != 5:

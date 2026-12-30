@@ -90,6 +90,14 @@ def rehome_globals(value, stage_ns, live_ns, memo=None, cell_memo=None):
             result = copy.copy(obj)
             memo[id(obj)] = result
             result.fn = clone(obj.fn)
+            # Triton also saves the defining namespace independently of fn.
+            # Staging clears that dictionary once the live bindings are built.
+            if getattr(result, "__globals__", None) is stage_ns:
+                result.__globals__ = live_ns
+            if hasattr(result, "used_global_vals"):
+                result.used_global_vals = {}
+            if hasattr(result, "hash"):
+                result.hash = None
             for k in ("cache", "device_caches"):
                 if hasattr(result, k):
                     cache = getattr(obj, k)

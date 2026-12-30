@@ -724,8 +724,12 @@ def model(vllm_config):
     layer.process_weights_after_loading=post
     return layer
 def engine(**kw):
-    assert kw["data_parallel_rank"]==state._DP.rank_in_group
-    assert kw["data_parallel_size_local"]==state._DP.world_size
+    assert kw["data_parallel_size"]==state._DP.world_size
+    if state._DP.world_size == 1:
+        assert not {"data_parallel_rank", "data_parallel_rank_local", "data_parallel_size_local"} & kw.keys()
+    else:
+        assert kw["data_parallel_rank"]==kw["data_parallel_rank_local"]==state._DP.rank_in_group
+        assert kw["data_parallel_size_local"]==state._DP.world_size
     return NS(create_engine_config=lambda:NS(parallel_config=NS(),model_config=NS(
         hf_config=NS(to_dict=lambda:{}),dtype=torch.float32)))
 modules={"vllm.engine.arg_utils":NS(EngineArgs=engine),"vllm.distributed":NS(parallel_state=state),

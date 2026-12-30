@@ -172,17 +172,18 @@ def preflight(worker, intent, *, alias_inventory=None):
                 )
         for node in ast.walk(ast.Module(body=modified, type_ignores=[])):
             if isinstance(node, ast.Call):
+                func = ast.unparse(node.func)
                 check(
-                    not any(
-                        x in ast.unparse(node.func)
-                        for x in (
-                            "torch.library",
-                            "register_kernel",
-                            "register_fake",
-                            "custom_op",
-                            "register_dispatch",
-                        )
-                    ),
+                    not func.startswith("torch.library.")
+                    and func.split(".")[-1]
+                    not in {
+                        "register_kernel",
+                        "register_fake",
+                        "custom_op",
+                        "register_custom_op",
+                        "direct_register_custom_op",
+                        "register_dispatch",
+                    },
                     "dispatcher registration",
                 )
         if w8:

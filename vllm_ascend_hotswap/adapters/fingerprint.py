@@ -155,6 +155,13 @@ class Semantic:
             "DispatchKey",
         ):
             return (name, str(x))
+        if cls.__module__.startswith("torch.distributed") and name == "ProcessGroup":
+            return (
+                "ProcessGroup",
+                getattr(x, "group_name", ""),
+                x.rank() if callable(getattr(x, "rank", None)) else None,
+                x.size() if callable(getattr(x, "size", None)) else None,
+            )
         if cls.__module__ == "torch.library" and name == "Library":
             return ("torch_library", getattr(x, "ns", ""), getattr(x, "kind", ""))
         if id(x) in self.seen:

@@ -179,7 +179,13 @@ def _parallel_config(args_cls, config, p):
     )
     signature = inspect.signature(args_cls).parameters
     variadic = any(param.kind == param.VAR_KEYWORD for param in signature.values())
-    flags = {k: v for k, v in fields.items() if k in signature or variadic}
+    # Explicit DP ranks opt EngineArgs into external load balancing, invalid
+    # for DP=1. Keep the complete fields for post-construction validation.
+    flags = {
+        k: v
+        for k, v in fields.items()
+        if (k in signature or variadic) and (p["dp"] > 1 or k in ("data_parallel_size", "rank"))
+    }
     args = args_cls(**config, load_format="dummy", **flags)
     cfg = args.create_engine_config()
     pc = cfg.parallel_config

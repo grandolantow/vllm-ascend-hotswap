@@ -25,6 +25,7 @@ import re
 from types import CodeType, FunctionType, MethodType
 import tempfile
 import linecache
+import sys
 import hashlib
 from collections import Counter, deque
 
@@ -326,6 +327,85 @@ def _restore_attributes(owner, attrs):
         raise RecoveryRequired("attribute restoration failed")
 
 
+def _prune_transient_compiler_caches():
+    """Discard tracing metadata without importing optional backends or resetting Dynamo."""
+    fake = sys.modules.get("torch._subclasses.fake_tensor")
+    matcher = sys.modules.get("torch._inductor.pattern_matcher")
+    utils = sys.modules.get("torch._dynamo.utils")
+    mode = getattr(fake, "FakeTensorMode", None)
+    printer = getattr(matcher, "PatternPrettyPrinter", None)
+    for clear in (
+        getattr(getattr(mode, "cache", None), "clear", None),
+        getattr(getattr(printer, "run", None), "cache_clear", None),
+        getattr(getattr(matcher, "_seen_patterns", None), "clear", None),
+        getattr(utils, "clear_compilation_metrics", None),
+    ):
+        if callable(clear):
+            clear()
+
+
+def _detach_cleanup_hooks(table, key):
+    """Retire Dynamo's weakref cleanup before removing the same global ourselves."""
+    manager = getattr(sys.modules.get("torch._dynamo.utils"), "CleanupManager", None)
+    values = getattr(getattr(manager, "instance", None), "values", {})
+    # Keep the list (even when empty). CleanupManager._remove_id indexes it
+    # when the owning code object is eventually collected.
+    for hooks in tuple(values.values()):
+        for index in reversed(range(len(hooks))):
+            hook = hooks[index]
+            if getattr(hook, "scope", None) is table and getattr(hook, "name", None) == key:
+                del hooks[index]
+                if hasattr(manager, "count"):
+                    manager.count -= 1
+
+
+def _guard_npu_fx_compiler(stack):
+    """Scope vllm-ascend's per-compile class patch to the compiler policy."""
+    module = "npugraph_ex.npu_fx_compiler"
+    name = "_get_compiled_gm"
+    owner = getattr(sys.modules.get(module), "_NpuFxCompiler", None)
+    if owner is not None:
+        # Preserve the raw descriptor, including inherited methods.
+        stack.callback(_restore_attributes, owner, {name: vars(owner).get(name, _MISSING)})
+        return
+
+    def restore_late_import():
+        cls = getattr(sys.modules.get(module), "_NpuFxCompiler", None)
+        if cls is None:
+            return
+        # On first use the backend may import npugraph_ex and patch it in
+        # the same call. Walk just the vendor wrappers back to the first method.
+        current = vars(cls).get(name)
+        original = current
+        seen = set()
+        while (
+            isinstance(original, FunctionType) and original.__code__.co_name == "patched_get_compiled_gm"
+        ):
+            if original in seen:
+                raise RecoveryRequired("cyclic NPU FX compiler wrapper")
+            seen.add(original)
+            previous = getattr(original, "__wrapped__", None)
+            if previous is None:
+                bindings = zip(original.__code__.co_freevars, original.__closure__ or (), strict=True)
+                candidates = [cell.cell_contents for key, cell in bindings if "get_compiled_gm" in key]
+                if not candidates:
+                    candidates = [
+                        cell.cell_contents
+                        for cell in original.__closure__ or ()
+                        if callable(cell.cell_contents)
+                    ]
+                if len(candidates) != 1:
+                    raise RecoveryRequired("cannot restore newly loaded NPU FX compiler")
+                previous = candidates[0]
+            if not callable(previous) or previous is original:
+                raise RecoveryRequired("invalid NPU FX compiler wrapper")
+            original = previous
+        if original is not current:
+            setattr(cls, name, original)
+
+    stack.callback(restore_late_import)
+
+
 class CompileResources:
     """Keys created inside one exclusive Dynamo compile window.
 
@@ -400,6 +480,7 @@ class CompileResources:
                 self.entries.append((table, token))
                 self.owners[token] += 1
         self.before.clear()
+        _prune_transient_compiler_caches()
 
     def attach(self, bank):
         if self not in bank.release_hooks:
@@ -407,6 +488,7 @@ class CompileResources:
             bank.release_hooks.append(self)
 
     def __call__(self):
+        _prune_transient_compiler_caches()
         self.refs -= 1
         if self.refs:
             return
@@ -415,7 +497,8 @@ class CompileResources:
             if not self.owners[token]:
                 del self.owners[token]
                 _, key, identity = token
-                if id(table.get(key)) == identity:
+                if key in table and id(table[key]) == identity:
+                    _detach_cleanup_hooks(table, key)
                     table.pop(key, None)
         self.entries.clear()
 
@@ -541,6 +624,7 @@ class NativeCompilerCacheHook:
         self._resources = resources
         self._policy_undo = self._undo.enter_context(HookStack())
         try:
+            _guard_npu_fx_compiler(self._policy_undo)
             if isinstance(self.observe, ScopedVllmBackendObserver):
                 prior = (
                     self.observe.regions.copy(),
@@ -829,6 +913,7 @@ class NativeCompilerCacheHook:
         self.restore_envs = None
         self._policy_undo = None
         self.saved = []
+        _prune_transient_compiler_caches()
 
     def aot_policy_clean(self, at_base):
         # A per-transaction snapshot can already contain the hot override.
@@ -875,6 +960,7 @@ class NativeCompilerCacheHook:
             else:
                 self._resources()
             self._resources = None
+        _prune_transient_compiler_caches()
 
     def complete_policy(self, version, *, resident_versions=None, restored=False):
         """Reconcile AOT permissions only after the committed bank set is final."""
