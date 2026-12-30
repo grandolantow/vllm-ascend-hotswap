@@ -124,7 +124,8 @@ class HotSwapTransactionController(TrialLifecycle):
         if len(rows) != len(self.ranks):
             raise RecoveryRequired("missing worker receipt")
         if any(row.fatal for row in rows):
-            raise RecoveryRequired("fatal worker error")
+            detail = next((row.error for row in rows if row.fatal and row.error), "")
+            raise RecoveryRequired(f"fatal worker error: {detail}" if detail else "fatal worker error")
         if any("AOT_TIER2_STALE_RELOAD" in (row.error or "") for row in rows):
             raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD", server_untouched=False)
         if any(row.error for row in rows):

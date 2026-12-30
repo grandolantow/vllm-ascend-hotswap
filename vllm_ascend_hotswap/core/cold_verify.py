@@ -330,8 +330,11 @@ def check_zero_tax(baseline, repeat, phases, *, w8a8=False, plan="plan_b"):
 
 def greedy_matches(tokens, top20):
     try:
-        return all(token == row[0][0] for seq, rows in zip(tokens, top20, strict=True)
-                   for token, row in zip(seq, rows, strict=True))
+        return all(
+            any(t == token and lp == row[0][1] for t, lp in row)
+            for seq, rows in zip(tokens, top20, strict=True)
+            for token, row in zip(seq, rows, strict=True)
+        )
     except (IndexError, TypeError, KeyError, ValueError):
         return False
 

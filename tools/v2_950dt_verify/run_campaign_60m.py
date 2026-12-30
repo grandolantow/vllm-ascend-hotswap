@@ -93,7 +93,7 @@ def plan(root,campaign):
         cutoffs_s=dict(wave_a=A_END,work=B_END,teardown=LIMIT),teardown="HW-21")
 
 
-def run(root, spec):
+def run(root, spec, *, reuse_refs=None, min_lease=3000, wave_a_s=A_END, work_s=B_END, limit_s=LIMIT):
     start=time.monotonic()
     campaign=spec["campaign"]
     def left(end):
@@ -114,7 +114,7 @@ def run(root, spec):
     def slot(arm):
         row=spec["wave_a"][arm]
         work=Path(row["work"])
-        end=A_END-30
+        end=wave_a_s-30
         left(end)
         cid=subprocess.check_output(row["docker"],text=True,timeout=min(left(end),30)).strip()
         try:
@@ -129,23 +129,39 @@ def run(root, spec):
     (build/"native").mkdir(parents=True)
     for s in spec["wave_a"].values():
         (Path(s["work"])/"cache").mkdir(parents=True)
+    skipped_refs=set()
+    if reuse_refs:
+        import shutil
+        src=Path(reuse_refs).resolve()
+        for sub in ("HW-01/native","cold_norm","cold_native"):
+            if (src/sub).exists():
+                dst=root/sub
+                shutil.copytree(src/sub,dst,dirs_exist_ok=True)
+        for fname in ("budget.json","compatibility.json"):
+            if (src/"HW-01"/fname).exists():
+                shutil.copy2(src/"HW-01"/fname,build/fname)
+        if (root/"cold_norm"/"cold_norm.json").exists():
+            skipped_refs.add("cold_norm")
+        if (root/"cold_native"/"cold_native.json").exists():
+            skipped_refs.add("cold_native")
     host.atomic(root/"plan.json",spec)
     os.environ["VAHS_CAMPAIGN"]=campaign
     def interrupted(*_):
         raise KeyboardInterrupt
     previous=signal.signal(signal.SIGTERM,interrupted)
     try:
-        host.preflight_campaign(build)
+        host.preflight_campaign(build,min_lease=min_lease)
         for ring in spec["wave_b"]:
             host.atomic(build/(ring["ring"]+".json"),ring["flags"])
-        with ThreadPoolExecutor(2) as pool:
-            jobs=[pool.submit(call,cmd,90,build/f"cpu-{i}.log") for i,cmd in enumerate(spec["preflight"])]
-            for job in jobs:
-                job.result()
-        for cid in host.campaign_ids(campaign):
-            host.retire(cid,build/(cid+".log"))
+        if not (reuse_refs and (build/"native"/"manifest.json").exists() and (build/"compatibility.json").exists()):
+            with ThreadPoolExecutor(2) as pool:
+                jobs=[pool.submit(call,cmd,90,build/f"cpu-{i}.log") for i,cmd in enumerate(spec["preflight"])]
+                for job in jobs:
+                    job.result()
+            for cid in host.campaign_ids(campaign):
+                host.retire(cid,build/(cid+".log"))
         from concurrent.futures import wait, FIRST_COMPLETED
-        pending=dict(spec["wave_a"])
+        pending={k:v for k,v in spec["wave_a"].items() if k not in skipped_refs}
         with ThreadPoolExecutor(5) as pool:
             running={}
             while pending or running:
@@ -159,11 +175,11 @@ def run(root, spec):
                         errors[arm]=repr(job.exception())
                     host.atomic(root/"progress.json",dict(errors=errors,remaining=sorted([*pending,*running.values()])))
         host.idle(host.smi(range(8)))
-        host.lease(minimum=int(left(B_END))+120)
+        host.lease(minimum=int(left(work_s))+120)
         args=["--out",str(root/"rings"),"--ring","both"]
-        call([sys.executable,str(Path(rings.__file__)),"start",*args],B_END,root/"boot.log")
+        call([sys.executable,str(Path(rings.__file__)),"start",*args],work_s,root/"boot.log")
         call([sys.executable,str(Path(rings.__file__).with_name("run_ds_hw.py")),*args,
-              "--deadline",str(start+B_END)],B_END,root/"ds.log")
+              "--deadline",str(start+work_s)],work_s,root/"ds.log")
     finally:
         signal.signal(signal.SIGTERM,signal.SIG_IGN)
         (root/"rings").mkdir(exist_ok=True)
@@ -173,13 +189,18 @@ def run(root, spec):
             host.seal_campaign(root,campaign)
         finally:
             signal.signal(signal.SIGTERM,previous)
-    host.require(not errors and time.monotonic()-start<=LIMIT,f"incomplete campaign {errors}")
+    host.require(not errors and time.monotonic()-start<=limit_s,f"incomplete campaign {errors}")
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out",type=Path)
     parser.add_argument("--lease-minutes",type=int,default=50,choices=[50])
+    parser.add_argument("--reuse-refs",type=Path,default=None)
+    parser.add_argument("--min-lease-s",type=int,default=3000)
+    parser.add_argument("--wave-a-s",type=int,default=A_END)
+    parser.add_argument("--work-s",type=int,default=B_END)
+    parser.add_argument("--limit-s",type=int,default=LIMIT)
     parser.add_argument("--dry-run",action="store_true")
     args=parser.parse_args()
     if not args.dry_run and not args.out:
@@ -190,10 +211,11 @@ def main():
         print(json.dumps(dict(dry_run=True,**spec)))
         return
     host.require(os.getenv("RSI_JOB")=="RSI-1h-0925","expected RSI_JOB=RSI-1h-0925")
-    host.lease(minimum=3000)
+    host.lease(minimum=args.min_lease_s)
     os.umask(0o077)
     root.mkdir(parents=True,exist_ok=False)
-    run(root,spec)
+    run(root,spec,reuse_refs=args.reuse_refs,min_lease=args.min_lease_s,
+        wave_a_s=args.wave_a_s,work_s=args.work_s,limit_s=args.limit_s)
 
 
 if __name__=="__main__":

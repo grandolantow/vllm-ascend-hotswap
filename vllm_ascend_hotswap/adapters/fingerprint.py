@@ -9,6 +9,7 @@ import pathlib
 import _thread
 import re
 from types import CodeType, FunctionType, GenericAlias, MappingProxyType, MethodType, ModuleType, UnionType
+import weakref
 from ..core.types import ConsistencyError, digest
 
 
@@ -130,6 +131,8 @@ class Semantic:
             return ("typing", cls.__qualname__, repr(x))
         if isinstance(x, MappingProxyType):
             return ("mappingproxy", sorted(((self(k), self(v)) for k, v in x.items()), key=repr))
+        if isinstance(x, weakref.ReferenceType):
+            return ("weakref", self(x()))
         if inspect.isbuiltin(x) or inspect.ismethoddescriptor(x):
             return (getattr(x, "__module__", None), x.__qualname__)
         if cls.__module__.startswith("torch") and name in (
@@ -144,6 +147,8 @@ class Semantic:
             "DispatchKey",
         ):
             return (name, str(x))
+        if cls.__module__ == "torch.library" and name == "Library":
+            return ("torch_library", getattr(x, "ns", ""), getattr(x, "kind", ""))
         if id(x) in self.seen:
             return ("ref", self.seen[id(x)][0])
         self.seen[id(x)] = (len(self.seen), x)
@@ -189,6 +194,19 @@ class Semantic:
             and not cls.__module__.startswith("torch")
         ):
             return (cls.__module__, cls.__qualname__, self(vars(x)))
+        if not cls.__module__.startswith("torch") and any(hasattr(b, "__slots__") for b in cls.__mro__):
+            slot_items = []
+            for base in cls.__mro__:
+                slots = getattr(base, "__slots__", ())
+                if isinstance(slots, str):
+                    slots = (slots,)
+                for slot in slots:
+                    if slot not in ("__dict__", "__weakref__") and hasattr(x, slot):
+                        slot_items.append((slot, self(getattr(x, slot))))
+            if slot_items:
+                return ("slots", cls.__module__, cls.__qualname__, slot_items)
+        if cls.__module__ in ("dataclasses", "inspect", "abc", "_abc", "contextlib"):
+            return ("stdlib_obj", cls.__module__, cls.__qualname__, repr(x))
         if cls.__module__.startswith("torch") and hasattr(x, "__name__"):
             return (cls.__module__, name, x.__name__)
         raise ConsistencyError(f"opaque compiler operand {cls.__module__}.{name}")

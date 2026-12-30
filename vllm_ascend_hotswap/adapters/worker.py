@@ -406,26 +406,31 @@ class Worker:
                 self.build()
                 self.built = True
             except Exception as exc:
+                import logging
                 from ..core.types import BankState
 
-                if isinstance(exc, ConsistencyError) and (
-                    exc.server_untouched
+                logging.getLogger(__name__).exception("worker materialize failed")
+                cause = getattr(exc, "inner_exception", None)
+                if not isinstance(cause, ConsistencyError):
+                    cause = exc
+                if isinstance(cause, ConsistencyError) and (
+                    cause.server_untouched
                     or env.tx_id not in self.banks.staged_banks
                     or (
-                        isinstance(exc, CompiledOpBypassError)
+                        isinstance(cause, CompiledOpBypassError)
                         and self.banks.staged_banks[env.tx_id].state == BankState.VALIDATED
                     )
                 ):
                     return self.receipt(
                         env,
                         op,
-                        error=str(exc),
+                        error=str(cause),
                         server_untouched=False,
-                        needs_cold_restart=exc.needs_cold_restart,
+                        needs_cold_restart=cause.needs_cold_restart,
                     )
                 if env.tx_id in self.banks.staged_banks:
                     self.banks.staged_banks[env.tx_id].state = BankState.POISONED
-                return self.receipt(env, op, error=str(exc), fatal=True, server_untouched=False)
+                return self.receipt(env, op, error=f"{type(exc).__name__}: {exc}", fatal=True, server_untouched=False)
         elif op == "activate":
             if self.activated or not self.built:
                 raise FencedError("unprepared activation")

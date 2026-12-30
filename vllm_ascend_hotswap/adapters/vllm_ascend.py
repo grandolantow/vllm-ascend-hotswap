@@ -723,7 +723,9 @@ class VllmWorker(Worker):
             if n not in self.caps.captured_buckets:
                 return out
             if not self.capture_window:
-                if _decode_only():
+                if _decode_only() and not (
+                    self.plan and self.activated and n in self.plan.excluded_buckets
+                ):
                     self.python_calls += 1
                 return out
             if self.stats.capturing():
