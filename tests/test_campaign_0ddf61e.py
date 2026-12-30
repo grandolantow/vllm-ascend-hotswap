@@ -17,7 +17,6 @@ from tools.v2_950dt_verify import live, stock
 from vllm_ascend_hotswap.adapters import capture, compiler, shadow_worker
 from vllm_ascend_hotswap.adapters.hooks import HookStack
 from vllm_ascend_hotswap.adapters.numeric import excluded_window
-from vllm_ascend_hotswap.core.graph_bank import GraphBankPool
 from vllm_ascend_hotswap.core.types import BankState, ConsistencyError
 
 if __package__:
@@ -51,7 +50,7 @@ class Campaign(unittest.IsolatedAsyncioTestCase):
         self.assertIn("resume", f.link.ops)
         f.clean()
 
-    async def test_worker_reuses_evicted_event_on_next_capture(self):
+    async def test_recapture_uses_fresh_external_event(self):
         class Event:
             pass
 
@@ -74,13 +73,11 @@ class Campaign(unittest.IsolatedAsyncioTestCase):
         with patch.object(fixtures.va, "_capture_model", capture_with_event):
             for _ in range(2):
                 await f.tx.apply(f.intent)
-                self.assertFalse(f.w._retired_external_events)
                 self.assertIs(f.npu.ExternalEvent, Event)
                 await f.tx.rollback()
                 self.assertEqual(f.w.banks.inventory(), {"Base": "active"})
-                self.assertEqual(f.w._retired_external_events, [captured[0]])
         self.assertEqual(len(captured), 2)
-        self.assertIs(captured[0], captured[1])
+        self.assertIsNot(captured[0], captured[1])
 
     def test_isolated_stock_cann_only(self):
         root = "/usr/local/Ascend/"
@@ -223,46 +220,6 @@ class ShadowContext(unittest.TestCase):
 
 
 class CaptureResources(unittest.TestCase):
-    def test_last_owner_event_reuse_and_borrowed_exclusion(self):
-        class Event:
-            def __init__(self, *args):
-                pass
-
-        events, log = [], []
-        device = NS(ExternalEvent=Event, synchronize=lambda: log.append("sync"), empty_cache=lambda: None)
-
-        def retire(graph):
-            self.assertEqual(log[0], "sync")
-            capture.retire_external_events(graph, events=events, event_type=Event)
-
-        pool = GraphBankPool("Base", device=device, on_retire_graph=retire)
-        stock_graph = NS(tasks=[Event()])
-        pool.adopt_base(NS(graphs={1: stock_graph}), None, object())
-        event = Event()
-        graph = NS(tasks={1: [(NS(event=event), event)]}, reset=lambda: log.append("reset"))
-        pool.begin("a", "A")
-        pool.validate("a", {2: graph}, object(), share_from="Base")
-        pool.commit("a", "A")
-        pool.begin("b", "B")
-        pool.validate("b", {3: NS(tasks=[])}, object(), share_from="A")
-        pool.commit("b", "B")
-        self.assertEqual(events, [])
-        self.assertTrue(graph.tasks)
-        log.clear()
-        pool.commit("rollback", "Base", evict_version="B")
-        self.assertEqual(events, [event])
-        self.assertFalse(graph.tasks)
-        pool.suspend_all_for_sleep()
-        self.assertTrue(stock_graph.tasks)
-        self.assertEqual(events, [event])
-        with self.assertRaises(ValueError), HookStack() as stack:
-            capture._reuse_external_events(stack, device, events)
-            self.assertIsNot(device.ExternalEvent(1), event)
-            self.assertIs(device.ExternalEvent(), event)
-            self.assertIsNot(device.ExternalEvent(), event)
-            raise ValueError
-        self.assertIs(device.ExternalEvent, Event)
-
     def test_task_queue_restored_on_failure_and_skipped_on_wake(self):
         log = []
         ext = NS(_npu_get_task_queue_enable=lambda: 1, _npu_set_task_queue_enable=log.append)
@@ -282,20 +239,16 @@ class CaptureResources(unittest.TestCase):
             capture._capture_model(runner, torch, wake=True)
             self.assertEqual(log, ["capture", "sync"])
 
-    def test_acl_graph_proxies_and_patterns_retire_by_identity(self):
+    def test_acl_graph_proxies_retire_by_identity(self):
         acl = ModuleType(compiler._ACL_GRAPH_MODULE)
-        patterns = ModuleType("npugraph_ex.patterns")
-        exec("from functools import lru_cache\n@lru_cache()\ndef match(x): return x", vars(patterns))
         proxy = type("Proxy", (), {})
         table = acl._GLOBAL_SYM_EXPR_2_NODE_MAP = {"boot": object()}
         acl.s0 = proxy()
-        with patch.dict(sys.modules, {acl.__name__: acl, patterns.__name__: patterns}):
+        with patch.dict(sys.modules, {acl.__name__: acl}):
             resources = compiler.CompileResources([], NS(utils=NS()), Counter())
             table["new"] = object()
             acl.s1, acl.s2, acl.s3 = proxy(), proxy(), 3
-            patterns.match(1)
             resources.finish([])
-            self.assertEqual(patterns.match.cache_info().currsize, 0)
             acl.s2 = proxy()
             bank = NS(release_hooks=[])
             resources.attach(bank)
@@ -305,3 +258,22 @@ class CaptureResources(unittest.TestCase):
             self.assertEqual(set(table), {"boot"})
             self.assertNotIn("s1", vars(acl))
             self.assertTrue(acl.s0 and acl.s2 and acl.s3)
+
+    def test_pattern_registration_runs_once_across_two_compiles(self):
+        from functools import lru_cache
+
+        patterns = ModuleType("npugraph_ex.patterns.batch_matmul_transpose")
+        register = Mock()
+
+        def register_once():
+            register()
+
+        register_once.__module__ = patterns.__name__
+        patterns._register_batchmatmultranspose_patterns = lru_cache()(register_once)
+        with patch.dict(sys.modules, {patterns.__name__: patterns}):
+            for _ in range(2):
+                resources = compiler.CompileResources([], NS(utils=NS()), Counter())
+                patterns._register_batchmatmultranspose_patterns()
+                resources.finish([])
+                resources()
+        register.assert_called_once_with()

@@ -87,7 +87,6 @@ class GraphDescriptorLease:
     pool: PoolLease
     artifact: Any = None
     refs: int = 0
-    borrowed: bool = False
 
 
 @dataclass
@@ -184,11 +183,10 @@ def _param_tables(params):
 
 
 class GraphBankPool:
-    def __init__(self, baseline, max_banks=2, device=None, *, on_retire_graph=None):
+    def __init__(self, baseline, max_banks=2, device=None):
         if type(max_banks) is not int or max_banks not in (2, 3):
             raise ValueError("max_banks must be 2 or 3")
         self.max_banks, self.device = max_banks, device
-        self.on_retire_graph = on_retire_graph
         self.baseline = self.active = baseline
         self.committed_banks, self.staged_banks = {}, {}
         self.pools, self.graphs = {}, {}
@@ -201,8 +199,6 @@ class GraphBankPool:
         self.begin("boot", self.baseline)
         bank = self.validate("boot", manager.graphs, pool, manager=manager, params=params)
         bank.borrowed = True
-        for lease in bank.descriptors.values():
-            lease.borrowed = True
         bank.captured_digest = captured_digest
         self.commit("boot", self.baseline)
         return bank
@@ -331,7 +327,7 @@ class GraphBankPool:
             if not lease.refs:
                 self.graphs.pop((key, id(lease.graph)))
                 if not bank.borrowed:
-                    retired[id(lease.graph)] = (lease.graph, lease.borrowed)
+                    retired[id(lease.graph)] = lease.graph
             if not lease.pool.refs:
                 self.pools.pop(pool_key(lease.pool.pool))
                 retiring = True
@@ -340,7 +336,7 @@ class GraphBankPool:
         if not bank.borrowed:
             for _, _, other in bank.aux:
                 for graph in other.graphs.values():
-                    retired.setdefault(id(graph), (graph, False))
+                    retired[id(graph)] = graph
             # A graph may also be reachable under another descriptor or draft manager.
             live = {id(item.graph) for item in self.graphs.values()}
             live.update(
@@ -350,12 +346,10 @@ class GraphBankPool:
                 for _, _, aux in resident.aux
                 for g in aux.graphs.values()
             )
-            for identity, (graph, borrowed) in retired.items():
+            for identity, graph in retired.items():
                 if identity in live:
                     unshared = False
                     continue
-                if self.on_retire_graph is not None and not borrowed:
-                    self.on_retire_graph(graph)
                 reset_graph(graph)
             retired.clear()
             for _, _, other in bank.aux:

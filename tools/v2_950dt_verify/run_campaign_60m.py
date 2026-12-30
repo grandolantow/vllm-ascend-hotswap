@@ -123,6 +123,8 @@ def plan(root, campaign, *, wave_a_s=A_END, work_s=B_END, limit_s=LIMIT, min_lea
         )
         if (width == 2 and arm != "soak") or arm in ("cold_native", "native"):
             env["VAHS_CAPTURE_SIZES"] = "1,2,4"
+        if arm in ("cold_native_tp2", "w1_tp2_suite"):
+            env["TASK_QUEUE_ENABLE"] = 0
         if arm in ("soak", "bench"):
             env.update(VAHS_ALLOW_FAULT_INJECT=1, HYBRIDRSI_ALLOW_FAULT_INJECT=1)
         if arm in ("w2_q32_suite", "w1_tp2_suite", "w2_redrsi_plugin"):

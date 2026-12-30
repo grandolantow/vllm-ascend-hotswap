@@ -578,25 +578,8 @@ def _acl_symbol_tables():
     yield vars(module), True
 
 
-def _prune_npu_patterns():
-    for name, module in tuple(sys.modules.items()):
-        if not name.startswith("npugraph_ex.") or "pattern" not in name or module is None:
-            continue
-        for item in tuple(vars(module).values()):
-            if getattr(item, "__module__", None) != name:
-                continue
-            candidates = vars(item).values() if isinstance(item, type) else (item,)
-            for fn in candidates:
-                if isinstance(fn, (staticmethod, classmethod)):
-                    fn = fn.__func__
-                clear = getattr(fn, "cache_clear", None)
-                if callable(clear):
-                    clear()
-
-
 def _prune_transient_compiler_caches():
     """Discard tracing metadata without importing optional backends or resetting Dynamo."""
-    _prune_npu_patterns()
     fake = sys.modules.get("torch._subclasses.fake_tensor")
     matcher = sys.modules.get("torch._inductor.pattern_matcher")
     utils = sys.modules.get("torch._dynamo.utils")

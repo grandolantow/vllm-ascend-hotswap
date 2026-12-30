@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from collections import Counter
-from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -286,12 +285,6 @@ class VllmWorker(Worker):
         )
         super().__init__(
             caps, ident, logical, range(pc.data_parallel_size * pc.tensor_parallel_size), torch.npu
-        )
-        self._retired_external_events = []
-        self.banks.on_retire_graph = partial(
-            capture.retire_external_events,
-            events=self._retired_external_events,
-            event_type=getattr(torch.npu, "ExternalEvent", None),
         )
         self.hook = compiler
         self.supports_compiled_snapshots = isinstance(compiler, NativeCompilerCacheHook) and isinstance(
