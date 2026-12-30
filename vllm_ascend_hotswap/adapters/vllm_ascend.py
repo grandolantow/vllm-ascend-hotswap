@@ -1,429 +1,148 @@
 """vLLM V2 exclusive LLM.generate adapter. Only workers import device libraries."""
 
-from contextlib import contextmanager, nullcontext
-import gc
-from dataclasses import replace
-import json
-import weakref
 import copy
 import hashlib
+import json
 import os
+from collections import Counter
 from pathlib import Path
-import sys
-from time import monotonic_ns
 from uuid import uuid4
 
-# Keep historical facade imports available to integrations and diagnostics.
-from .compiler_bank import configuration as configuration, executable as executable, state as state
-from .fingerprint import (
-    binding_digest as binding_digest,
-    Semantic as Semantic,
-    comparable as comparable,
-    callable_code as callable_code,
+from ..core.binding import build_slot, stage_modules as stage_modules
+from ..core.graph_bank import (
+    descriptor_key,
+    graph_identity_map,
+    reclaim_memory,
+    reset_graph as reset_graph,
 )
-from .markers import KernelLaunch as KernelLaunch
-from .native import native_binding as native_binding, native_locations as native_locations
-from .compiler import verify_slots as verify_slots
-from ..core.binding import stage_modules as stage_modules
-from .compiler_lifecycle import CompilerLifecycle
-from .patching import MarkerInjector, activate_bindings, stage_bindings, slot_digest, binding_code
-from .targets import TargetResolver, resolve_symbol
-from .quirks import (
-    VLLM_ENV_KEYS,
-    sample_tensor_bytes as _sample_tensor_bytes,
-    is_decode_only as _decode_only,
-    first_input_norm as first_input_norm,
-    edited_fused_norm as edited_fused_norm,
-    find_text_attention,
-)
-from .numeric import numeric, speculation, spec_totals, with_spec
-from .compiler_bank import CompilerSnapshotBank
-from .markers import ROUTES, CaptureDescriptors, compiled_touch, validate_storage
-from .native import NativeArtifactVerifier
-from .compiler import ScopedVllmBackendObserver
-from .worker import SerialAdapter, Worker
-from .runtime import SleepExtension, VllmRuntimeController, rss_anatomy, allow_nz2
-from ..core.binding import build_slot
-from ..core.graph_bank import descriptor_key, graph_identity_map, reset_graph, reclaim_memory
+from ..core.protocol import WITNESS_OPS as WITNESS_OPS
 from ..core.types import (
-    to_wire,
     AdapterCapabilities,
     CompiledOpBypassError as CompiledOpBypassError,
     ConsistencyError,
     LogicalState,
-    MemorySnapshot,
+    MemorySnapshot as MemorySnapshot,
     PhysicalIncarnation,
-    ProbeOutcome,
+    ProbeOutcome as ProbeOutcome,
+    RankReceipt as RankReceipt,
+    RankWitness as RankWitness,
     RecoveryRequired,
+    TxEnvelope as TxEnvelope,
     digest,
-    RankWitness,
-    RankReceipt,
     strict_rpc_ok,
-    TxEnvelope,
+    to_wire as to_wire,
 )
-
-from .attach import assigned_devices, adopt_base, rank_identity, check_owners, managers
-from .hooks import HookStack, observe, assert_post_tx_clean, compiler_cleanliness, trial_cleanliness
-from .runtime import TurboCaMemGenerationHook as TurboCaMemGenerationHook
+from ..core.wire import _unpack_plan as _unpack_plan, _unpack_row as _unpack_row, from_wire as from_wire
+from . import capture, hooks
+from .attach import (
+    adopt_base as adopt_base,
+    assigned_devices,
+    check_owners as check_owners,
+    managers,
+    rank_identity,
+)
+from .capture import (
+    GraphCaptureController,
+    _capture_model as _capture_model,
+    _capture_pool as _capture_pool,
+    _coalesced_capture_gc as _coalesced_capture_gc,
+    _freeze_boot_heap_once as _freeze_boot_heap_once,
+    _pool_attributes as _pool_attributes,
+    preserve_boot_freeze_gc as preserve_boot_freeze_gc,
+)
+from .collector import WitnessCollector, _sample_weights as _sample_weights, hsb_memory as hsb_memory
 from .compiler import (
-    NativeCompilerCacheHook,
-    validate_w8a8_fusions as validate_w8a8_fusions,
+    _MISSING as _MISSING,
     CompilerInvalidationError as CompilerInvalidationError,
+    NativeCompilerCacheHook,
+    ScopedVllmBackendObserver,
     _compilation_mode,
-    _restore_attributes,
-    _MISSING,
     _patch_vllm_envs as _patch_vllm_envs,
+    _restore_attributes as _restore_attributes,
+    validate_w8a8_fusions as validate_w8a8_fusions,
+    verify_slots as verify_slots,
 )
-from collections import Counter
-from ..core.protocol import WITNESS_OPS
-from ..core.wire import from_wire as from_wire, _unpack_row as _unpack_row, _unpack_plan as _unpack_plan
+from .compiler_bank import (
+    CompilerSnapshotBank as CompilerSnapshotBank,
+    configuration as configuration,
+    executable as executable,
+    state as state,
+)
+from .compiler_lifecycle import CompilerLifecycle
+from .fingerprint import (
+    Semantic as Semantic,
+    binding_digest as binding_digest,
+    callable_code as callable_code,
+    comparable as comparable,
+)
+from .hooks import (
+    HookStack,
+    _Policy,
+    _Sampler,
+    _SilentMarker as _SilentMarker,
+    assert_post_tx_clean as assert_post_tx_clean,
+    compiler_cleanliness as compiler_cleanliness,
+    observe,
+    trial_cleanliness as trial_cleanliness,
+)
+from .markers import (
+    ROUTES as ROUTES,
+    CaptureDescriptors as CaptureDescriptors,
+    KernelLaunch as KernelLaunch,
+    compiled_touch as compiled_touch,
+    validate_storage as validate_storage,
+)
+from .native import (
+    NativeArtifactVerifier,
+    native_binding as native_binding,
+    native_locations as native_locations,
+)
+from .numeric import (
+    excluded_window as excluded_window,
+    numeric as numeric,
+    spec_totals as spec_totals,
+    speculation as speculation,
+    with_spec as with_spec,
+)
+from .patching import (
+    MarkerInjector as MarkerInjector,
+    activate_bindings,
+    binding_code,
+    marker_injector as marker_injector,
+    slot_digest,
+    stage_bindings,
+)
+from .quirks import (
+    VLLM_ENV_KEYS as VLLM_ENV_KEYS,
+    edited_fused_norm as edited_fused_norm,
+    find_text_attention,
+    first_input_norm as first_input_norm,
+    is_decode_only as _decode_only,  # noqa: F401
+    sample_tensor_bytes as _sample_tensor_bytes,  # noqa: F401
+)
+from .runtime import (
+    SleepExtension as SleepExtension,
+    TurboCaMemGenerationHook as TurboCaMemGenerationHook,
+    VllmRuntimeController,
+    allow_nz2 as allow_nz2,
+    rss_anatomy as rss_anatomy,
+)
+from .serial import (
+    VllmAscendAdapter as VllmAscendAdapter,
+    VllmAscendHotSwapAdapter as VllmAscendHotSwapAdapter,
+)
+from .targets import TargetResolver, resolve_symbol
+from .worker import (
+    HybridRsiVllmExtension as HybridRsiVllmExtension,
+    SerialAdapter as SerialAdapter,
+    Worker,
+)
 
 
-def hsb_memory(devices=None, *, npu=None):
-    visible = assigned_devices(devices)
-    if npu is None:
-        if visible != assigned_devices():
-            raise ValueError("visibility mismatch")
-        import torch
-
-        npu = torch.npu
-    index = npu.current_device()
-    if not 0 <= index < len(visible):
-        raise ValueError("unassigned local device")
-    npu.synchronize()
-    free, total = npu.mem_get_info()
-    stats = npu.memory_stats()
-    proc = Path("/proc/self")
-    rss = maps = fds = 0
-    if proc.is_dir():
-        rss = int((proc / "status").read_text().split("VmRSS:")[1].split()[0])
-        with (proc / "maps").open("rb") as stream:
-            maps = sum(1 for _ in stream)
-        fds = len(list((proc / "fd").iterdir()))
-    snap = MemorySnapshot(
-        (total - free) / 2**20,
-        npu.memory_allocated() / 2**20,
-        npu.memory_reserved() / 2**20,
-        stats.get("segment.all.current", 0),
-        stats.get("inactive_split_bytes.all.current", 0),
-        stats.get("num_alloc_retries", 0),
-        stats.get("num_ooms", 0),
-        rss,
-        maps,
-        fds,
-    )
-    return dict(device=str(visible[index]), pid=os.getpid(), **to_wire(snap))
-
-
-def marker_injector(model, draft, binder, patches, *, compiled, clean, stats=None):
-    """Resolve facade hooks at each capture, including in the shadow interpreter."""
-    return MarkerInjector(
-        TargetResolver(model, draft, resolve_symbol, first_input_norm),
-        binder, compiled, clean, patches, compiled_touch, edited_fused_norm, stats,
-    )
-
-
-class _SilentMarker:
-    def add_(self, value):
-        return self
-
-
-class _Policy:
-    """Committed policy has no transaction counter and retains sampler attributes."""
-
-    def __init__(self, fn, original):
-        self.fn, self.original = fn, original
-
-    def __getattr__(self, name):
-        return getattr(self.original, name)
-
-    def __call__(self, *args, **kw):
-        return self.fn(self.original, *args, **kw)
-
-
-class _Sampler:
-    def __init__(self, worker, original):
-        self.worker, self.original = worker, original
-
-    def __getattr__(self, key):
-        return getattr(self.original, key)
-
-    def __call__(self, *args, **kw):
-        self.worker.stats.infer_call_counts["policy"] += 1
-        return self.original(*args, **kw)
-
-
-def _sample_weights(model, torch):
-    """Bound host transfers per tensor. Read raw physical bytes for NPU NZ/C0_16 & CPU tensors."""
-    weights = hashlib.sha256()
-    pointers = []
-    npu_mod = getattr(torch, "npu", None)
-    if npu_mod is not None and callable(getattr(npu_mod, "synchronize", None)):
-        try:
-            if not callable(getattr(npu_mod, "is_available", None)) or npu_mod.is_available():
-                npu_mod.synchronize()
-        except Exception:
-            pass
-    torch_npu = sys.modules.get("torch_npu")
-    for name, p in model.named_parameters():
-        pointers.append(p.data_ptr())
-        raw = p.detach()
-        fmt = None
-        if getattr(getattr(raw, "device", None), "type", None) == "npu" and torch_npu is not None:
-            try:
-                fmt = int(torch_npu.get_npu_format(raw))
-            except Exception:
-                fmt = None
-        weights.update(json.dumps([name, list(p.shape), str(p.dtype), list(p.stride()), fmt]).encode())
-        weights.update(_sample_tensor_bytes(raw, torch))
-    return weights.hexdigest(), pointers
-
-
-def _pool_attributes(platform, backend):
-    yield type(platform), "_global_graph_pool"
-    extra = [
-        getattr(getattr(sys.modules.get(path), name, None), "_all_instances", ())
-        for path, name in (
-            ("vllm.compilation.cuda_graph", "CUDAGraphWrapper"),
-            ("vllm.compilation.breakable_cudagraph", "BreakableCUDAGraphWrapper"),
-        )
-    ]
-    mod = sys.modules.get("vllm_ascend.compilation.breakable_aclgraph")
-    cls = getattr(mod, "BreakableACLGraphWrapper", None)
-    seen = set()
-    for group in (
-        *extra,
-        getattr(cls, "_all_instances", ()),
-        getattr(backend, "_acl_graph_wrappers", ()),
-    ):
-        for wrapper in list(group.values() if isinstance(group, dict) else group or ()):
-            if isinstance(wrapper, weakref.ReferenceType):
-                wrapper = wrapper()
-            if wrapper is None or id(wrapper) in seen:
-                continue
-            seen.add(id(wrapper))
-            for attr in ("graph_pool", "pool"):
-                if hasattr(wrapper, attr):
-                    yield wrapper, attr
-
-
-@contextmanager
-def _capture_pool(platform, backend, pool):
-    with HookStack() as stack:
-        for owner, attr in _pool_attributes(platform, backend):
-            stack.patch(owner, attr, pool)
-        yield
-
-
-@contextmanager
-def _coalesced_capture_gc(enabled: bool, device, *, min_free_mb: int = 1024):
-    if not enabled:
-        yield
-        return
-    was_enabled = gc.isenabled()
-    try:
-        gc.collect(0)
-        gc.disable()
-        start = monotonic_ns()
-        if device.mem_get_info()[0] < min_free_mb * (1 << 20):
-            device.empty_cache()
-        yield (monotonic_ns() - start) / 1e6
-    finally:
-        (gc.enable if was_enabled else gc.disable)()
-
-
-_BOOT_HEAP_FROZEN_PID: int | None = None
-
-
-def _freeze_boot_heap_once():
-    # A forked worker can inherit both a nonempty permanent generation and
-    # its parent's guard. Neither proves this worker has frozen its model.
-    global _BOOT_HEAP_FROZEN_PID
-    pid = os.getpid()
-    if _BOOT_HEAP_FROZEN_PID != pid:
-        gc.collect()
-        gc.freeze()
-        _BOOT_HEAP_FROZEN_PID = pid
-
-
-@contextmanager
-def preserve_boot_freeze_gc(
-    npu_mod, *, coalesce_gc: bool = False, suppress_post_empty_cache: bool = False
-):
-    """Preserve the worker's permanent generation across vLLM capture windows."""
-    was_enabled = gc.isenabled()
-    times = {}
-    start = monotonic_ns()
-    _freeze_boot_heap_once()
-    if not coalesce_gc:
-        gc.collect()
-    gc.disable()
-    try:
-        times["gc_before_ms"] = (monotonic_ns() - start) / 1e6
-        if coalesce_gc:
-            start = monotonic_ns()
-            if npu_mod.mem_get_info()[0] < 1024 * (1 << 20):
-                npu_mod.empty_cache()
-            times["empty_cache_before_ms"] = (monotonic_ns() - start) / 1e6
-        with HookStack() as stack:
-            # The runner imports the function by name. Also cover callers that
-            # look it up on gc_utils at capture time.
-            for path in ("vllm.v1.worker.gpu.model_runner", "vllm.utils.gc_utils"):
-                module = sys.modules.get(path)
-                if hasattr(module, "freeze_gc_for_cudagraph_capture"):
-                    stack.patch(module, "freeze_gc_for_cudagraph_capture", nullcontext)
-            assert not gc.isenabled(), "GC enabled before capture"
-            yield times
-            assert not gc.isenabled(), "GC enabled during capture"
-    finally:
-        start = monotonic_ns()
-        (gc.enable if was_enabled else gc.disable)()
-        if not coalesce_gc:
-            gc.collect()
-        times["gc_after_ms"] = (monotonic_ns() - start) / 1e6
-    if not suppress_post_empty_cache:
-        start = monotonic_ns()
-        npu_mod.empty_cache()
-        times["empty_cache_after_ms"] = (monotonic_ns() - start) / 1e6
-
-
-def _capture_model(
-    runner,
-    torch,
-    *,
-    preserve_boot_freeze: bool = True,
-    coalesce_capture_gc=False,
-    suppress_post_capture_empty_cache=False,
-):
-    """Profile the exclusive V2 worker, restoring every temporary hook on exit."""
-    device = torch.npu
-    accelerator = getattr(torch, "accelerator", None)
-    upstream = sys.modules.get("vllm.v1.worker.gpu.model_runner")
-    # Coalescing always owns the GC window, even when stock GC is otherwise requested.
-    managed_gc = preserve_boot_freeze or coalesce_capture_gc
-    times = dict.fromkeys(
-        (
-            "gc_before_ms",
-            "empty_cache_before_ms",
-            "empty_cache_after_ms",
-            "gc_after_ms",
-            "gc_unfreeze_ms",
-            "sync_ms",
-        ),
-        0.0,
-    )
-    graph_times = {}
-    started = monotonic_ns()
-
-    def timed(key, fn, *args, **kwargs):
-        t = monotonic_ns()
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            times[key] += (monotonic_ns() - t) / 1e6
-
-    @contextmanager
-    def stock_window(*args, **kwargs):
-        t = monotonic_ns()
-        with stock_gc(*args, **kwargs):
-            times["gc_before_ms"] += (monotonic_ns() - t) / 1e6
-            try:
-                yield
-            finally:
-                end = monotonic_ns()
-        times["gc_after_ms"] += (monotonic_ns() - end) / 1e6 - times["gc_unfreeze_ms"]
-
-    @contextmanager
-    def measure_graph(graph, *args, **kwargs):
-        assert not gc.isenabled(), "GC enabled at NPU graph entry"
-        t = monotonic_ns()
-        # Memory/API calls nested inside the graph context have their own timers.
-        nested = sum(times.values())
-        with original_graph(graph, *args, **kwargs) as value:
-            assert not gc.isenabled(), "GC enabled during NPU graph capture"
-            try:
-                yield value
-            finally:
-                assert not gc.isenabled(), "GC enabled at NPU graph exit"
-        graph_times[id(graph)] = (monotonic_ns() - t) / 1e6 - (sum(times.values()) - nested)
-
-    def after_capture():
-        return bool(graph_times or runner.cudagraph_manager.graphs)
-
-    def flush(*args, **kwargs):
-        after = after_capture()
-        # Managed captures flush once after the post-capture collection.
-        if (after and (managed_gc or suppress_post_capture_empty_cache)) or (
-            not after and coalesce_capture_gc
-        ):
-            return
-        key = "empty_cache_after_ms" if after else "empty_cache_before_ms"
-        return timed(key, original_empty, *args, **kwargs)
-
-    def memory_info(*args, **kwargs):
-        key = "sync_ms" if after_capture() else "empty_cache_before_ms"
-        return timed(key, original_info, *args, **kwargs)
-
-    with HookStack() as stack:
-        if managed_gc:
-            gc_times = stack.enter_context(
-                preserve_boot_freeze_gc(
-                    device,
-                    coalesce_gc=coalesce_capture_gc,
-                    suppress_post_empty_cache=suppress_post_capture_empty_cache,
-                )
-            )
-        else:
-            stack.callback(gc.enable if gc.isenabled() else gc.disable)
-            stock_gc = getattr(upstream, "freeze_gc_for_cudagraph_capture", None)
-            if stock_gc is not None:
-                stack.patch(upstream, "freeze_gc_for_cudagraph_capture", stock_window)
-            unfreeze = gc.unfreeze
-            stack.patch(gc, "unfreeze", lambda: timed("gc_unfreeze_ms", unfreeze))
-            gc.disable()
-        if accelerator is not None:
-            original_empty = accelerator.empty_cache
-            original_info = accelerator.get_memory_info
-            stack.patch(accelerator, "empty_cache", flush)
-            stack.patch(accelerator, "get_memory_info", memory_info)
-        original_graph = getattr(device, "graph", None)
-        if original_graph is not None:
-            stack.patch(device, "graph", measure_graph)
-        assert not gc.isenabled(), "GC enabled before capture_model"
-        runner.capture_model()
-        timed("sync_ms", device.synchronize)
-    if managed_gc:
-        for key, duration in gc_times.items():
-            times[key] += duration
-    buckets = {}
-    for desc, graph in runner.cudagraph_manager.graphs.items():
-        duration = graph_times.get(id(graph), graph_times.get(id(getattr(graph, "graph", None))))
-        if duration is not None:
-            buckets[str(desc.num_tokens)] = duration
-    times["acl_capture_ms"] = sum(graph_times.values())
-    total = (monotonic_ns() - started) / 1e6
-    times["other_ms"] = total - sum(times.values())
-    times.update(
-        total_capture_ms=total,
-        per_bucket_ms=buckets,
-        acl_capture_per_bucket_ms=buckets,
-        sync_after_ms=times["sync_ms"],
-    )
-    return times
-
-
-def excluded_window(probe):
-    target = probe.get("excluded_descriptor")
-    group = probe.get("excluded_probe", (target,))
-    # A staggered numeric batch can visit an excluded shape without being
-    # the exact-size negative proof required by the witness gate.
-    if target is None and "expected_top20" not in probe:
-        raise ConsistencyError("missing excluded descriptor")
-    if not isinstance(group, (list, tuple, set, frozenset)) or not group or (
-        target is not None and target not in group
-    ):
-        raise ConsistencyError("excluded probe group missing target")
-    return tuple(group)
+def __getattr__(name):
+    if name == "_BOOT_HEAP_FROZEN_PID":
+        return capture._BOOT_HEAP_FROZEN_PID
+    raise AttributeError(name)
 
 
 class VllmWorker(Worker):
@@ -477,7 +196,9 @@ class VllmWorker(Worker):
         mode = _compilation_mode(self.cfg.compilation_config.mode)
         if not eager and compiler is None and mode != "0":
             compiler = NativeCompilerCacheHook(
-                self.runner, ScopedVllmBackendObserver(self.runner), ("AscendRMSNorm", "AscendGemmaRMSNorm", "AscendSiluAndMul")
+                self.runner,
+                ScopedVllmBackendObserver(self.runner),
+                ("AscendRMSNorm", "AscendGemmaRMSNorm", "AscendSiluAndMul"),
             )
         ops = tuple(compiler.ops) if compiler else ()
         caps = AdapterCapabilities(
@@ -506,10 +227,18 @@ class VllmWorker(Worker):
             compiled_lowered_ops=ops,
             max_banks=max_banks,
             evict_on_rollback=evict_on_rollback,
-            draft_classes=tuple(sorted({
-                type(m).__module__ + "." + type(m).__qualname__
-                for m in getattr(getattr(getattr(self.runner, "speculator", None), "model", None), "modules", lambda: ())()
-            })),
+            draft_classes=tuple(
+                sorted(
+                    {
+                        type(m).__module__ + "." + type(m).__qualname__
+                        for m in getattr(
+                            getattr(getattr(self.runner, "speculator", None), "model", None),
+                            "modules",
+                            lambda: (),
+                        )()
+                    }
+                )
+            ),
             prefix_cache=self.prefix_cache,
             descriptors={
                 descriptor_key(d): [d.num_tokens, getattr(d, "num_reqs", None) or d.num_tokens]
@@ -592,444 +321,43 @@ class VllmWorker(Worker):
             if stream is not None:
                 stream.synchronize()
 
+    def _uses_runtime_controller(self):
+        return isinstance(self.runtime, VllmRuntimeController)
+
     def attach_baseline_if_needed(self):
-        if self.caps.enforce_eager or self.attached:
-            return
-        from vllm.platforms import current_platform
+        return GraphCaptureController(self).attach_baseline_if_needed()
 
-        if self.preserve_boot_freeze:
-            _freeze_boot_heap_once()
-        manager = self.runner.cudagraph_manager
-        pool = getattr(manager, "pool", None)
-        if pool is None:
-            pool = current_platform.get_global_graph_pool()
-        self.boot_fields = [
-            (o, k, vars(o).get(k, _MISSING)) for o, k in _pool_attributes(current_platform, self.backend)
-        ]
-        self.bank = adopt_base(self, pool, slot_digest({}))
-        self.bank.aux = [row for row in managers(self.runner) if row[2] is not manager]
-        if self.baseline_mode == "marked_on_first_attach":
-            borrowed, stock = self.banks, self.bank
-            from ..core.graph_bank import GraphBankPool
-
-            self.banks = GraphBankPool("Base", borrowed.max_banks, borrowed.device)
-            self.banks.begin("boot", "Base")
-            try:
-                self._capture("boot", "Base", self.caps.captured_buckets, {}, manager, self.bank.params)
-                self.bank = self.banks.staged_banks["boot"]
-                self.bank.captured_digest = slot_digest({})
-                self._select()
-                self.banks.commit("boot", "Base")
-            except BaseException:
-                failed, self.banks, self.bank = self.banks, borrowed, stock
-                self._select()
-                failed.abort("boot")
-                borrowed.release_bank(borrowed.committed_banks.pop("Base"))
-                self.bank = None
-                raise
-            self.boot_manager = self.bank.manager
-            self.boot_map = self.bank.graph_map
-            self.boot_pool = self.boot_manager.pool
-            self.boot_fields = []
-            # The complete replacement now owns all serving descriptors. Retire
-            # the previous manager only after the pointer flip has succeeded.
-            stock.borrowed = False
-            borrowed.release_bank(borrowed.committed_banks.pop("Base"))
-        self.snapshots = CompilerSnapshotBank(self.banks)
-        self.attached = True
-
-    def _hook_state(self):
-        # Store identities only: diagnostics must not pin methods or retired managers.
-        def field(obj, key):
-            return id(vars(obj).get(key, _MISSING)) if obj is not None else None
-
-        manager = getattr(self.runner, "cudagraph_manager", None)
-        try:
-            attn = self.attention()
-        except (StopIteration, AttributeError):
-            attn = None
-        envs = sys.modules.get("vllm.envs")
-        return {
-            "run_fullgraph_native": field(manager, "run_fullgraph"),
-            "self_attn_native": field(attn, "forward"),
-            "gc_utils_restored": tuple(
-                field(sys.modules.get(path), "freeze_gc_for_cudagraph_capture")
-                for path in ("vllm.utils.gc_utils", "vllm.v1.worker.gpu.model_runner")
-            ),
-            "vllm_envs_restored": tuple(
-                (os.getenv(key), field(envs, key))
-                for key in VLLM_ENV_KEYS
-            ),
-        }
+    _hook_state = hooks.hook_state
+    strip = hooks.strip
+    set_excluded_probe = hooks.set_excluded_probe
+    wrap = hooks.wrap
 
     def assert_post_tx_clean(self):
-        assert_post_tx_clean(worker=self)
-
-    def strip(self):
-        if self.verify_stack:
-            self.verify_stack.close()
-            self.verify_stack = None
-        self.decode_events = []
-        self.excluded_probe = self.decode_descriptor = None
-        self.stats.freeze_stats()
-        self.native_verifier.buffers.clear()
-
-    def set_excluded_probe(self, tx_id, key):
-        if (
-            tx_id != self._active_tx_id or not self.activated or not self.verify_stack
-            or (key is None) == (self.excluded_probe is None)
-        ):
-            raise ConsistencyError("invalid excluded probe window")
-        if key is not None:
-            if isinstance(key, str):
-                key = (key,)
-            if not isinstance(key, (tuple, list, set, frozenset)) or not key or not all(
-                isinstance(k, str) for k in key
-            ):
-                raise ConsistencyError("invalid excluded probe group")
-            key = frozenset(key)
-            descriptors = self.plan.descriptors
-            if (not key.issubset(self.plan.excluded_descriptors)
-                    or not key.issubset(descriptors)
-                    or len({descriptors[k][1] for k in key}) != 1):
-                raise ConsistencyError("invalid excluded probe descriptors")
-        self.excluded_probe = key
-        self.decode_descriptor = None
-        return True
-
-    def wrap(self, original):
-        def forward(*args, **kw):
-            out = original(*args, **kw)
-            n = out.shape[0]
-            if n not in self.caps.captured_buckets:
-                return out
-            if not self.capture_window:
-                if _decode_only():
-                    key = getattr(self, "decode_descriptor", None)
-                    if (
-                        key is not None and self.excluded_probe and key in self.excluded_probe
-                        and self.activated and key in self.plan.excluded_descriptors
-                        and self.plan.descriptors[key][0] == n
-                    ):
-                        self.excluded_probe_calls[key] += 1
-                    else:
-                        self.python_calls += 1
-                return out
-            if self.stats.capturing():
-                self.stats.capture_call_counts[f"attention@{n}"] += 1
-            fn = self.capturing_slots.get(f"attention@{n}")
-            if fn:
-                return fn(out, _SilentMarker() if self.clean else self.bucket_markers[self.capture_key])
-            if not self.clean and not self.target_marker:
-                self.bucket_markers[self.capture_key].add_(1)
-            return out
-
-        return forward
+        hooks.assert_post_tx_clean(worker=self)
 
     def _check_serving_graphs(self):
-        if self.bank is None:
-            return
-        manager = self.runner.cudagraph_manager
-        if (
-            manager is not self.bank.manager
-            or manager.graphs.keys() != self.bank.descriptors.keys()
-            or any(manager.graphs[k] is not lease.graph for k, lease in self.bank.descriptors.items())
-        ):
-            raise RecoveryRequired("serving graph differs from graph bank")
+        WitnessCollector(self)._check_serving_graphs()
 
     def receipt(self, env, op, **kw):
-        if op in ("commit", "inspect", "abort"):
-            self._check_serving_graphs()
-        return super().receipt(env, op, **kw)
+        return WitnessCollector(self).receipt(super().receipt, env, op, **kw)
 
     def snapshot(self, *, include_memory=False):
-        self._check_serving_graphs()
-        row = super().snapshot(include_memory=include_memory)
-        if getattr(self, "decode_events", None):
-            self.decode_events[-1][1].synchronize()
-            row = replace(row, step_ms=tuple(float(a.elapsed_time(b)) for a, b in self.decode_events))
-        if not self.bank:
-            row = replace(
-                row,
-                graph_map=self.boot_map,
-                descriptor_graphs={
-                    descriptor_key(d): graph_identity_map([(d, g)])[str(d.num_tokens)]
-                    for d, g in self.runner.cudagraph_manager.graphs.items()
-                }
-                if self.boot_map
-                else {},
-                bank_states={"Base": "active"} if self.boot_map else {},
-                active_bank_count=int(bool(self.boot_map)),
-            )
-        row = replace(
-            row,
-            base_graph_map=self.boot_map,
-            markerless=not self.bank or self.bank.artifact is None,
-            code_fingerprint=self.fingerprint() if self._active_tx_id and self.activated else "",
-            bucket_replays=dict(self.bucket_replays),
-            excluded_probe_calls=dict(self.excluded_probe_calls),
-            decode_shapes=tuple(sorted(getattr(self,"decode_shapes",()))),
-            prefill_calls=getattr(self, "prefill_calls", 0),
-            capture_hits=dict(self.capture_hits),
-        )
-        if self.bank:
-            counts, tags = {}, self.bank.symbol_bucket_tags
-            for symbol, cells in self.bank.symbol_bucket_markers.items():
-                counts[symbol] = {}
-                for key, buf in cells.items():
-                    count = int(buf[0].item())
-                    counts[symbol][key] = count
-                    tag = tags.get(symbol, {}).get(key)
-                    if tag is not None and count and int(buf[1].item()) % (1 << 64) != tag:
-                        raise ConsistencyError("wrong device artifact")
-            totals = {
-                symbol: sum(values.values()) for symbol, values in counts.items() if symbol != "attention"
-            }
-            buckets = {}
-            for cells in counts.values():
-                for key, value in cells.items():
-                    n = key.partition(":")[0]
-                    buckets[n] = buckets.get(n, 0) + value
-            row = replace(
-                row,
-                bucket_markers=buckets,
-                symbol_bucket_markers=counts,
-                symbol_bucket_tags=tags,
-                descriptor_graphs=self.bank.descriptor_graphs,
-                device_markers={**row.device_markers, **totals},
-            )
-        if self._active_tx_id and self.activated:
-            if self._paired_graph():
-                CompilerLifecycle(self).validate_post_probe()
-            if self.plan.deleted_members:
-                absent = []
-                for patch in self.intent.modules:
-                    for name in self.plan.deleted_members:
-                        if name.startswith(patch.module_name + "."):
-                            *parents, key = name[len(patch.module_name) + 1 :].split(".")
-                            owner = sys.modules[patch.module_name]
-                            for part in parents:
-                                owner = vars(owner)[part]
-                            if key not in vars(owner):
-                                absent.append(name)
-                row = replace(row, removed_symbols=tuple(sorted(absent)))
-            if self.intent.launch_updates:
-                observed = self._runtime_values(self.runtime.snapshot())
-                if observed == self.runtime_expected:
-                    # Compare the actual dispatch table in requests first. The witness
-                    # uses the caller's units, including unambiguous token subsets.
-                    sizes = self.intent.launch_updates.get("cuda_graph_bs")
-                    if not self.plan.rollback and sizes and sizes != observed["cuda_graph_bs"]:
-                        tokens = dict(zip(self.runtime_expected["cuda_graph_bs"], sizes))
-                        observed["cuda_graph_bs"] = [tokens[n] for n in observed["cuda_graph_bs"]]
-                    row = replace(row, runtime_readback=observed)
-        return row
+        return WitnessCollector(self).snapshot(super().snapshot, include_memory=include_memory)
 
     def memory(self):
-        row = hsb_memory()
-        row.pop("device")
-        row.pop("pid")
-        return MemorySnapshot(**row)
+        return WitnessCollector(self).memory()
 
     def markers(self):
-        banks = [*self.banks.committed_banks.values(), *self.banks.staged_banks.values()]
-        return {
-            b.version: sum(
-                int(marker[0].item()) for marker in {id(m): m for m in b.artifact.values()}.values()
-            )
-            for b in banks
-            if b.artifact is not None
-        }
+        return WitnessCollector(self).markers()
 
     def evidence_snapshot(self, *, include_memory=False):
-        if (
-            hasattr(self, "runner")
-            and self.bank
-            and self.runner.cudagraph_manager is not self.bank.manager
-        ):
-            raise ConsistencyError("runner graph bank changed")
-        artifacts = dict(
-            installed=slot_digest(self.slots),
-            captured=self.bank.captured_digest if self.bank else slot_digest({}),
-            version=self.bank.version if self.bank else "Base",
-        )
-        if hasattr(self, "capture_profile_ms"):
-            artifacts["capture_profile_ms"] = self.capture_profile_ms
-        proof = getattr(self.hook, "last_invalidation", None)
-        if proof is not None:
-            artifacts["compiler_invalidation"] = proof.copy()
-        return self.snapshot(include_memory=include_memory), list(self.dispatch), artifacts
+        return WitnessCollector(self).evidence_snapshot(include_memory=include_memory)
 
     def _select(self):
-        from vllm.platforms import current_platform
-
-        if self.bank is None:
-            return
-        check_owners(self.runner, self.owners)
-        if self.bank.borrowed:
-            for o, k, v in self.boot_fields:
-                _restore_attributes(o, {k: v})
-        else:
-            for owner, attr in _pool_attributes(current_platform, self.backend):
-                setattr(owner, attr, self.bank.manager.pool)
-        for obj, key, value in getattr(self.bank, "aux", ()):
-            setattr(obj, key, value)
-        self.runner.cudagraph_manager = self.bank.manager
-        self.backend._graph_params = self.bank.params
-        if isinstance(self.runtime, VllmRuntimeController):
-            self.runtime.bind_manager(self.bank.manager)
+        GraphCaptureController(self)._select()
 
     def _capture(self, tx, version, sizes, slots, old, old_params):
-        import torch
-        from vllm.config import set_current_vllm_config
-        from vllm.platforms import current_platform
-
-        shadow = copy.copy(old)
-        vars(shadow).pop("run_fullgraph", None)
-        shadow.graphs = {}
-        shadow._graphs_captured = False
-        if isinstance(self.runtime, VllmRuntimeController):
-            # Capture the complete inventory. Restrict dispatch only on activation.
-            self.runtime.bind_manager(shadow, boot=True)
-        shadow._capture_descs = {
-            mode: [d for d in group if d.num_tokens in sizes]
-            for mode, group in shadow._capture_descs.items()
-            if any(d.num_tokens in sizes for d in group)
-        }
-        shadow.pool = current_platform.graph_pool_handle()
-        if shadow.pool == self.boot_pool or shadow.pool in self.banks.pools:
-            raise RecoveryRequired("allocator reused live pool")
-        shadow.aux_hidden_states = []
-        targets = getattr(
-            self.plan, "executable_targets", self.plan.affected_symbols if self.plan else ()
-        )
-        self.target_marker = bool(targets)
-        draft_slots = self._draft_slots(targets)
-        native_tags = {
-            m.ref.target_symbol: int(str(m.note["artifact_tag_u64"]), 0) for m in self.native_meta
-        }
-        descriptors = {descriptor_key(d): d.num_tokens for d in old.graphs if d.num_tokens in sizes}
-        matrix, tags = {}, {}
-        if not self.clean:
-            symbols = [*targets, *draft_slots.values()]
-            if not targets or any(key.startswith("attention@") for key in slots):
-                symbols.append("attention")
-            for symbol in symbols:
-                width = 4 if symbol in native_tags else 1
-                matrix[symbol] = {
-                    key: torch.zeros(width, device="npu", dtype=torch.int64) for key in descriptors
-                }
-                if width == 4:
-                    tags[symbol] = {k: native_tags[symbol] for k in descriptors}
-            validate_storage(
-                (matrix, tags),
-                *(
-                    (b.symbol_bucket_markers, b.symbol_bucket_tags)
-                    for b in self.banks.committed_banks.values()
-                ),
-            )
-        self.bucket_markers = (matrix.get("attention") or next(iter(matrix.values()))) if matrix else {}
-        self.capture_key = None
-
-        def select(key):
-            self.capture_key = key
-            ROUTES.clear()
-            self.native_verifier.buffers.clear()
-            if key is None or not matrix:
-                return
-            for i, symbol in enumerate(targets):
-                ROUTES[i] = matrix[symbol][key]
-            for i, symbol in draft_slots.items():
-                ROUTES[i] = matrix[symbol][key]
-            for meta in self.native_meta:
-                self.native_verifier.buffers[meta.ref.sha256] = matrix[meta.ref.target_symbol][key]
-
-        if len(descriptors) == 1:
-            select(next(iter(descriptors)))
-        self.capture_window, self.capturing_slots = True, slots
-        before = self.stats.capture_call_counts.copy()
-        aux = []
-        try:
-            with HookStack() as stack:
-                if not CaptureDescriptors.bind(stack, shadow, select):
-                    shadow._capture_descs = {
-                        mode: CaptureDescriptors(group, select) for mode, group in shadow._capture_descs.items()
-                    }
-                for root, key, prior in managers(self.runner):
-                    if prior is old:
-                        continue
-                    replica = copy.copy(prior)
-                    replica.graphs = {}
-                    replica._graphs_captured = False
-                    replica.pool = shadow.pool
-                    replica.aux_hidden_states = []
-                    aux.append((root, key, replica))
-                    stack.patch(root, key, replica)
-                stack.patch(self.runner, "cudagraph_manager", shadow)
-                stack.patch(self.backend, "_graph_params", None)
-                if not (self.target_marker and self.plan.requires_compiler_invalidation):
-                    owner = self.attention()
-                    stack.patch(owner, "forward", self.wrap(owner.forward))
-                if self.target_marker and not self.plan.requires_compiler_invalidation:
-                    self.patch_target(stack, sizes)
-                with (
-                    _capture_pool(current_platform, self.backend, shadow.pool),
-                    set_current_vllm_config(self.cfg),
-                ):
-                    self.backend.set_graph_params(shadow.capture_sizes)
-                    self.capture_profile_ms = _capture_model(
-                        self.runner,
-                        torch,
-                        preserve_boot_freeze=self.preserve_boot_freeze,
-                        coalesce_capture_gc=self.coalesce_capture_gc,
-                        suppress_post_capture_empty_cache=self.suppress_post_capture_empty_cache,
-                    )
-                params = self.backend.get_graph_params()
-            private = shadow.graphs.copy()
-            if (
-                set(private) != {d for d in old.graphs if d.num_tokens in sizes}
-                or shadow.hidden_states is not old.hidden_states
-            ):
-                raise RecoveryRequired("unexpected graph descriptors or output storage")
-            for d, g in old.graphs.items():
-                if d not in private:
-                    shadow.graphs[d] = g
-                    for k in ("events", "handles", "workspaces", "attn_params"):
-                        old_table = getattr(old_params, k, {})
-                        if d.num_tokens in old_table:
-                            getattr(params, k)[d.num_tokens] = old_table[d.num_tokens]
-            shadow._capture_descs = old._capture_descs
-            if any(not m.graphs for _, _, m in aux):
-                raise RecoveryRequired("draft capture incomplete")
-            self.capture_hits = dict(self.stats.capture_call_counts - before)
-            self.banks.validate(
-                tx,
-                private,
-                shadow.pool,
-                share_from=self.banks.active if self.banks.committed_banks else None,
-                manager=shadow,
-                params=params,
-                artifact=None if self.clean else self.bucket_markers,
-            )
-            bank = self.banks.staged_banks[tx]
-            bank.aux = aux
-            bank.symbol_bucket_markers, bank.symbol_bucket_tags = matrix, tags
-            bank.native_tag = next(iter(native_tags.values()), None)
-        except BaseException:
-            torch.npu.synchronize()
-            shared = {id(g) for _, _, m in managers(self.runner) for g in m.graphs.values()}
-            for m in [shadow, *(m for _, _, m in aux)]:
-                for g in m.graphs.values():
-                    if id(g) not in shared:
-                        reset_graph(g)
-                m.graphs = {}
-                m.pool = m.hidden_states = m.intermediate_tensors = None
-            raise
-        finally:
-            ROUTES.clear()
-            self.capture_window = False
-            self.bucket_markers = self.capturing_slots = None
-            self.native_verifier.buffers.clear()
+        return GraphCaptureController(self)._capture(tx, version, sizes, slots, old, old_params)
 
     def _draft_model(self):
         return getattr(getattr(self.runner, "speculator", None), "model", None)
@@ -1039,10 +367,13 @@ class VllmWorker(Worker):
 
     def _markers(self):
         return marker_injector(
-            self.model, self._draft_model(), self.binder,
+            self.model,
+            self._draft_model(),
+            self.binder,
             getattr(getattr(self, "intent", None), "modules", ()),
             compiled=self.plan.requires_compiler_invalidation,
-            clean=self.clean, stats=getattr(self, "stats", None),
+            clean=self.clean,
+            stats=getattr(self, "stats", None),
         )
 
     def patch_target(self, stack, sizes):
@@ -1063,7 +394,12 @@ class VllmWorker(Worker):
         return binding_code(symbols, slots, resolve_symbol)
 
     def fingerprint(self):
-        return digest([self._binding_code(self.plan.affected_symbols, self.slots), [m.ref.sha256 for m in self.native_meta]])
+        return digest(
+            [
+                self._binding_code(self.plan.affected_symbols, self.slots),
+                [m.ref.sha256 for m in self.native_meta],
+            ]
+        )
 
     def _bank_code(self, bank, slots):
         return digest([bank.candidate_key, self._binding_code(bank.binding_symbols, slots)])
@@ -1100,7 +436,7 @@ class VllmWorker(Worker):
     def stage(self):
         self._hook_baseline = self._hook_state()
         self._saved_epoch = getattr(self.hook, "epoch", 0)
-        self.base_times = (0., 0.)
+        self.base_times = (0.0, 0.0)
         self.clean = False
         self._deferred = None
         self.binding_digest = ""
@@ -1180,17 +516,7 @@ class VllmWorker(Worker):
         CompilerLifecycle(self).materialize()
 
     def recapture_clean(self):
-        self.strip()
-        self.drain()
-        self.bank = self.old[2]
-        self._select()
-        CompilerLifecycle(self).undo_recompile()
-        self.banks.abort(self._active_tx_id)
-        self.clean = True
-        self.materialize_graph()
-        self.bank = self.banks.select(self._active_tx_id, self.target)
-        self.install()
-        self.flush()
+        GraphCaptureController(self).recapture_clean()
 
     def observe_policy(self):
         self.verify_stack.patch(self.runner, "sampler", _Sampler(self, self.runner.sampler))
@@ -1251,328 +577,4 @@ class VllmWorker(Worker):
         CompilerLifecycle(self).release_observations()
 
 
-class HybridRsiVllmExtension(SleepExtension):
-    """vLLM worker_extension_cls mixin. No CUDA/NPU initialization on import."""
-
-    def check_cleanliness(self):
-        worker = getattr(self, "_hybridrsi", None)
-        flags = dict.fromkeys(
-            (
-                "run_fullgraph_native",
-                "self_attn_native",
-                "gc_utils_restored",
-                "vllm_envs_restored",
-            ),
-            True,
-        )
-        trial = getattr(getattr(worker, "fence", None), "trial", None)
-        flags.update(trial_cleanliness(worker) if trial else compiler_cleanliness(worker))
-        if worker:
-            if not trial and all(flags.values()):
-                worker.assert_post_tx_clean()
-            worker._check_serving_graphs()
-            baseline = getattr(worker, "_hook_baseline", None)
-            if baseline:
-                flags.update({key: value == baseline[key] for key, value in worker._hook_state().items()})
-        clean = all(flags.values())
-        return {
-            "ok": clean,
-            "clean": clean,
-            "all_restored": clean,
-            **flags,
-            "installed": worker is not None,
-            "rank": getattr(self, "rank", None),
-        }
-
-    def rss_anatomy(self):
-        return dict(rss_anatomy(), rank=getattr(self, "rank", None))
-
-    def hybridrsi_control(self, op, *args, **kwargs):
-        if op in ("check_cleanliness", "rss_anatomy"):
-            return getattr(self, op)()
-        assigned_devices()
-        import torch
-
-        with torch.inference_mode():
-            if op == "install":
-                if hasattr(self, "_hybridrsi"):
-                    raise ConsistencyError("already installed")
-                self._hybridrsi = VllmWorker(
-                    self, compiler=getattr(self, "hybridrsi_compiler", None), **kwargs
-                )
-                return True
-            worker = self._hybridrsi
-            if op == "excluded_probe":
-                return worker.set_excluded_probe(*args)
-            if op == "reclaim":
-                return worker.reclaim()
-            if op == "observe_open":
-                worker.drain()
-                worker.attach_baseline_if_needed()
-                if worker.verify_stack:
-                    raise ConsistencyError("overlapping observation")
-                worker.verify_stack = observe(worker)
-                return True
-            if op == "observe_close":
-                worker.strip()
-                return True
-            if op == "background":
-                from .shadow_compiler import background
-
-                return background(worker, *args)
-            if op == "strip_trial":
-                if worker._active_tx_id == args[0]:
-                    worker.strip()
-                return True
-            if op == "discard_shadow":
-                if worker.shadow and worker.shadow[0].tx_id == args[0]:
-                    worker.shadow = None
-                return True
-            if op == "snapshot":
-                row, dispatch, artifacts = worker.evidence_snapshot(**kwargs)
-                return to_wire((row, dispatch, artifacts))
-            if op == "inject_once":
-                if os.getenv(
-                    "VAHS_ALLOW_FAULT_INJECT", os.getenv("HYBRIDRSI_ALLOW_FAULT_INJECT")
-                ) != "1" or args[0] not in (
-                    "prepare",
-                    "activate",
-                ):
-                    raise ValueError("fault injection disabled")
-                if args[1] == worker.identity.rank:
-                    worker.fault = args[0]
-                return True
-            if op == "freeze_stats":
-                worker.stats.freeze_stats()
-                return True
-            env, *params = args
-            if isinstance(env, dict):
-                env = from_wire(env, TxEnvelope)
-            if op in ("prepare", "materialize", "shadow_prepare"):
-                params[-1] = _unpack_plan(params[-1])
-            result = worker.command(env, op, *params, **kwargs)
-            return to_wire(result)
-
-    hotswap_control = orsi_control = rsi_graph = hybridrsi_control
-
-    def hsb_memory(self):
-        return hsb_memory()
-
-
 VllmAscendWorkerExtension = V2HotSwapWorkerExtension = HybridRsiVllmExtension
-
-
-class VllmAscendHotSwapAdapter(SerialAdapter):
-    fuse_witness = True
-
-    def __init__(
-        self,
-        llm,
-        ranks,
-        *,
-        generate,
-        probes=(),
-        route="hybridrsi_control",
-        max_banks=2,
-        preserve_boot_freeze: bool = True,
-    ):
-        if type(max_banks) is not int or max_banks not in (2, 3):
-            raise ValueError("max_banks must be 2 or 3")
-        self.max_banks = max_banks
-        self.preserve_boot_freeze = preserve_boot_freeze
-        self.llm, self._ranks, self.generate, self.route = llm, frozenset(ranks), generate, route
-        self.probes = probes
-        self.last = {}
-        self.paused = False
-        import threading
-
-        self.admission = threading.Lock()
-
-    def _collect(self, method, *args, **kwargs):
-        try:
-            timeout = (
-                180 if method == self.route and args and args[0] in ("install", "materialize") else 60
-            )
-            rows = self.llm.collective_rpc(
-                method, args=tuple(to_wire(args)), kwargs=to_wire(kwargs), timeout=timeout
-            )
-        except Exception as exc:
-            raise RecoveryRequired("uncertain collective delivery") from exc
-        if not isinstance(rows, (list, tuple)) or len(rows) != len(self.ranks):
-            raise RecoveryRequired("incomplete collective")
-        return rows
-
-    def hotswap_control(self, op, *args, **kwargs):
-        return self._collect(self.route, op, *args, **kwargs)
-
-    hybridrsi_control = hotswap_control
-
-    def check_cleanliness(self):
-        return self.hotswap_control("check_cleanliness")
-
-    def rss_anatomy(self):
-        return self.hotswap_control("rss_anatomy")
-
-    def utility(self, method, *args, **kwargs):
-        self._acks(self._collect(method, *args, **kwargs))
-
-    def flush_cache(self):
-        self.utility("orsi_flush_cache")
-
-    def _sleep_transition(self, op, expected, **kw):
-        native = getattr(self.llm, op, None)
-        rows = [native(**kw)] if callable(native) else self._collect(op, **kw)
-        if any(r is not None and not strict_rpc_ok(r) for r in rows):
-            raise RecoveryRequired("sleep/wake failed")
-        engine = getattr(self.llm, "llm_engine", None)
-        readback = next(
-            (
-                fn
-                for owner in (self.llm, engine, getattr(engine, "engine_core", None))
-                if callable(fn := getattr(owner, "is_sleeping", None))
-            ),
-            None,
-        )
-        states = [readback()] if readback is not None else self._collect("is_sleeping")
-        if any(state is not expected for state in states):
-            raise RecoveryRequired("sleep state mismatch")
-
-    def sleep(self, **kw):
-        with self.admission:
-            self.utility("vahs_sleep_preflight", kw.get("level", 1))
-            self.paused = True
-            self.utility("vahs_suspend")
-            self._sleep_transition("sleep", True, **kw)
-
-    def wake_up(self, **kw):
-        with self.admission:
-            bypass = allow_nz2()
-            try:
-                if bypass:
-                    self.utility("vahs_wake_begin")
-                self._sleep_transition("wake_up", False, **kw)
-            finally:
-                if bypass:
-                    self.utility("vahs_wake_end")
-            self.utility("vahs_wake_verify")
-            self.paused = False
-
-    def freeze_stats(self):
-        self.utility(self.route, "freeze_stats")
-
-    def install(self, **kw):
-        if len(assigned_devices()) != len(self.ranks):
-            raise ValueError("one assigned card per rank required")
-        kw.setdefault("max_banks", self.max_banks)
-        kw.setdefault("preserve_boot_freeze", self.preserve_boot_freeze)
-        self.utility(self.route, "install", **kw)
-
-    def inject_once(self, op, rank):
-        if (
-            os.getenv("VAHS_ALLOW_FAULT_INJECT", os.getenv("HYBRIDRSI_ALLOW_FAULT_INJECT")) != "1"
-            or op not in ("prepare", "activate")
-            or rank not in self.ranks
-        ):
-            raise ValueError("invalid or disabled injection")
-        self.utility(self.route, "inject_once", op, rank)
-
-    def rpc(self, envelope, op, *args, **kwargs):
-        if op == "pause":
-            with self.admission:
-                self.paused = True
-        if op == "active":
-            kwargs["flush_after"] = True
-        rows = self._collect(self.route, op, envelope, *args, **kwargs)
-        if op not in ("pause", "resume"):
-            cls = RankWitness if op in WITNESS_OPS else RankReceipt
-            try:
-                rows = [_unpack_row(r, cls) for r in rows]
-            except (TypeError, KeyError, ValueError) as exc:
-                raise RecoveryRequired("malformed worker reply") from exc
-        if op in ("pause", "resume"):
-            self._acks(rows)
-            self.paused = op == "pause"
-        if op in ("trial_open", "trial_start", "trial_stop"):
-            self.paused = False
-        self.last[op] = rows
-        return rows
-
-    async def discard_shadow(self, tx_id):
-        self.utility(self.route, "discard_shadow", tx_id)
-
-    def snapshots(self, *, include_memory=False):
-        return [
-            (_unpack_row(r, RankWitness), dispatch, version)
-            for r, dispatch, version in self._collect(
-                self.route, "snapshot", include_memory=include_memory
-            )
-        ]
-
-    def memory(self):
-        return self._collect("hsb_memory")
-
-    def infer(self, request):
-        with self.admission:
-            if self.paused:
-                raise RecoveryRequired("admission fenced")
-            return self.generate(request)
-
-    def probe(self, stage, probes, *, record_dispatch=False):
-        self.last["dispatch_" + stage] = []
-        probes = tuple(probes or self.probes)
-        record_dispatch = stage == "active" and (
-            record_dispatch or any(p.get("record_dispatch") for p in probes)
-        )
-        if record_dispatch:
-            before = {r.rank: r.post_apply_witness for r in self.last["activate"]}
-            if any(row is None for row in before.values()):
-                before = {row.rank: row for row, _, _ in self.snapshots()}
-        samples = []
-        initial = spec_totals(speculation(self.llm, probes))
-        for p in probes:
-            start = monotonic_ns()
-            outputs = ()
-            excluded = stage == "active" and (p.get("excluded_descriptor") or p.get("excluded_probe"))
-            if excluded:
-                tx_id = self.last["activate"][0].tx_id
-                self.utility(self.route, "excluded_probe", tx_id, excluded_window(p))
-            try:
-                if "expected_top20" in p:
-                    outputs = self.generate(dict(p["request"], logprobs=20))
-                    tokens = [list(o.token_ids) for o in outputs]
-                else:
-                    tokens = self.generate(p["request"])
-            finally:
-                if excluded:
-                    self.utility(self.route, "excluded_probe", tx_id, None)
-            if record_dispatch:
-                dispatch = {}
-                for r, buckets, _ in self.snapshots():
-                    count = r.graph_replays - before[r.rank].graph_replays
-                    if 0 < count <= len(buckets):
-                        dispatch[r.rank] = buckets[-count:]
-                    before[r.rank] = r
-                self.last["dispatch_" + stage].append((p["request"].get("batch", 1), dispatch))
-            expected = p.get("expected_digest") or digest(p["expected"])
-            if "first_token" in p:
-                valid = len(tokens) == len(p["expected"]) and all(
-                    len(t) == p["request"]["max_tokens"] and t[0] == p["first_token"] for t in tokens
-                )
-                expected = None if valid else expected
-            else:
-                valid = digest(tokens) == expected
-            row = ProbeOutcome(
-                p.get("id", "canary"),
-                len(tokens),
-                tuple(map(tuple, tokens)),
-                digest(tokens),
-                expected,
-                valid,
-                (monotonic_ns() - start) / 1e6,
-                excluded_descriptor=p.get("excluded_descriptor", ""),
-            )
-            samples.append(numeric(row, p, outputs, strict=stage == "restored" or getattr(self, "strict_probe", False) or p.get("strict", False)))
-        yield from with_spec(samples, initial, spec_totals(speculation(self.llm, probes)))
-
-
-VllmAscendAdapter = VllmAscendHotSwapAdapter

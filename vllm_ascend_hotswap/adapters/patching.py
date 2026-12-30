@@ -225,3 +225,28 @@ def activate_bindings(worker):
 
         worker.binder.append_staged(worker._active_tx_id, items)
     worker.binder.activate(worker._active_tx_id)
+
+
+
+def marker_injector(model, draft, binder, patches, *, compiled, clean, stats=None):
+    """Resolve facade hooks at each capture, including in the shadow interpreter."""
+    from .hooks import facade_hook
+    from .markers import compiled_touch
+    from .targets import resolve_symbol
+    from .quirks import first_input_norm, edited_fused_norm
+
+    return MarkerInjector(
+        TargetResolver(
+            model,
+            draft,
+            facade_hook("resolve_symbol", resolve_symbol),
+            facade_hook("first_input_norm", first_input_norm),
+        ),
+        binder,
+        compiled,
+        clean,
+        patches,
+        facade_hook("compiled_touch", compiled_touch),
+        facade_hook("edited_fused_norm", edited_fused_norm),
+        stats,
+    )

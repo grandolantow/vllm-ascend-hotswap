@@ -23,7 +23,8 @@ from inspect import isawaitable
 from .runtime import SCHEDULER_KEYS
 from ..core.protocol import TARGETED_TRANSITIONS, WITNESS_OPS
 from ..core.wire import to_wire, _unpack_row
-from .vllm_ascend import assigned_devices, excluded_window
+from .attach import assigned_devices
+from .numeric import excluded_window
 
 
 class Admission:

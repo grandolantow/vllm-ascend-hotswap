@@ -209,6 +209,12 @@ class GraphBankPool:
         for version in sorted(self.committed_banks, key=lambda k: k == self.baseline):
             self.release_bank(self.committed_banks.pop(version))
 
+    def resume_from_sleep(self):
+        """Reopen an empty pool only after the caller has verified the wake capture."""
+        if not self.suspended_for_sleep or self.staged_banks or self.committed_banks:
+            raise ConsistencyError("cannot resume unsuspended or occupied banks")
+        self.suspended_for_sleep = False
+
     def inventory(self):
         return {k: b.state.value for k, b in self.committed_banks.items()}
 

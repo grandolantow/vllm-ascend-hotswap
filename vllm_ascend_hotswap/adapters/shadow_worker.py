@@ -14,8 +14,7 @@ from .fingerprint import binding_digest
 def bind_candidate(spec, model, stack, *, draft=None):
     """Apply the same staged bindings and slot numbering as the live compiler."""
     from ..core.binding import HotBinder
-    from .patching import stage_python
-    from .vllm_ascend import marker_injector
+    from .patching import stage_python, marker_injector
 
     if spec["intent"]["native_artifacts"]:
         raise ConsistencyError("native DSO registration requires synchronous compilation")

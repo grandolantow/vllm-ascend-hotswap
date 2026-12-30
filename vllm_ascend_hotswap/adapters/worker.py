@@ -1,5 +1,7 @@
 """Shared rank-side state machine for local and RPC transports. No engine imports."""
 
+import os
+from .runtime import SleepExtension
 from dataclasses import replace
 from time import monotonic_ns, time_ns
 from uuid import uuid4
@@ -351,42 +353,9 @@ class Worker:
         if op in TRIAL_OPS:
             if not self.activated or self.manifest["kind"] != "stage":
                 raise FencedError("trial not active")
-            if op == "trial_start":
-                from .hooks import observe
+            from .hooks import trial_observation
 
-                try:
-                    self.verify_stack = observe(self)
-                    for owner, key, wrapper, original in self.trial_hooks[0]:
-                        if vars(owner)[key] is not original:
-                            raise FencedError("host binding drift")
-                        setattr(owner, key, wrapper)
-                        self.stats.bound.append((owner, key, wrapper, original))
-                    for instance, key in self.trial_hooks[1]:
-                        instance._forward_method = getattr(instance, key)
-                        self.stats.instances.append((instance, key))
-                    if "policy" in self.plan.affected_slots:
-                        self.observe_policy()
-                except BaseException:
-                    self.strip()
-                    raise
-            try:
-                result = self.snapshot()
-            except BaseException:
-                self.strip()
-                raise
-            finally:
-                if op == "trial_stop":
-                    self.strip()
-            if op == "trial_open":
-                # Complete the last guarded sample before releasing compiler telemetry.
-                self.trial_hooks = (tuple(self.stats.bound), tuple(self.stats.instances))
-                self.strip()
-                if getattr(self, "recompiled", False) and hasattr(self.hook, "close_policy"):
-                    self.hook.close_policy()
-                    self.hook.authorized = self.hook.authorized_owner = None
-            if op != "trial_check":
-                self.release()
-            return result
+            return trial_observation(self, op)
         if op == "clean":
             if not self.activated or not self.plan.recapture_clean_graph or self.clean:
                 raise FencedError("unexpected clean stage")
@@ -587,3 +556,98 @@ class SerialAdapter:
             outcomes,
             restore_accuracy_passed=stage == "restored" and parity(outcomes),
         )
+
+
+class HybridRsiVllmExtension(SleepExtension):
+    """vLLM worker_extension_cls mixin. No CUDA/NPU initialization on import."""
+
+    def check_cleanliness(self):
+        from .hooks import check_cleanliness
+
+        return check_cleanliness(self)
+
+    def rss_anatomy(self):
+        from .runtime import rss_anatomy
+
+        return dict(rss_anatomy(), rank=getattr(self, "rank", None))
+
+    def hybridrsi_control(self, op, *args, **kwargs):
+        if op in ("check_cleanliness", "rss_anatomy"):
+            return getattr(self, op)()
+        from .attach import assigned_devices
+        from .hooks import observe
+        from ..core.types import TxEnvelope
+        from ..core.wire import from_wire, to_wire, _unpack_plan
+
+        assigned_devices()
+        import torch
+
+        with torch.inference_mode():
+            if op == "install":
+                if hasattr(self, "_hybridrsi"):
+                    raise ConsistencyError("already installed")
+                # Resolve the registered public factory only on the install RPC.
+                from . import VllmWorker
+
+                self._hybridrsi = VllmWorker(
+                    self, compiler=getattr(self, "hybridrsi_compiler", None), **kwargs
+                )
+                return True
+            worker = self._hybridrsi
+            if op == "excluded_probe":
+                return worker.set_excluded_probe(*args)
+            if op == "reclaim":
+                return worker.reclaim()
+            if op == "observe_open":
+                worker.drain()
+                worker.attach_baseline_if_needed()
+                if worker.verify_stack:
+                    raise ConsistencyError("overlapping observation")
+                worker.verify_stack = observe(worker)
+                return True
+            if op == "observe_close":
+                worker.strip()
+                return True
+            if op == "background":
+                from .shadow_compiler import background
+
+                return background(worker, *args)
+            if op == "strip_trial":
+                if worker._active_tx_id == args[0]:
+                    worker.strip()
+                return True
+            if op == "discard_shadow":
+                if worker.shadow and worker.shadow[0].tx_id == args[0]:
+                    worker.shadow = None
+                return True
+            if op == "snapshot":
+                row, dispatch, artifacts = worker.evidence_snapshot(**kwargs)
+                return to_wire((row, dispatch, artifacts))
+            if op == "inject_once":
+                if os.getenv(
+                    "VAHS_ALLOW_FAULT_INJECT", os.getenv("HYBRIDRSI_ALLOW_FAULT_INJECT")
+                ) != "1" or args[0] not in (
+                    "prepare",
+                    "activate",
+                ):
+                    raise ValueError("fault injection disabled")
+                if args[1] == worker.identity.rank:
+                    worker.fault = args[0]
+                return True
+            if op == "freeze_stats":
+                worker.stats.freeze_stats()
+                return True
+            env, *params = args
+            if isinstance(env, dict):
+                env = from_wire(env, TxEnvelope)
+            if op in ("prepare", "materialize", "shadow_prepare"):
+                params[-1] = _unpack_plan(params[-1])
+            result = worker.command(env, op, *params, **kwargs)
+            return to_wire(result)
+
+    hotswap_control = orsi_control = rsi_graph = hybridrsi_control
+
+    def hsb_memory(self):
+        from .collector import hsb_memory
+
+        return hsb_memory()

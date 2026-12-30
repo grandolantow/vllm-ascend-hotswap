@@ -177,7 +177,7 @@ class SleepExtension:
             from vllm.config import set_current_vllm_config
             from vllm.platforms import current_platform
             from vllm_ascend.compilation import acl_graph
-            from .vllm_ascend import _capture_pool, preserve_boot_freeze_gc, _pool_attributes
+            from .capture import _capture_pool, preserve_boot_freeze_gc, _pool_attributes, _capture_model
             import torch
 
             pool = current_platform.graph_pool_handle()
@@ -190,8 +190,7 @@ class SleepExtension:
             ):
                 acl_graph._graph_params = None
                 acl_graph.set_graph_params(manager.capture_sizes)
-                runner.capture_model()
-                torch.npu.synchronize()
+                _capture_model(runner, torch, wake=True)
             if not manager.graphs or (
                 worker and set(worker.caps.captured_buckets) != {d.num_tokens for d in manager.graphs}
             ):
@@ -200,7 +199,7 @@ class SleepExtension:
                 setattr(owner, attr, pool)
         if worker:
             worker.boot_map = graph_identity_map(manager.graphs.items()) if manager else {}
-            worker.banks.suspended_for_sleep = False
+            worker.banks.resume_from_sleep()
         return True
 
 

@@ -9,7 +9,8 @@ import json
 import traceback
 from typing import Any, Dict
 from contextlib import ExitStack
-from vllm_ascend_hotswap.adapters.vllm_ascend import HybridRsiVllmExtension, _sample_weights
+from .worker import HybridRsiVllmExtension
+from .collector import _sample_weights
 from vllm_ascend_hotswap.core.binding import stage_module_patch, CallCounters
 from vllm_ascend_hotswap.core.types import ModulePatch
 
