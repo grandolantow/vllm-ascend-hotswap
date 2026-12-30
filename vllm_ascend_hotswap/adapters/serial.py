@@ -33,7 +33,8 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
         self.llm, self._ranks, self.generate, self.route = llm, frozenset(ranks), generate, route
         self.probes = probes
         self.last = {}
-        self.paused = False
+        self._tx_paused = self.fenced = self.sleeping = False
+        self._admission_guard = None
         import threading
 
         self.admission = threading.Lock()
@@ -90,7 +91,7 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
     def sleep(self, **kw):
         with self.admission:
             self.utility("vahs_sleep_preflight", kw.get("level", 1))
-            self.paused = True
+            self.sleeping = True
             self.utility("vahs_suspend")
             self._sleep_transition("sleep", True, **kw)
 
@@ -105,7 +106,7 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
                 if bypass:
                     self.utility("vahs_wake_end")
             self.utility("vahs_wake_verify")
-            self.paused = False
+            self.sleeping = False
 
     def freeze_stats(self):
         self.utility(self.route, "freeze_stats")
@@ -128,7 +129,8 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
 
     def rpc(self, envelope, op, *args, **kwargs):
         if op in ("pause", "resume", "trial_open", "trial_start", "trial_stop"):
-            self.fence_admission()
+            with self.admission:
+                self._tx_paused = True
         if op == "active":
             kwargs["flush_after"] = True
         rows = self._collect(self.route, op, envelope, *args, **kwargs)
@@ -143,15 +145,31 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
         self.last[op] = rows
         return rows
 
+    @property
+    def paused(self):
+        """Preserve the aggregate pause readback for existing clients."""
+        return self._tx_paused or self.sleeping or self.fenced
+
+    @paused.setter
+    def paused(self, value):
+        with self.admission:
+            self._tx_paused = value
+
+    def set_admission_guard(self, guard):
+        with self.admission:
+            self._admission_guard = guard
+
     def fence_admission(self):
         with self.admission:
-            self.paused = True
+            self.fenced = True
+
+    def release_trial_admission(self):
+        with self.admission:
+            self._tx_paused = False
 
     def release_admission(self):
         with self.admission:
-            self.paused = False
-
-    release_trial_admission = release_admission
+            self._tx_paused = self.fenced = False
 
     async def discard_shadow(self, tx_id):
         self.utility(self.route, "discard_shadow", tx_id)
@@ -170,6 +188,16 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
     def infer(self, request):
         with self.admission:
             if self.paused:
+                raise RecoveryRequired("admission fenced")
+            guard = self._admission_guard
+        # The SQLite owner may need the admission lock to fence a stale term.
+        if guard is not None:
+            try:
+                guard()
+            except RecoveryRequired as exc:
+                raise RecoveryRequired("admission fenced") from exc
+        with self.admission:
+            if self.paused or guard is not self._admission_guard:
                 raise RecoveryRequired("admission fenced")
             return self.generate(request)
 

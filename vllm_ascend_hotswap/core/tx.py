@@ -3,6 +3,7 @@
 import asyncio
 import json
 from dataclasses import dataclass, field, replace
+from threading import get_ident
 from time import monotonic_ns, time_ns
 from uuid import uuid4
 
@@ -79,6 +80,36 @@ class HotSwapTransactionController(TrialLifecycle):
         if self.pending:
             self._fence_admission()
         self.compat = AdapterCompat(adapter)
+        bind = getattr(adapter, "set_admission_guard", None)
+        if bind is not None:
+            self._ledger_thread = get_ident()
+            try:
+                self._ledger_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self._ledger_loop = None
+            bind(self._check_admission_fence)
+
+    def _verify_admission(self):
+        if self.recovery_required:
+            raise RecoveryRequired("unresolved transaction")
+        self.ledger.check_term()
+
+    def _check_admission_fence(self):
+        """Check ownership on SQLite's thread, including for synchronous clients."""
+        try:
+            if get_ident() != self._ledger_thread:
+                loop = self._ledger_loop
+                if loop is None or not loop.is_running():
+                    raise RecoveryRequired("controller unavailable")
+
+                async def check():
+                    self._verify_admission()
+
+                return asyncio.run_coroutine_threadsafe(check(), loop).result(self.timeout)
+            self._verify_admission()
+        except (LedgerError, TimeoutError, RuntimeError) as exc:
+            self._fence_admission()
+            raise RecoveryRequired("controller fenced") from exc
 
     def close(self):
         self._forget()

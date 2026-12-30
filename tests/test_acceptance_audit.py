@@ -97,6 +97,53 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(tx.close)
         return tx, adapter
 
+    async def test_infer_detects_takeover_before_any_trial_control(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "trial.db"
+        tx, adapter = self.serial(path=path)
+        await tx.stage(self.f.intent)
+        self.assertEqual(adapter.infer({}), "ok")
+        adapter.generate = Mock()
+        self.serial(path=path)
+        with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+            adapter.infer({})
+        self.assertTrue(adapter.fenced)
+        adapter.generate.assert_not_called()
+
+    async def test_http_detects_steady_state_takeover_before_downstream(self):
+        from vllm_ascend_hotswap.adapters.control import (
+            Admission, AdmissionMiddleware, AsyncVllmAscendHotSwapAdapter,
+        )
+
+        path = Path(self.enterContext(TemporaryDirectory())) / "http.db"
+        gate = Admission()
+        adapter = AsyncVllmAscendHotSwapAdapter(NS(engine_core=Mock(), parallel_config=self.f.pc), gate)
+        tx = HotSwapTransactionController(adapter, path)
+        self.addCleanup(tx.close)
+        downstream, send = AsyncMock(), AsyncMock()
+        app = AdmissionMiddleware(downstream, gate)
+        scope = {"type": "http", "path": "/v1/completions"}
+        await app(scope, None, send)
+        downstream.assert_awaited_once()
+        downstream.reset_mock()
+        self.serial(path=path)
+        await app(scope, None, send)
+        downstream.assert_not_awaited()
+        self.assertEqual(send.await_args_list[0].args[0]["status"], 503)
+        self.assertEqual(send.await_args_list[1].args[0]["body"], b"RECOVERY_REQUIRED")
+        self.assertTrue(gate.failed)
+        self.assertEqual(gate.active, 0)
+
+    async def test_sync_infer_checks_term_on_ledger_thread(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "sync.db"
+        adapter = self.serial_adapter()
+        tx = SyncHotSwapController(adapter, path)
+        self.addCleanup(tx.close)
+        self.assertEqual(adapter.infer({}), "ok")
+        self.serial(path=path)
+        with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+            adapter.infer({})
+        self.assertTrue(adapter.fenced)
+
     async def check_stale_trial(self, decision):
         path = Path(self.enterContext(TemporaryDirectory())) / "trial.db"
         tx, adapter = self.serial(path=path)
@@ -138,7 +185,26 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
             adapter.infer({})
 
+    def test_wake_preserves_transaction_pause_and_trial_release_preserves_fence(self):
+        adapter = self.serial_adapter()
+        adapter.paused = True
+        with patch.object(adapter, "utility"), patch.object(adapter, "_sleep_transition"):
+            adapter.sleep()
+            adapter.wake_up()
+        with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+            adapter.infer({})
+        adapter.fence_admission()
+        adapter.release_trial_admission()
+        with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+            adapter.infer({})
+
     async def test_sync_inherits_lost_resume_fence_until_verified_restart(self):
+        await self.check_lost_resume_restart(sleep=False)
+
+    async def test_sleep_wake_cannot_clear_inherited_resume_fence(self):
+        await self.check_lost_resume_restart(sleep=True)
+
+    async def check_lost_resume_restart(self, *, sleep):
         path = Path(self.enterContext(TemporaryDirectory())) / "resume.db"
         tx, adapter = self.serial(path=path)
         resume = adapter.resume
@@ -164,6 +230,16 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
             fresh.infer({})
         self.assertFalse(self.f.link.ops)
+        if sleep:
+            with patch.object(fresh, "utility"), patch.object(fresh, "_sleep_transition"):
+                fresh.sleep()
+                self.assertTrue(fresh.sleeping)
+                fresh.wake_up()
+            self.assertFalse(fresh.sleeping)
+            self.assertTrue(fresh.fenced)
+            self.assertTrue(replacement.pending)
+            with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+                fresh.infer({})
         self.assertTrue(replacement.recovery_required)
         replacement.confirm_restart(probes=({"id": "p"},))
         self.assertFalse(replacement.pending)

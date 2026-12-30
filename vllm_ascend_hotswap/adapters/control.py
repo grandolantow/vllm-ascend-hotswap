@@ -37,6 +37,7 @@ class Admission:
         self.active = 0
         self.failed = self.sleeping = False
         self.receipt = None
+        self.admission_guard = None
 
     async def drain(self, core, timeout=30):
         self.open.clear()
@@ -78,6 +79,11 @@ class AdmissionMiddleware:
             return await self.app(scope, receive, send)
         while not g.open.is_set():
             await g.open.wait()
+        if not g.failed and g.admission_guard is not None:
+            try:
+                g.admission_guard()
+            except (FencedError, RecoveryRequired):
+                g.failed = True
         if g.failed:
             if scope["type"] == "websocket":
                 return await send({"type": "websocket.close", "code": 1013})
@@ -117,6 +123,9 @@ class AsyncVllmAscendHotSwapAdapter:
         self.ranks = frozenset(range(count))
         self.scheduler_tx = None
         self.prefix_cache = True  # require receipts until inspection proves otherwise
+
+    def set_admission_guard(self, guard):
+        self.gate.admission_guard = guard
 
     def fence_admission(self):
         # The HTTP gate may wake waiters, but only verified restart clears failure.

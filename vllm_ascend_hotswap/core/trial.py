@@ -124,11 +124,11 @@ class TrialLifecycle:
         if fence is not None:
             fence()
 
-    def _release_admission(self):
+    def _release_admission(self, *, trial=False):
         self._check_term()
         release = getattr(self.adapter, "release_admission", None)
-        if release is None:
-            release = getattr(self.adapter, "release_trial_admission", None)
+        if trial or release is None:
+            release = getattr(self.adapter, "release_trial_admission", None) or release
         if release is not None:
             release()
 
@@ -163,7 +163,7 @@ class TrialLifecycle:
             raise RecoveryRequired(f"trial persistence failed: {exc}") from exc
         self.trial = t
         self.timer = asyncio.create_task(self._expire(t))
-        self._release_admission()
+        self._release_admission(trial=True)
         return receipt
 
     async def _expire(self, t):
@@ -209,7 +209,7 @@ class TrialLifecycle:
                 if start:
                     t.scheduler = sample
                     t.observation = await self._sample(t, "trial_start")
-                    self._release_admission()
+                    self._release_admission(trial=True)
                     return dict(tx_id=tx, observing=True)
                 rows = await self._sample(t, "trial_stop")
                 limits, counters = self.compat.scheduler_schema()
@@ -249,7 +249,7 @@ class TrialLifecycle:
                         )
                     )
                 t.observation = None
-                self._release_admission()
+                self._release_admission(trial=True)
                 return dict(tx_id=tx, observing=False, ranks=evidence)
             except BaseException as exc:
                 await self._trial_failure(t, exc)
