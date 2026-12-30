@@ -1,12 +1,14 @@
 """Content identity shared by compiled regions and the isolated build cache."""
 
+import dataclasses
 from enum import Enum
 from functools import partial
 import inspect
 import logging
+import pathlib
 import _thread
 import re
-from types import CodeType, FunctionType, MethodType, ModuleType
+from types import CodeType, FunctionType, GenericAlias, MappingProxyType, MethodType, ModuleType, UnionType
 from ..core.types import ConsistencyError, digest
 
 
@@ -118,6 +120,16 @@ class Semantic:
             return (name, [self(v) for v in x])
         if isinstance(x, frozenset):
             return sorted((self(v) for v in x), key=repr)
+        if isinstance(x, set):
+            return ("set", sorted((self(v) for v in x), key=repr))
+        if isinstance(x, pathlib.PurePath):
+            return ("path", name, str(x))
+        if isinstance(x, re.Pattern):
+            return ("regex", x.pattern, x.flags)
+        if isinstance(x, (GenericAlias, UnionType)) or cls.__module__ == "typing":
+            return ("typing", cls.__qualname__, repr(x))
+        if isinstance(x, MappingProxyType):
+            return ("mappingproxy", sorted(((self(k), self(v)) for k, v in x.items()), key=repr))
         if inspect.isbuiltin(x) or inspect.ismethoddescriptor(x):
             return (getattr(x, "__module__", None), x.__qualname__)
         if cls.__module__.startswith("torch") and name in (
@@ -156,8 +168,21 @@ class Semantic:
             return ("method", self(x.__func__), self(x.__self__))
         if isinstance(x, partial):
             return ("partial", self(x.func), self(x.args), self(x.keywords))
+        if isinstance(x, (staticmethod, classmethod)):
+            return (name, self(x.__func__))
+        if isinstance(x, property):
+            return ("property", self(x.fget), self(x.fset), self(x.fdel))
+        if name == "_lru_cache_wrapper" and hasattr(x, "__wrapped__"):
+            return ("lru_cache", self(x.__wrapped__))
         if name in ("JITFunction", "Autotuner", "Heuristics"):
             return (name, self(x.fn), self(getattr(x, "configs", None)), self(getattr(x, "values", None)), self(getattr(x, "key", None)))
+        if dataclasses.is_dataclass(x) and not isinstance(x, type) and not cls.__module__.startswith("torch"):
+            return (
+                "dataclass",
+                cls.__module__,
+                cls.__qualname__,
+                [(f.name, self(getattr(x, f.name))) for f in dataclasses.fields(x)],
+            )
         if (
             hasattr(x, "__dict__")
             and (vars(x) or cls.__repr__ is object.__repr__)
