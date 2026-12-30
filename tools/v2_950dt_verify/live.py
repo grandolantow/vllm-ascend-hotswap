@@ -247,13 +247,18 @@ class Session:
         )
         require(change or self.tx.head == "Base", "wrong rollback head")
         wire = to_wire(receipt)
-        if not change and self.arm in ("silu", "norm", "soak3"):
-            metrics.snapshot_switch_ms(wire, elapsed_ms)
+        timing = dict(elapsed_ms=elapsed_ms, switch_ms=receipt.phase_timings.switch_ms)
+        if not change and (
+            self.arm in ("silu", "norm", "soak3") or receipt.verdict == Verdict.RECOMPILED_VERIFIED
+        ):
+            timing = metrics.rollback_metrics(wire, elapsed_ms, args["probes"])
+            if not timing["hw11_ok"]:
+                atomic(f"HW-11/failed-{receipt.tx_id}.json", dict(receipt=wire, **timing))
+            require(timing["hw11_ok"], f"HW-11 rollback failed {timing}")
         clean = self.check_cleanliness(self.arm if (change and self.arm != "lazy") else None)
         return dict(
             receipt=wire,
-            elapsed_ms=elapsed_ms,
-            switch_ms=receipt.phase_timings.switch_ms,
+            **timing,
             cleanliness=clean,
             capture_profile_ms=wire["capture_profile_ms"],
         )

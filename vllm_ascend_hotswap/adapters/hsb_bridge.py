@@ -30,6 +30,7 @@ from ..core.types import (
     parse_intent,
 )
 from ..core.witness import execution_unit, index_ranks
+from .numeric import ranked
 from .vllm_ascend import assigned_devices, VllmAscendHotSwapAdapter, slot_digest
 from ..core.binding import build_slot
 
@@ -154,6 +155,28 @@ def _reclaim_all(link):
         except Exception as exc:
             logging.getLogger(__name__).warning("optional EngineCore reclaim unavailable: %s", exc)
     link.utility(link.route, "reclaim")
+
+
+def base_canaries(generate):
+    """Keep v3.1 token requests intact and freeze an independent numeric reference."""
+    probes = []
+    for n in (1, 2):
+        for tail in (71, 72):
+            request = dict(prompt=[101, 203, 11, tail], batch=n, max_tokens=4, seed=42)
+            probes.append(dict(request=request, expected=generate(request)))
+    # Tail 72 is outside the conditional first-token policy. The engine
+    # schedules these prompts within its existing two-request capture limit.
+    request = dict(prompts=[[101, 203, 11 + i, 72] for i in range(16)], batch=16, max_tokens=16, seed=42)
+    outputs = generate(dict(request, logprobs=20))
+    probes.append(
+        dict(
+            id="hsb-top20",
+            request=request,
+            expected=[list(o.token_ids) for o in outputs],
+            expected_top20=ranked(outputs),
+        )
+    )
+    return probes
 
 
 class HsbControlHost:
@@ -384,7 +407,9 @@ class HsbControlHost:
                             status, self.stage = "applied", "active"
                             self.audit.update(
                                 version=result.version,
-                                dispatch=self.link.last.get("dispatch_active", []),
+                                dispatch=[
+                                    row for row in self.link.last.get("dispatch_active", []) if row[0] in (1, 2)
+                                ],
                                 buckets=[r.recaptured_buckets for r in self.link.last["materialize"]],
                                 evicted=[r.evicted_bank for r in self.link.last["commit"]],
                             )
@@ -399,20 +424,16 @@ class HsbControlHost:
 
     def _canaries(self, d, *, baseline=False):
         task = d["task_id"]
-        probes = (
-            [
-                dict(p, min_replays=3, record_dispatch=task == "GB08" and not baseline)
-                for p in self.link.probes
-            ]
-            if task in ("GB07", "GB08")
-            else self.link.probes
-        )
+        probes = [p for p in self.link.probes if "expected_top20" not in p]
+        numeric = [p for p in self.link.probes if "expected_top20" in p and not task.startswith("BB")]
+        if task in ("GB07", "GB08"):
+            probes = [dict(p, min_replays=3, record_dispatch=task == "GB08" and not baseline) for p in probes]
         if task not in ("GB05", "GB07", "BB02", "BB07"):
-            return [p for p in probes if p["request"]["prompt"][-1] == 71]
-        if baseline or d["task_id"] == "GB05":
-            return probes
-        token = d["intent"]["token_id"]
-        return [dict(p, first_token=token) if p["request"]["prompt"][-1] == 71 else p for p in probes]
+            probes = [p for p in probes if p["request"]["prompt"][-1] == 71]
+        elif not baseline and task != "GB05":
+            token = d["intent"]["token_id"]
+            probes = [dict(p, first_token=token) if p["request"]["prompt"][-1] == 71 else p for p in probes]
+        return probes + numeric
 
 
 def stable_memory(initial_mb, a, b, c):
@@ -629,15 +650,17 @@ def engine(model, db, *, recover=False, preserve_boot_freeze: bool = True):
             max_tokens=d["max_tokens"],
             ignore_eos=True,
             detokenize=False,
+            logprobs=d.get("logprobs"),
         )
-        results = llm.generate(
-            [dict(prompt_token_ids=d["prompt"]) for _ in range(d.get("batch", 1))], params, use_tqdm=False
-        )
+        prompts = d["prompts"] if "prompts" in d else [d["prompt"]] * d.get("batch", 1)
+        results = llm.generate([dict(prompt_token_ids=p) for p in prompts], params, use_tqdm=False)
         if len(results) != d.get("batch", 1) or any(
             r.outputs[0].finish_reason != "length" or len(r.outputs[0].token_ids) != d["max_tokens"]
             for r in results
         ):
             raise ConsistencyError("incomplete generation")
+        if d.get("logprobs") == 20:
+            return [r.outputs[0] for r in results]
         return [list(r.outputs[0].token_ids) for r in results]
 
     link = VllmAscendHotSwapAdapter(
@@ -662,11 +685,7 @@ def engine(model, db, *, recover=False, preserve_boot_freeze: bool = True):
         host.model, host.devices = model, devices
         return host
     link.install(baseline_mode="marked_on_first_attach", evict_on_rollback=True)
-    link.probes = []
-    for n in (1, 2):
-        for tail in (71, 72):
-            request = dict(prompt=[101, 203, 11, tail], batch=n, max_tokens=4, seed=42)
-            link.probes.append(dict(request=request, expected=generate(request)))
+    link.probes = base_canaries(generate)
     with controller.db:
         controller._set("base_probes", canonical(link.probes))
     # Complete the one-time marked capture before the observer samples baseline RSS.

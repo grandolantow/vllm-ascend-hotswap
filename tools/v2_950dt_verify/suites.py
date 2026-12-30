@@ -52,9 +52,12 @@ async def bank(s,norm=False):
             rows.append(row)
             atomic("HW-11/receipts.json",rows)
     rollbacks = [row["rollback"] for row in rows]
+    scores = [metrics.rollback_metrics(r["receipt"], r["elapsed_ms"], s.base) for r in rollbacks]
+    require(all(r["hw11_ok"] for r in scores), f"HW-11 rollback failed {scores}")
     return dict(
-        rollback_ms=[row["elapsed_ms"] for row in rollbacks],
-        rollback_switch_ms=[metrics.snapshot_switch_ms(row["receipt"], row["elapsed_ms"]) for row in rollbacks],
+        rollback_ms=[r["elapsed_ms"] for r in scores],
+        rollback_switch_ms=[r["switch_ms"] for r in scores],
+        rollbacks=scores,
     )
 
 

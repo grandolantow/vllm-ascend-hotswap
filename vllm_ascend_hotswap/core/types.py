@@ -27,6 +27,7 @@ class Verdict(str, Enum):
     GENERATION_VERIFIED = "GENERATION_VERIFIED"
     UNREACHABLE = "UNREACHABLE"
     UNVERIFIED = "UNVERIFIED"
+    RESTORE_VERIFIED = "RESTORE_VERIFIED"
     REJECTED = "REJECTED"
     RECOVERY_REQUIRED = "RECOVERY_REQUIRED"
 
@@ -172,6 +173,7 @@ class PhaseTimings:
 
     @property
     def switch_ms(self) -> float:
+        """Diagnostic only. The rollback SLA includes the entire witness window."""
         return self.wall_ms - self.witness_ms
 
     @property
@@ -398,6 +400,7 @@ class RankWitness:
     prefill_calls: int = 0
     descriptor_graphs: dict[str, int] = field(default_factory=dict)
     decode_shapes: tuple[tuple[int, ...], ...] = ()
+    excluded_probe_calls: dict[str, int] = field(default_factory=dict)
     step_ms: tuple[float, ...] = ()
     bucket_replays: dict[str, int] = field(default_factory=dict)
     capture_hits: dict[str, int] = field(default_factory=dict)

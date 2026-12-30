@@ -614,6 +614,7 @@ class VllmWorker(Worker):
         self.attached = self.clean = False
         self.verify_stack = None
         self.bucket_replays = Counter()
+        self.excluded_probe_calls = Counter()
         self.capture_hits = {}
         self.native_meta = ()
         self.native_tag = None
@@ -726,8 +727,20 @@ class VllmWorker(Worker):
             self.verify_stack.close()
             self.verify_stack = None
         self.decode_events = []
+        self.excluded_probe = self.decode_descriptor = None
         self.stats.freeze_stats()
         self.native_verifier.buffers.clear()
+
+    def set_excluded_probe(self, tx_id, key):
+        if (
+            tx_id != self._active_tx_id or not self.activated or not self.verify_stack
+            or (key is not None and key not in self.plan.excluded_descriptors)
+            or (key is None) == (self.excluded_probe is None)
+        ):
+            raise ConsistencyError("invalid excluded probe window")
+        self.excluded_probe = key
+        self.decode_descriptor = None
+        return True
 
     def wrap(self, original):
         def forward(*args, **kw):
@@ -736,10 +749,16 @@ class VllmWorker(Worker):
             if n not in self.caps.captured_buckets:
                 return out
             if not self.capture_window:
-                if _decode_only() and not (
-                    self.plan and self.activated and n in self.plan.excluded_buckets
-                ):
-                    self.python_calls += 1
+                if _decode_only():
+                    key = getattr(self, "decode_descriptor", None)
+                    if (
+                        key is not None and key == self.excluded_probe
+                        and self.activated and key in self.plan.excluded_descriptors
+                        and self.plan.descriptors[key][0] == n
+                    ):
+                        self.excluded_probe_calls[key] += 1
+                    else:
+                        self.python_calls += 1
                 return out
             if self.stats.capturing():
                 self.stats.capture_call_counts[f"attention@{n}"] += 1
@@ -793,6 +812,7 @@ class VllmWorker(Worker):
             markerless=not self.bank or self.bank.artifact is None,
             code_fingerprint=self.fingerprint() if self._active_tx_id and self.activated else "",
             bucket_replays=dict(self.bucket_replays),
+            excluded_probe_calls=dict(self.excluded_probe_calls),
             decode_shapes=tuple(sorted(getattr(self,"decode_shapes",()))),
             prefill_calls=getattr(self, "prefill_calls", 0),
             capture_hits=dict(self.capture_hits),
@@ -1738,6 +1758,8 @@ class HybridRsiVllmExtension(SleepExtension):
                 )
                 return True
             worker = self._hybridrsi
+            if op == "excluded_probe":
+                return worker.set_excluded_probe(*args)
             if op == "reclaim":
                 return worker.reclaim()
             if op == "observe_open":
@@ -1970,11 +1992,19 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
         for p in probes:
             start = monotonic_ns()
             outputs = ()
-            if "expected_top20" in p:
-                outputs = self.generate(dict(p["request"], logprobs=20))
-                tokens = [list(o.token_ids) for o in outputs]
-            else:
-                tokens = self.generate(p["request"])
+            excluded = stage == "active" and p.get("excluded_descriptor")
+            if excluded:
+                tx_id = self.last["activate"][0].tx_id
+                self.utility(self.route, "excluded_probe", tx_id, excluded)
+            try:
+                if "expected_top20" in p:
+                    outputs = self.generate(dict(p["request"], logprobs=20))
+                    tokens = [list(o.token_ids) for o in outputs]
+                else:
+                    tokens = self.generate(p["request"])
+            finally:
+                if excluded:
+                    self.utility(self.route, "excluded_probe", tx_id, None)
             if record_dispatch:
                 dispatch = {}
                 for r, buckets, _ in self.snapshots():

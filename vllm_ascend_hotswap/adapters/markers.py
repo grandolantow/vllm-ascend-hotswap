@@ -24,6 +24,8 @@ def compiled_touch():
             return None
 
         op = torch.ops.vahs_witness.mark_slot.default
+        # Register the exact overload seen by FX and AOTAutograd. Using the
+        # higher-order with_effects wrapper breaks npugraph_ex serialization.
         torch.fx.node.has_side_effect(op)
         compiled_touch.op = mark_slot
     return torch.ops.vahs_witness.mark_slot.default

@@ -2,6 +2,8 @@
 
 import importlib.util
 import json
+import os
+import pickle
 from pathlib import Path
 import subprocess
 import sys
@@ -53,6 +55,43 @@ def sites(cls):
     return worker, first, qk, last, vision
 
 
+def cpu_aot():
+    import torch
+    from torch._dynamo.backends.common import aot_autograd
+    from torch._functorch.aot_autograd import make_boxed_func
+    from vllm_ascend_hotswap.adapters.markers import ROUTES, compiled_touch, validate_storage
+
+    op = compiled_touch()
+    hits = torch.zeros(1, dtype=torch.int64)
+    validate_storage(({"attention": {"1": hits}}, {}))
+    captured = []
+
+    def run(x):
+        op(0)
+        return x.sin()
+
+    def lower(gm, inputs):
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+        calls = [n.target for n in gm.graph.nodes if n.op == "call_function"]
+        assert calls.count(op) == 1 and not any("with_effects" in str(c) for c in calls)
+        assert not any(k in str(c) for c in calls for k in ("clone", "copy", "contiguous"))
+        captured.append(pickle.dumps(gm))
+        return make_boxed_func(gm.forward)
+
+    x = torch.ones(2)
+    with patch.dict(ROUTES, {0: hits}):
+        # Inspect the actual post-functionalization graph and execute both
+        # the boxed FX graph and the optimized CPU backend twice.
+        for backend in (aot_autograd(fw_compiler=lower), "inductor"):
+            compiled = torch.compile(run, backend=backend, fullgraph=True)
+            for _ in range(2):
+                before = hits.item()
+                torch.testing.assert_close(compiled(x), x.sin())
+                assert hits.item() == before + 1
+        assert len(captured) == 1
+
+
 def cpu_dynamo():
     import torch
     from vllm_ascend_hotswap.adapters.markers import ROUTES, compiled_touch
@@ -96,6 +135,48 @@ def cpu_dynamo():
 
 
 class Norms(unittest.TestCase):
+    def test_pickle_safe_impure_registration(self):
+        from vllm_ascend_hotswap.adapters import markers
+
+        effects = set()
+        operator = len  # Pickleable stand-in for an OpOverload.
+
+        def custom_op(name, *, mutates_args, schema):
+            self.assertEqual(
+                (name, mutates_args, schema), ("vahs_witness::mark_slot", (), "(int slot_id) -> ()")
+            )
+            return lambda impl: NS(register_fake=lambda fn: fn, impl=impl)
+
+        torch = NS(
+            library=NS(custom_op=custom_op),
+            fx=NS(node=NS(has_side_effect=effects.add)),
+            ops=NS(vahs_witness=NS(mark_slot=NS(default=operator))),
+        )
+        with patch.dict(sys.modules, torch=torch), patch.dict(vars(markers.compiled_touch), clear=True):
+            op = markers.compiled_touch()
+            # A dead pure node disappears. The registered void op stays even
+            # with no output users, including after serialization.
+            nodes = pickle.loads(pickle.dumps([(op, 0), (abs, 0)]))
+            self.assertEqual([fn for fn, users in nodes if users or fn in effects], [operator])
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "requires CPU PyTorch")
+    def test_real_aot_pickle_dce_and_inductor(self):
+        env = dict(os.environ, TORCHINDUCTOR_COMPILE_THREADS="1")
+        if sys.platform == "darwin":
+            env["DYLD_LIBRARY_PATH"] = os.pathsep.join(
+                filter(None, (env.get("DYLD_LIBRARY_PATH"), "/usr/lib"))
+            )
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys;sys.path.insert(0,'tests');import test_950dt_remediation as t;t.cpu_aot()",
+            ],
+            cwd=Path(__file__).resolve().parents[1],
+            check=True,
+            env=env,
+        )
+
     def test_marker_site_and_contract(self):
         for cls in (AscendRMSNorm, AscendGemmaRMSNorm):
             worker, first, qk, last, vision = sites(cls)
@@ -209,33 +290,37 @@ class Rollback(unittest.IsolatedAsyncioTestCase):
         wire = to_wire(row)
         self.assertEqual(wire["elapsed_ms"], 2500)
         self.assertEqual(wire["phase_timings"]["witness_ms"], 2500)
-        self.assertEqual(metrics.snapshot_switch_ms(wire, 2630), 0)
-
-    def test_switch_budget_and_proof(self):
-        def check(switch=130, source="snapshot_restore", profile=None, compiles=0):
-            times = PhaseTimings(wall_ms=2500 + switch, verify_ms=2500, witness_ms=2500)
-            rank = dict(
-                compiler_witness=dict(compiler_source=source, backend_compilations_delta=compiles)
-            )
-            return metrics.snapshot_switch_ms(
-                dict(
-                    phase_timings=to_wire(times),
-                    witness=dict(ranks=[rank]),
-                    capture_profile_ms=[profile or {}],
-                ),
-                3200,
-            )
-
-        self.assertEqual(check(), 130)
-        for invalid in (
-            dict(switch=600),
-            dict(switch=-1),
-            dict(source="fresh_compile"),
-            dict(compiles=1),
-            dict(profile={"acl_capture_ms": 1}),
-        ):
+        missing = metrics.rollback_metrics(wire, 2630, [dict(id="bs4"), dict(id="top20")])
+        self.assertFalse(missing["rollback_correctness_ok"])
+        for elapsed in (2630, 3200):
+            score = metrics.rollback_metrics(wire, elapsed)
+            self.assertEqual((score["switch_ms"], score["witness_ms"]), (0, 2500))
+            self.assertTrue(score["rollback_correctness_ok"])
+            self.assertFalse(score["rollback_sla_600ms_ok"] or score["hw11_ok"])
             with self.assertRaises(RuntimeError):
-                check(**invalid)
+                metrics.snapshot_switch_ms(wire, elapsed)
+
+        wire["phase_timings"] = to_wire(PhaseTimings(wall_ms=130))
+        wire["elapsed_ms"] = wire["switch_ms"] = 130
+        self.assertEqual(metrics.snapshot_switch_ms(wire, 599.99), 130)
+        with self.assertRaises(RuntimeError):
+            metrics.snapshot_switch_ms(wire, 600)
+        with patch.dict(wire["phase_timings"], switch_ms=-1), self.assertRaises(RuntimeError):
+            metrics.snapshot_switch_ms(wire, 500)
+        for target, changes in (
+            (wire, dict(version="other")),
+            (wire, dict(capture_profile_ms=[{"acl_capture_ms": 1}])),
+            (wire["witness"], dict(probes=wire["witness"]["probes"][:1])),
+            (wire["witness"]["probes"][-1], dict(mean_kl=1e-7)),
+            (wire["witness"]["ranks"][0]["compiler_witness"], dict(compiler_source="fresh_compile")),
+            (wire["witness"]["ranks"][0]["compiler_witness"], dict(backend_compilations_delta=1)),
+        ):
+            with patch.dict(target, changes):
+                score = metrics.rollback_metrics(wire, 500)
+                self.assertTrue(score["rollback_sla_600ms_ok"])
+                self.assertFalse(score["rollback_correctness_ok"] or score["hw11_ok"])
+                with self.assertRaises(RuntimeError):
+                    metrics.snapshot_switch_ms(wire, 500)
 
 
 class Campaign(unittest.TestCase):

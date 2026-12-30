@@ -115,6 +115,32 @@ def parity(probes):
     )
 
 
+def recovery_coverage(requests, probes, *, numeric):
+    """Bind every requested recovery canary to its frozen reference, allowing extra observations."""
+    if not parity(probes):
+        return False
+    if (numeric or any(p.top20 for p in probes)) and not numeric_coverage(probes, strict=True):
+        return False
+    remaining = iter(probes)
+    for request in requests:
+        key = request.get("id", "canary")
+        result = next((p for p in remaining if p.probe_id == key), None)
+        if result is None:
+            return False
+        expected = request.get("expected_digest")
+        if "expected" in request:
+            if expected is not None and expected != digest(request["expected"]):
+                return False
+            expected = digest(request["expected"])
+        if expected is not None and (result.output_digest != expected or digest(result.token_ids) != expected):
+            return False
+        if "expected_top20" in request and (
+            not result.top20 or digest(result.expected_top20) != digest(request["expected_top20"])
+        ):
+            return False
+    return True
+
+
 def _failed_probes(probes):
     return [
         dict(
@@ -205,6 +231,12 @@ def bucket_proof(plan, before, after, probes):
             raise WitnessRejectedError("invalid bucket counter")
         return b - a
 
+    if getattr(after, "decode_python_calls", 0) != getattr(before, "decode_python_calls", 0):
+        return False
+    old_calls = getattr(before, "excluded_probe_calls", {})
+    new_calls = getattr(after, "excluded_probe_calls", {})
+    if any(delta(old_calls, new_calls, k) and k not in excluded for k in old_calls.keys() | new_calls.keys()):
+        return False
     if not required or before.descriptor_graphs != after.descriptor_graphs:
         return False
     if not all(after.descriptor_graphs.get(k) for k in required | excluded):

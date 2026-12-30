@@ -129,16 +129,32 @@ def observe(worker):
             event = getattr(torch.npu, "Event", None) if isinstance(torch.npu, ModuleType) else vars(torch.npu).get("Event")
             worker.dispatch = deque(maxlen=128)
             worker.decode_shapes = set()
-            if getattr(worker.plan, "excluded_descriptors", ()) and callable(getattr(manager,"dispatch",None)):
+            worker.excluded_probe = worker.decode_descriptor = None
+            if getattr(worker.plan, "excluded_descriptors", ()) and callable(getattr(manager, "dispatch", None)):
                 dispatch = manager.dispatch
-                def record(num_reqs,num_tokens,uniform_token_count,*args,**kw):
-                    desc = dispatch(num_reqs,num_tokens,uniform_token_count,*args,**kw)
-                    if uniform_token_count and num_tokens==num_reqs*uniform_token_count:
-                        worker.decode_shapes.add((num_tokens,num_reqs))
+
+                def record(num_reqs, num_tokens, uniform_token_count, *args, **kw):
+                    worker.decode_descriptor = None
+                    desc = dispatch(num_reqs, num_tokens, uniform_token_count, *args, **kw)
+                    if uniform_token_count and num_tokens == num_reqs * uniform_token_count:
+                        shape = (num_tokens, num_reqs)
+                        worker.decode_shapes.add(shape)
+                        key = descriptor_key(desc) if hasattr(desc, "num_tokens") else None
+                        inventory = worker.plan.descriptors
+                        # Eager dispatch has no capture key. Resolve the original
+                        # request only when its exact shape is unambiguous.
+                        mode = getattr(desc, "cg_mode", getattr(desc, "cudagraph_mode", None))
+                        if desc is None or (key not in inventory and getattr(mode, "name", mode) == "NONE"):
+                            matches = [k for k, v in inventory.items() if tuple(v) == shape]
+                            key = matches[0] if len(matches) == 1 else None
+                        if key in inventory and tuple(inventory[key]) == shape:
+                            worker.decode_descriptor = key
                     return desc
-                stack.patch(manager,"dispatch",record)
+
+                stack.patch(manager, "dispatch", record)
 
             def counted(desc, *args, **kw):
+                worker.decode_descriptor = None
                 if event:
                     start, end = event(enable_timing=True), event(enable_timing=True)
                     start.record()

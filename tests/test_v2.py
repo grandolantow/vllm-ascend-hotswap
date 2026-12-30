@@ -1987,9 +1987,16 @@ class AuditInterfaces(unittest.IsolatedAsyncioTestCase):
         events = []
         core = NS(call_utility=events.append)
         llm = NS(llm_engine=NS(engine_core=core))
-        llm.generate = lambda prompts, *a, **kw: [
-            NS(outputs=[NS(finish_reason="length", token_ids=[1, 2, 3, 4])]) for _ in prompts
-        ]
+
+        def generate(prompts, params, **kw):
+            probs = {i: NS(rank=i, logprob=-float(i)) for i in range(1, 21)}
+            return [
+                NS(outputs=[NS(finish_reason="length", token_ids=[1] * params.max_tokens,
+                               logprobs=[probs] * params.max_tokens if params.logprobs else None)])
+                for _ in prompts
+            ]
+
+        llm.generate = generate
         link = NS(
             llm=llm, route="rpc", install=Mock(), last={}, utility=lambda route, op: events.append(op)
         )
@@ -2006,13 +2013,15 @@ class AuditInterfaces(unittest.IsolatedAsyncioTestCase):
             rollback=AsyncMock(return_value=NS(verdict=bridge.Verdict.HOT_VERIFIED)),
         )
         with (
-            patch.dict(sys.modules, {"vllm": NS(LLM=Mock(return_value=llm), SamplingParams=Mock())}),
+            patch.dict(sys.modules, {"vllm": NS(LLM=Mock(return_value=llm), SamplingParams=NS)}),
             patch.object(bridge, "assigned_devices", return_value=(0, 1)),
             patch.object(bridge, "VllmAscendHotSwapAdapter", return_value=link),
             patch.object(bridge, "HotSwapTransactionController", return_value=controller),
             patch.object(bridge, "reclaim_memory", side_effect=lambda: events.append("host")),
         ):
             host = bridge.engine("model", ":memory:")
+            numeric = link.probes[-1]["expected_top20"]
+            self.assertEqual((len(numeric), len(numeric[0]), len(numeric[0][0])), (16, 16, 20))
             reclaim = ["host", "orsi_reclaim_host_memory", "reclaim"]
             self.assertEqual(events, ["observe_open", "observe_close", "bootstrap", *reclaim])
             link.install.assert_called_once_with(

@@ -6,9 +6,11 @@ from functools import partial
 import inspect
 import logging
 import pathlib
+import tempfile
+import typing
 import _thread
 import re
-from types import CodeType, FunctionType, GenericAlias, MappingProxyType, MethodType, ModuleType, UnionType
+from types import CellType, CodeType, FunctionType, GenericAlias, MappingProxyType, MethodType, ModuleType, UnionType
 import weakref
 from ..core.types import ConsistencyError, digest
 
@@ -69,6 +71,20 @@ def callable_code(fn):
             return getattr(fn, "__code__", None)
 
 
+def stable_path(path):
+    value = path.as_posix()
+    # Preserve relative names and real weight paths. Remove the per-user macOS
+    # temp root and the first ephemeral directory under a temp root.
+    value = re.sub(r"^/(?:private/)?var/folders/[^/]+/[^/]+(?:/[TC])?(?=/|$)", "/tmp", value)
+    for base in (tempfile.gettempdir(), "/private/tmp", "/tmp"):
+        if value == base:
+            return "<tmp>"
+        if value.startswith(base + "/"):
+            tail = value[len(base) + 1:].split("/")
+            return "<tmp>/" + "/".join(tail[1:] if len(tail) > 1 else tail)
+    return value
+
+
 class Semantic:
     def cell(self, cell):
         try:
@@ -121,18 +137,10 @@ class Semantic:
             return (name, [self(v) for v in x])
         if isinstance(x, frozenset):
             return sorted((self(v) for v in x), key=repr)
-        if isinstance(x, set):
-            return ("set", sorted((self(v) for v in x), key=repr))
         if isinstance(x, pathlib.PurePath):
-            return ("path", name, str(x))
+            return ("path", name, stable_path(x))
         if isinstance(x, re.Pattern):
-            return ("regex", x.pattern, x.flags)
-        if isinstance(x, (GenericAlias, UnionType)) or cls.__module__ == "typing":
-            return ("typing", cls.__qualname__, repr(x))
-        if isinstance(x, MappingProxyType):
-            return ("mappingproxy", sorted(((self(k), self(v)) for k, v in x.items()), key=repr))
-        if isinstance(x, weakref.ReferenceType):
-            return ("weakref", self(x()))
+            return ("regex", self(x.pattern), x.flags)
         if inspect.isbuiltin(x) or inspect.ismethoddescriptor(x):
             return (getattr(x, "__module__", None), x.__qualname__)
         if cls.__module__.startswith("torch") and name in (
@@ -152,6 +160,36 @@ class Semantic:
         if id(x) in self.seen:
             return ("ref", self.seen[id(x)][0])
         self.seen[id(x)] = (len(self.seen), x)
+        if isinstance(x, CellType):
+            return ("cell", self.cell(x))
+        if isinstance(x, set):
+            return ("set", sorted((self(v) for v in x), key=repr))
+        if isinstance(x, MappingProxyType):
+            return ("mappingproxy", sorted(((self(k), self(v)) for k, v in x.items()), key=repr))
+        if isinstance(x, weakref.ReferenceType):
+            return ("weakref", self(x()))
+        if isinstance(x, (GenericAlias, UnionType)) or cls.__module__ == "typing":
+            origin = typing.get_origin(x)
+            attrs = [
+                (k, self(getattr(x, k)))
+                for k in (
+                    "__name__",
+                    "_name",
+                    "__bound__",
+                    "__constraints__",
+                    "__covariant__",
+                    "__contravariant__",
+                    "__infer_variance__",
+                    "__default__",
+                    "__forward_arg__",
+                    "__forward_module__",
+                    "__supertype__",
+                )
+                if hasattr(x, k)
+            ]
+            if origin is None and not attrs:
+                raise ConsistencyError(f"opaque typing operand {name}")
+            return ("typing", cls.__qualname__, self(origin), self(typing.get_args(x)), attrs)
         if cls is object:
             return ("object", len(self.seen) - 1)
         if isinstance(x, list):
@@ -206,7 +244,12 @@ class Semantic:
             if slot_items:
                 return ("slots", cls.__module__, cls.__qualname__, slot_items)
         if cls.__module__ in ("dataclasses", "inspect", "abc", "_abc", "contextlib"):
-            return ("stdlib_obj", cls.__module__, cls.__qualname__, repr(x))
+            # Only accept identifiable singletons. Opaque instances with the
+            # same type may have different semantics and address-bearing reprs.
+            module = inspect.getmodule(cls)
+            names = sorted(k for k, v in vars(module).items() if v is x) if module else []
+            if names:
+                return ("stdlib_obj", cls.__module__, cls.__qualname__, names)
         if cls.__module__.startswith("torch") and hasattr(x, "__name__"):
             return (cls.__module__, name, x.__name__)
         raise ConsistencyError(f"opaque compiler operand {cls.__module__}.{name}")

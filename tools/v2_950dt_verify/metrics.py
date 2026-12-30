@@ -12,37 +12,60 @@ import sys
 import time
 
 from vllm_ascend_hotswap.core.cold_verify import tax_ok, top20_metrics
+from vllm_ascend_hotswap.core.types import ProbeOutcome
+from vllm_ascend_hotswap.core.witness import recovery_coverage
 from .common import require, smi
 from .run_stage_a import TASKS
 
 
-def snapshot_switch_ms(receipt, elapsed_ms):
-    """Validate a rollback independently of canary duration and transport overhead."""
+def rollback_metrics(receipt, elapsed_ms, expected_probes=()):
+    """Score the externally timed call, including all recovery probes and transport."""
     phase = receipt["phase_timings"]
-    switch = phase["switch_ms"]
-    wall = phase["wall_ms"]
-    witness = phase["witness_ms"]
-    ranks = receipt["witness"]["ranks"]
-    profiles = receipt["capture_profile_ms"]
+    switch, wall, witness = (phase[k] for k in ("switch_ms", "wall_ms", "witness_ms"))
     require(
         math.isfinite(elapsed_ms)
         and 0 <= switch <= wall <= elapsed_ms
         and 0 <= witness <= phase["verify_ms"] + phase["clean_verify_ms"] + 1e-6
-        and math.isclose(switch, wall - witness, abs_tol=1e-6)
-        and switch < 600,
-        "rollback switch budget or inconsistent timing",
+        and math.isclose(switch, wall - witness, abs_tol=1e-6),
+        "inconsistent rollback timing",
     )
-    require(
-        ranks and len(profiles) == len(ranks)
+    report = receipt["witness"]
+    ranks = report["ranks"]
+    profiles = receipt["capture_profile_ms"]
+    probes = [ProbeOutcome(**p) for p in report["probes"]]
+    correct = bool(
+        receipt["version"] == report["expected_version"] == "Base"
+        and receipt["verdict"] == "RECOMPILED_VERIFIED"
+        and report["ok"] is True
+        and report["dispatch_verified"] is True
+        and ranks
+        and len(profiles) == len(ranks) == len({r["rank"] for r in ranks})
         and all(profile == {} for profile in profiles)
         and all(
-            r["compiler_witness"]["compiler_source"] == "snapshot_restore"
+            r["version"] == "Base"
+            and r["compiler_witness"]["compiler_source"] == "snapshot_restore"
             and r["compiler_witness"]["backend_compilations_delta"] == 0
+            and r["compiler_witness"]["wrappers_reset_count"] == 0
+            and r["compiler_witness"]["aot_artifacts_loaded_delta"] == 0
             for r in ranks
-        ),
-        "rollback requires zero capture and snapshot restore on every rank",
+        )
+        and recovery_coverage(expected_probes, probes, numeric=True)
     )
-    return switch
+    sla = elapsed_ms < 600.0
+    return dict(
+        rollback_correctness_ok=correct,
+        rollback_sla_600ms_ok=sla,
+        hw11_ok=correct and sla,
+        switch_ms=switch,
+        witness_ms=witness,
+        elapsed_ms=elapsed_ms,
+    )
+
+
+def snapshot_switch_ms(receipt, elapsed_ms):
+    result = rollback_metrics(receipt, elapsed_ms)
+    require(result["hw11_ok"], f"HW-11 rollback failed {result}")
+    return result["switch_ms"]
 
 
 def w8_fusions(counts):

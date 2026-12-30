@@ -2,11 +2,11 @@
 
 import asyncio
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from time import time, monotonic_ns
-from .types import ConsistencyError, RecoveryRequired, canonical, digest, to_wire, PhaseTimings
-from .witness import index_ranks, parity
+from .types import Verdict, ConsistencyError, RecoveryRequired, canonical, digest, to_wire, PhaseTimings
+from .witness import index_ranks, recovery_coverage
 
 
 @dataclass
@@ -297,16 +297,23 @@ class TrialLifecycle:
                     rst = await self._witness("restored", self.head, t.plan, t.restore)
                     before = index_ranks(t.arm.ranks, self.ranks)
                     if (
-                        not rst.restore_accuracy_passed
-                        or not parity(rst.probes)
+                        rst.restore_accuracy_passed is not True
+                        or rst.verdict not in (Verdict.UNVERIFIED, Verdict.RESTORE_VERIFIED)
+                        or not rst.production_compatible
+                        or rst.rejection_reasons
+                        or not recovery_coverage(
+                            t.restore, rst.probes, numeric=t.plan.recapture_decode_graph
+                        )
                         or any(
-                            r.pending_tx
+                            r.pending_tx is not None
+                            or r.stream_state_unknown
                             or any(
                                 getattr(r, k) != getattr(before[r.rank], k)
                                 for k in (
                                     "incarnation",
                                     "logical_state",
                                     "graph_map",
+                                    "descriptor_graphs",
                                     "bank_states",
                                     "compiler_witness",
                                 )
@@ -315,6 +322,9 @@ class TrialLifecycle:
                         )
                     ):
                         raise RecoveryRequired("trial restore failed")
+                    # Adapters supply raw observations. Only the coordinator can
+                    # attest restoration after checking the pre-stage identities.
+                    rst = replace(rst, verdict=Verdict.RESTORE_VERIFIED, ok=True)
                 await self._call(self.adapter.resume)
                 state = "COMMITTED" if commit else "RESTORED"
                 result = dict(

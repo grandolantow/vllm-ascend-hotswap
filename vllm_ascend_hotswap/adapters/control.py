@@ -131,7 +131,7 @@ class AsyncVllmAscendHotSwapAdapter:
             rows = await self.hotswap_control(op, *args, **kwargs)
             if len(rows) != len(self.ranks):
                 raise RecoveryRequired("partial collective")
-            if op in ("pause", "resume", "install", "discard_shadow", "strip_trial"):
+            if op in ("pause", "resume", "install", "discard_shadow", "strip_trial", "excluded_probe"):
                 if not all(map(strict_rpc_ok, rows)):
                     raise RecoveryRequired("negative worker acknowledgement")
                 return rows
@@ -307,7 +307,14 @@ class AsyncVllmAscendHotSwapAdapter:
                         raise ConsistencyError("incomplete canary")
                     return output.outputs[0]
 
-                outputs = await asyncio.gather(*(generate(q) for q in p["prompts"]))
+                excluded = stage == "active" and p.get("excluded_descriptor")
+                if excluded:
+                    await self.rpc("excluded_probe", env.tx_id, excluded)
+                try:
+                    outputs = await asyncio.gather(*(generate(q) for q in p["prompts"]))
+                finally:
+                    if excluded:
+                        await self.rpc("excluded_probe", env.tx_id, None)
                 tokens = tuple(tuple(o.token_ids) for o in outputs)
                 expected = p["expected_digest"]
                 outcomes.append(

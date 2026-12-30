@@ -30,10 +30,14 @@ from .types import (
 )
 from .witness import WitnessGate, index_ranks, fresh, parity
 
-_SCHEMA = """
+# Index the terminal flag so reclaim never reparses thousands of Top-20
+# receipts on the timed rollback path. Existing two-column ledgers still work.
+_TERMINAL = "json_extract(body, '$.state') IN ('COMMITTED','RESTORED','REJECTED','RESTARTED')"
+_SCHEMA = f"""
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=FULL;
 CREATE TABLE IF NOT EXISTS trials(tx TEXT PRIMARY KEY, body TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS terminal_trials ON trials(({_TERMINAL}));
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- controller_term, current_epoch
 CREATE TABLE IF NOT EXISTS versions(id TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS head(singleton INTEGER PRIMARY KEY CHECK(singleton=1), version TEXT NOT NULL, epoch INTEGER NOT NULL);
@@ -80,6 +84,17 @@ class HotSwapTransactionController(TrialLifecycle):
                     f"DELETE FROM {table} WHERE seq <= (SELECT seq FROM {table} ORDER BY seq DESC LIMIT 1 OFFSET ?)",
                     (self.max_events_rows,),
                 )
+            # INSERT OR REPLACE gives each decision a fresh rowid. Only
+            # completed decisions count toward the retention limit.
+            self.db.execute(
+                f"""DELETE FROM trials WHERE rowid IN (
+                    SELECT rowid FROM trials
+                    WHERE ({_TERMINAL}) = 1
+                      AND tx NOT IN (SELECT tx FROM pending)
+                    ORDER BY rowid DESC LIMIT -1 OFFSET ?
+                )""",
+                (self.max_events_rows,),
+            )
         # Checkpoint only after the pending-row deletion has committed.
         self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         self.db.execute("PRAGMA shrink_memory")

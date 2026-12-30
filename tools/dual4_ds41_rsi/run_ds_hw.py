@@ -10,7 +10,7 @@ import time
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
 from tools.dual4_ds41_rsi import ring_manager as rings
 from tools.v2_950dt_verify.online import http_probes
-from tools.v2_950dt_verify.metrics import snapshot_switch_ms
+from tools.v2_950dt_verify.metrics import rollback_metrics
 from tools.v2_950dt_verify.common import atomic,require,lease
 
 
@@ -55,11 +55,12 @@ def execute(root,p,deadline):
         start=time.monotonic()
         rb=control("tx_rollback",probes=base,restore_probes=probes)
         elapsed=(time.monotonic()-start)*1000
-        atomic(work/(name+"-rollback.json"), dict(
-            receipt=rb, elapsed_ms=elapsed,
-            switch_ms=rb.get("phase_timings", {}).get("switch_ms"), scheduler=scheduler,
-        ))
+        path = work/(name+"-rollback.json")
+        atomic(path, dict(receipt=rb, elapsed_ms=elapsed, scheduler=scheduler))
         verified(rb)
+        score = rollback_metrics(rb, elapsed, base)
+        atomic(path, dict(receipt=rb, scheduler=scheduler, **score))
+        require(score["hw11_ok"], f"HW-11 rollback failed {score}")
         require(rb["version"]=="Base","wrong rollback head")
         if warm:
             require(all(r["compiler_witness"]["compiler_source"]=="snapshot_restore" for r in applied["witness"]["ranks"]),"prewarm miss")
@@ -69,7 +70,7 @@ def execute(root,p,deadline):
             limit=change["launch_updates"]["max_num_batched_tokens"]
             for rows,n in ((scheduler,limit),(control("get_sched")["results"],4096)):
                 require({r["dp_rank"] for r in rows}==set(range(4)) and all(r["max_num_batched_tokens"]==n for r in rows),"scheduler mismatch")
-        return elapsed,applied,rb
+        return score,applied
     limit=2048 if p["ring"]=="ring0" else 1536
     active=sizes[:-1]
     update=dict(max_num_batched_tokens=limit,cuda_graph_bs=active)
@@ -85,11 +86,10 @@ def execute(root,p,deadline):
         atomic(work/f"HW-08/negative-{i}.json",neg)
         require((neg.get("error") or neg.get("verdict")=="REJECTED") and
                 control("tx_status")==dict(head="Base",pending=False),"negative admitted or fenced")
-    times, switches = [], []
+    scores = []
     for i in range(10):
-        elapsed,applied,rb=cycle(f"HW-11/bank-{i}",intent(i%2),warm=i%2==0)
-        times.append(elapsed)
-        switches.append(snapshot_switch_ms(rb, elapsed))
+        score,applied=cycle(f"HW-11/bank-{i}",intent(i%2),warm=i%2==0)
+        scores.append(score)
     if p["ring"]=="ring0" and deadline-time.monotonic()>=120:
         for i in range(3):
             check()
@@ -102,7 +102,8 @@ def execute(root,p,deadline):
                 atomic(work/f"HW-14/job-{i}.json",evidence)
             finally:
                 c.control("tx_cancel_prepare")
-    return dict(rollback_ms=times, rollback_switch_ms=switches)
+    return dict(rollback_ms=[r["elapsed_ms"] for r in scores],
+                rollback_switch_ms=[r["switch_ms"] for r in scores], rollbacks=scores)
 
 
 def main():

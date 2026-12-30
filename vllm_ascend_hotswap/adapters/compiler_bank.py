@@ -1,7 +1,8 @@
 """A snapshot lives on its graph bank. There is no independent version cache."""
 
 from dataclasses import dataclass, replace
-from types import CodeType
+from types import CodeType, FunctionType, MethodType
+from functools import partial
 from collections import Counter
 import copy
 import sys
@@ -56,6 +57,8 @@ def state(modules):
 
 
 def executable(rows):
+    semantic = Semantic()
+
     def stamp(value):
         if value is _MISSING:
             return ["missing"]
@@ -63,8 +66,12 @@ def executable(rows):
             return [stamp(v) for v in value]
         if isinstance(value, dict):
             return [(stamp(k), stamp(v)) for k, v in value.items()]
-        if value is None or isinstance(value, (int, str, bool, bytes, CodeType)):
-            return Semantic()(value)
+        if isinstance(value, (FunctionType, MethodType, partial)):
+            # Keep the resident callable identity guard as well as hashing
+            # defaults, closure cells and referenced globals (including cycles).
+            return [id(value), semantic(value)]
+        if value is None or isinstance(value, (int, float, str, bool, bytes, CodeType, set)):
+            return semantic(value)
         code = getattr(value, "__code__", None)
         return [id(value), Semantic()(code)]
 
