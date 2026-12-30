@@ -103,7 +103,7 @@ def run():
         stack.patch(Activation, "forward_oot", marked)
         layer = model.inner.activation
         stack.patch(layer, "_forward_method", layer.forward_oot)
-        return "bound"
+        return []
 
     observer = NS(attach=Mock(), regions={"cpu": 1}, matches={}, nodes=1, slots=0, slot_regions={})
     modules = {
@@ -116,7 +116,7 @@ def run():
         patch.dict(os.environ, VAHS_SHADOW_FACTORY="cpu_factory:build"),
         patch.dict(sys.modules, modules),
         patch.object(shadow_worker, "ScopedVllmBackendObserver", return_value=observer),
-        patch.object(shadow_worker, "bind_candidate", bind),
+        patch.object(shadow_worker, "_stage_candidate", bind),
     ):
         shadow_worker.compile_unit({"identity": {"clean_flag": False}, "w8a8": False}, False)
     assert not state.partitioned and Activation.forward_oot.__name__ == "forward_oot"

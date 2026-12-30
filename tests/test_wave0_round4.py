@@ -184,7 +184,10 @@ class ShadowConstruction(unittest.TestCase):
 
         def initialize_model(vllm_config):
             self.assertEqual({k: getattr(triton, k) for k in properties}, properties)
-            self.assertEqual(events, [("adapt", False), "fusion", ("custom", cfg)])
+            expected = [("adapt", False), "fusion", ("custom", cfg)]
+            if os.getenv("ASCEND_RT_VISIBLE_DEVICES"):
+                expected.append("enable")
+            self.assertEqual(events, expected)
             events.append("init")
             weight = NS(fake_mode=fake, shape=(2,), stride=lambda: (1,), dtype="float32")
             return NS(forward=lambda: None, named_parameters=lambda: [("ascend_conv1d_weight", weight)])
@@ -205,6 +208,7 @@ class ShadowConstruction(unittest.TestCase):
             "vllm_ascend.utils": NS(
                 adapt_patch=adapt_patch,
                 register_ascend_customop=lambda config: events.append(("custom", config)),
+                enable_custom_op=lambda: events.append("enable"),
             ),
             "vllm_ascend.ops.triton.triton_utils": triton,
             "vllm_ascend.ops": NS(register_dummy_fusion_op=lambda: events.append("fusion")),
@@ -237,7 +241,9 @@ class ShadowConstruction(unittest.TestCase):
                     self.aot = use_aot_compile
 
             modules["vllm.compilation.backends"].VllmBackend = Backend
-            self.assertTrue(shadow_factory._build(spec, fake)[-1].aot)
+            with patch.dict(os.environ, ASCEND_RT_VISIBLE_DEVICES="0"):
+                self.assertTrue(shadow_factory._build(spec, fake)[-1].aot)
+            self.assertEqual(events[-2:], ["enable", "init"])
             triton.init_device_properties_triton.assert_not_called()
 
     def test_device_properties_are_positive_ints_and_only_npu_fills_gaps(self):

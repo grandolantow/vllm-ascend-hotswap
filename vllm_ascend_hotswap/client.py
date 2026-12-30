@@ -68,7 +68,7 @@ class HotSwapClient:
             VLLM_WORKER_MULTIPROC_METHOD="spawn",
             VLLM_USE_V2_MODEL_RUNNER="1",
         )
-        env.setdefault("ACLNN_CACHE_LIMIT", "512")
+        env.setdefault("ACLNN_CACHE_LIMIT", "128")
         if "VLLM_PLUGINS" not in env:
             if self._mode() == "compat":
                 return env

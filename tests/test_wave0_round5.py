@@ -184,7 +184,7 @@ class LaunchTests(unittest.TestCase):
                 os.environ.pop("ACLNN_CACHE_LIMIT", None)
                 if value:
                     env["ACLNN_CACHE_LIMIT"] = os.environ["ACLNN_CACHE_LIMIT"] = value
-                expected = value or "512"
+                expected = value or "128"
                 launched = client.launch_env(env, root, "secret")
                 self.assertEqual(launched["ACLNN_CACHE_LIMIT"], expected)
                 for cmd in (

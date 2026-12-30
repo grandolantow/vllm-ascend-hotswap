@@ -6,13 +6,13 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace as NS
+from types import ModuleType, SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
 from vllm_ascend_hotswap.adapters import compiler, numeric, shadow_worker
 from vllm_ascend_hotswap.adapters.hooks import HookStack
-from vllm_ascend_hotswap.core.types import ConsistencyError
+from vllm_ascend_hotswap.core.types import ConsistencyError, ModulePatch
 
 
 def real_fx_metadata():
@@ -39,11 +39,32 @@ def real_fx_metadata():
         assert original.call_count == len(hook._mutation_cache) == 2
 
 
-def real_shadow_aot(forward_only=False):
+def real_shadow_aot(forward_only=False, lazy=False):
     import torch
     from torch._dynamo.aot_compile import AOTCompiledFunction
     from torch._dynamo.aot_compile_types import SerializableCallable
     from torch._guards import detect_fake_mode
+
+    ops = ModuleType("lazy_shadow_ops")
+    exec(
+        """
+_CUSTOM_OP_ENABLED = None
+def enable_custom_op():
+    global _CUSTOM_OP_ENABLED
+    if _CUSTOM_OP_ENABLED is None:
+        _CUSTOM_OP_ENABLED = True
+    return _CUSTOM_OP_ENABLED
+""",
+        vars(ops),
+    )
+    source = "def operation(x): return x + 1"
+    exec(source, vars(ops))
+    edit = ModulePatch(ops.__name__, "ops.py", source, "def operation(x): return x + enable_custom_op()")
+    spec = dict(
+        identity={"clean_flag": True},
+        w8a8=False,
+        intent={"native_artifacts": [], "modules": [vars(edit)] if lazy else []},
+    )
 
     class ForwardOnly(torch.autograd.Function):
         @staticmethod
@@ -76,6 +97,10 @@ def real_shadow_aot(forward_only=False):
     def backend(gm, inputs):
         assert not torch.is_grad_enabled()
         modes.append(detect_fake_mode())
+        if lazy:
+            assert ops._CUSTOM_OP_ENABLED is None
+            assert ops.operation(1) == 2
+            assert ops._CUSTOM_OP_ENABLED is True
         return BackendResult(gm)
 
     def factory(spec, fake):
@@ -85,6 +110,7 @@ def real_shadow_aot(forward_only=False):
 
     observer = NS(attach=Mock(), regions={"cpu": 1}, matches={}, nodes=1, slots=0, slot_regions={})
     modules = {
+        ops.__name__: ops,
         "cpu_factory": NS(build=factory),
         "vllm.compilation.wrapper": NS(TorchCompileWithNoGuardsWrapper=Model),
         "vllm.config": NS(set_current_vllm_config=nullcontext),
@@ -93,11 +119,20 @@ def real_shadow_aot(forward_only=False):
         patch.dict(os.environ, VAHS_SHADOW_FACTORY="cpu_factory:build"),
         patch.dict(sys.modules, modules),
         patch.object(shadow_worker, "ScopedVllmBackendObserver", return_value=observer),
-        patch.object(shadow_worker, "bind_candidate", return_value="bound"),
         patch.object(AOTCompiledFunction, "save_compiled_function") as save,
     ):
         assert torch.is_grad_enabled()
-        shadow_worker.compile_unit({"identity": {"clean_flag": True}, "w8a8": False}, False)
+        if lazy:
+            with HookStack() as stack:
+                cold = shadow_worker.bind_candidate(spec, Model(), stack)
+        result = shadow_worker.compile_unit(spec, False)
+        if lazy:
+            assert ops._CUSTOM_OP_ENABLED is True
+            from vllm_ascend_hotswap.adapters.patching import binding_digest, stage_python
+
+            warmed = binding_digest(stage_python([edit], tuple(Model().modules()), deferred_checks=[]))
+            assert cold != warmed
+            assert result["binding_digest"] == warmed
         assert torch.is_grad_enabled()
         save.assert_called_once_with("clean-unit.aot")
     assert len(modes) == 2 and modes[1] is not None and modes[0] is not modes[1]
@@ -105,6 +140,10 @@ def real_shadow_aot(forward_only=False):
 
 def real_forward_only_aot():
     real_shadow_aot(forward_only=True)
+
+
+def real_lazy_binding_aot():
+    real_shadow_aot(lazy=True)
 
 
 class ShadowTests(unittest.TestCase):
@@ -135,6 +174,9 @@ class ShadowTests(unittest.TestCase):
 
     def test_real_fx_metadata(self):
         self.run_cpu("real_fx_metadata")
+
+    def test_binding_digest_after_lazy_initialization(self):
+        self.run_cpu("real_lazy_binding_aot")
 
     def test_real_shadow_aot(self):
         self.run_cpu("real_shadow_aot")

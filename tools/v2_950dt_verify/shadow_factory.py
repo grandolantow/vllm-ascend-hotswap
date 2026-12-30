@@ -337,6 +337,10 @@ def _build(spec, fake):
                 register_custom = getattr(utils, "register_ascend_customop", None)
                 if callable(register_custom):
                     register_custom(cfg)
+                if device == "npu":
+                    enable_custom_op = getattr(utils, "enable_custom_op", None)
+                    if callable(enable_custom_op):
+                        enable_custom_op()
             _seed_triton_properties(spec, device)
             model = initialize_model(vllm_config=cfg)
         finally:

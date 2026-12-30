@@ -14,6 +14,11 @@ from .fingerprint import binding_digest
 
 
 def bind_candidate(spec, model, stack, *, draft=None):
+    """Bind a candidate and return its immediate digest for standalone callers."""
+    return binding_digest(_stage_candidate(spec, model, stack, draft=draft))
+
+
+def _stage_candidate(spec, model, stack, *, draft=None):
     """Apply the same staged bindings and slot numbering as the live compiler."""
     from ..core.binding import HotBinder
     from .patching import stage_python, marker_injector
@@ -27,7 +32,6 @@ def bind_candidate(spec, model, stack, *, draft=None):
     if draft is not None:
         instances += tuple(draft.modules())
     staged = stage_python(patches, instances, deferred_checks=[])
-    code = binding_digest(staged)
     binder = HotBinder()
     binder.prepare("shadow", staged)
     binder.activate("shadow")
@@ -37,7 +41,7 @@ def bind_candidate(spec, model, stack, *, draft=None):
         # Check marker cleanup against candidate methods before restoring Base.
         marker_stack = stack.enter_context(HookStack())
         injector.patch_target(marker_stack, spec["targets"])
-    return code
+    return staged
 
 
 def _enable_shadow_triton(stack, device):
@@ -109,7 +113,7 @@ def compile_unit(spec, device):
             model = getattr(fn, "__self__", None)
             if not isinstance(model, torch.nn.Module):
                 raise ConsistencyError("shadow factory must return the bound model forward")
-            binding = bind_candidate(spec, model, stack)
+            staged = _stage_candidate(spec, model, stack)
             if any(
                 getattr(t, "fake_mode", None) is not fake for t in (*model.parameters(), *model.buffers())
             ):
@@ -147,6 +151,8 @@ def compile_unit(spec, device):
         ):
             compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=False, options=options)
             unit = compiled.aot_compile((args, kwargs))
+        # Tracing can initialize globals referenced by the candidate's helpers.
+        binding = binding_digest(staged)
         if spec["w8a8"]:
             validate_w8a8_fusions(fx.matches)
         if not fx.regions:
