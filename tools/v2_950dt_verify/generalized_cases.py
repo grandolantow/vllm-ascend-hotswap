@@ -42,6 +42,23 @@ def reduced_config(config, ds=False):
     depth = text["num_hidden_layers"]
     layers = 3 if ds else 2
     if ds:
+        def retained(index):
+            require(type(index) is int and index >= 0, "invalid DeepSeek layer ID")
+            return index < layers
+
+        for key in ("kv_source_layer_ids", "index_source_layer_ids", "dspark_target_layer_ids"):
+            if key in text:
+                text[key] = [i for i in text[key] if retained(i)]
+        if "candidate_source_layer_id" in text and not retained(text["candidate_source_layer_id"]):
+            text["candidate_source_layer_id"] = max(text.get("kv_source_layer_ids", []), default=layers - 1)
+        if "engram_layer_ids" in text or "engram_num_embeddings" in text:
+            ids = text.get("engram_layer_ids", [])
+            sizes = text.get("engram_num_embeddings", [])
+            require(len(ids) == len(sizes), "unpaired engram layer metadata")
+            pairs = [(i, n) for i, n in zip(ids, sizes, strict=True) if retained(i)]
+            text["engram_layer_ids"] = [i for i, _ in pairs]
+            text["engram_num_embeddings"] = [n for _, n in pairs]
+        text["num_nextn_predict_layers"] = 0
         dense = text.get("first_k_dense_replace", 0)
         require(type(dense) is int and 0 <= dense < layers, "no MoE in first three checkpoint layers")
         require(
@@ -59,6 +76,10 @@ def reduced_config(config, ds=False):
         if isinstance(text.get(key), list):
             require(len(text[key]) >= layers, "short " + key)
             text[key] = text[key][:layers]
+    if "max_window_layers" in text:
+        text["max_window_layers"] = min(text["max_window_layers"], layers)
+    if "mtp_num_hidden_layers" in text:
+        text["mtp_num_hidden_layers"] = 0
     text["num_hidden_layers"] = layers
     return cfg, layers
 
@@ -67,8 +88,6 @@ def checkpoint(path, card):
     # A local config overlay also reaches independently spawned FakeTensor
     # factories, which reconstruct EngineArgs from model_ref.
     src = Path(path)
-    if card == 6:
-        src = next((d for d in [src, Path("/models/Qwen3-4B")] if (d / "config.json").is_file()), src)
     cfg, n = reduced_config(json.loads((src / "config.json").read_text()), card == 7)
     target = Path.cwd() / "cache" / "model" / src.name
     target.mkdir(parents=True)

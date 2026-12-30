@@ -15,7 +15,7 @@ import time
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.v2_950dt_verify import common as host
-from tools.v2_950dt_verify.run_stage_a import BF16, W8
+from tools.v2_950dt_verify.run_stage_a import BF16, SMALL, W8
 from tools.dual4_ds41_rsi.ring_manager import MODEL
 
 SLOTS = (
@@ -25,7 +25,7 @@ SLOTS = (
     ("gen_q27_compound_m3", BF16),
     ("gen_q32_shadow_m3", W8),
     ("gen_q27_trial_plugin", BF16),
-    ("gen_q4_hsb_online", "/data/weight/Qwen3-4B"),
+    ("gen_q4_hsb_online", SMALL),
     ("gen_ds_moe_or_q4_aa", MODEL),
 )
 RESERVE = 600

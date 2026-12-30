@@ -229,3 +229,73 @@ class Wave(unittest.TestCase):
             self.assertEqual(json.loads((target / "config.json").read_text())["num_hidden_layers"], 3)
             self.assertTrue((target / "weights").samefile(src / "weights"))
         self.assertEqual(json.loads((src / "config.json").read_text()), config)
+
+    def test_blue43_qwen3_w8a8(self):
+        for window in (64, 1):
+            cfg = dict(model_type="qwen3", num_hidden_layers=64, max_window_layers=window)
+            reduced, n = cases.reduced_config(cfg)
+            self.assertEqual(
+                (n, reduced["num_hidden_layers"], reduced["max_window_layers"]), (2, 2, min(2, window))
+            )
+            self.assertEqual(cfg["max_window_layers"], window)
+
+    def test_blue43_qwen35_prefixes(self):
+        from tools.v2_950dt_verify.run_stage_a import SMALL
+
+        self.assertEqual(runner.SLOTS[6][1], SMALL)
+        self.assertEqual(SMALL, "/data/weight/Qwen3.5-4B")
+        block = ["linear_attention"] * 3 + ["full_attention"]
+        for model, depth in (("Qwen3.8-27B", 64), ("Qwen3.5-4B", 32)):
+            with self.subTest(model=model):
+                cfg = dict(
+                    model_type="qwen3_5",
+                    text_config=dict(
+                        num_hidden_layers=depth,
+                        full_attention_interval=4,
+                        layer_types=block * (depth // 4),
+                        mtp_num_hidden_layers=1,
+                    ),
+                )
+                reduced, n = cases.reduced_config(cfg)
+                text = reduced["text_config"]
+                self.assertEqual((n, text["num_hidden_layers"], text["mtp_num_hidden_layers"]), (4, 4, 0))
+                self.assertEqual(text["layer_types"], block)
+                self.assertEqual(cfg["text_config"]["mtp_num_hidden_layers"], 1)
+
+    def test_blue43_deepseek_v41(self):
+        text = dict(
+            num_hidden_layers=40,
+            n_routed_experts=256,
+            compress_ratios=[0, 0, 2] + [2] * 40,
+            num_nextn_predict_layers=3,
+            kv_source_layer_ids=[2, 8, 14, 20],
+            index_source_layer_ids=[2, 8, 14, 20, 24, 28, 32, 36],
+            candidate_source_layer_id=20,
+            engram_layer_ids=[1, 14],
+            engram_num_embeddings=[384006168, 384016682],
+            dspark_target_layer_ids=[37, 38, 39],
+        )
+        cfg = dict(model_type="deepseek_v41", text_config=text)
+        reduced, n = cases.reduced_config(cfg, True)
+        self.assertEqual(n, 3)
+        self.assertEqual(
+            reduced["text_config"],
+            dict(
+                text,
+                num_hidden_layers=3,
+                compress_ratios=[0, 0, 2],
+                num_nextn_predict_layers=0,
+                kv_source_layer_ids=[2],
+                index_source_layer_ids=[2],
+                candidate_source_layer_id=2,
+                engram_layer_ids=[1],
+                engram_num_embeddings=[384006168],
+                dspark_target_layer_ids=[],
+            ),
+        )
+        self.assertEqual(len(text["compress_ratios"]), 43)
+        for ids, expected in (([1, 8], 1), ([8], 2)):
+            subset, _ = cases.reduced_config(dict(text, kv_source_layer_ids=ids), True)
+            self.assertEqual(subset["candidate_source_layer_id"], expected)
+        with self.assertRaisesRegex(RuntimeError, "unpaired"):
+            cases.reduced_config(dict(text, engram_num_embeddings=[1]), True)
