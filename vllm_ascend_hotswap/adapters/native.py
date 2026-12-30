@@ -1,7 +1,9 @@
 """Two-stage admission of trusted, content-addressed AscendC images."""
 
+import fcntl
 import hashlib
 from glob import glob
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -137,6 +139,20 @@ def identity(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
+# dlopen may cache a DSO by the literal /proc/self/fd/N pathname even after
+# close. Never give another image the same loader name in this process.
+_next_proc_fd = 0
+
+
+def _loader_fd(stack, fd):
+    global _next_proc_fd
+    if fd < _next_proc_fd:
+        fd = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, _next_proc_fd)
+        stack.callback(os.close, fd)
+    _next_proc_fd = fd + 1
+    return f"/proc/self/fd/{fd}"
+
+
 class NativeArtifactVerifier:
     def __init__(
         self,
@@ -155,6 +171,11 @@ class NativeArtifactVerifier:
         self.buffers = {}
 
     def verify_static(self, ref):
+        with ExitStack() as stack:
+            meta, _ = self._verify_open(stack, ref)
+            return meta
+
+    def _verify_open(self, stack, ref, expected=None):
         try:
             p = Path(ref.path)
             require(
@@ -179,51 +200,73 @@ class NativeArtifactVerifier:
                 parent.st_uid == os.geteuid() or not parent.st_mode & 0o222,
                 "untrusted artifact directory",
             )
-            st = p.stat()
+            fd = os.open(ref.path, os.O_RDONLY | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            loading = expected is not None and ref.sha256 not in self.pinned
+            proc = loading and os.path.exists(f"/proc/self/fd/{fd}")
+            if loading and not proc:
+                fcntl.flock(fd, fcntl.LOCK_SH)
+            st = os.fstat(fd)
+            if expected is not None:
+                require(identity(st) == expected.identity, "inode changed after prepare")
             require(
                 stat.S_ISREG(st.st_mode)
                 and stat.S_IMODE(st.st_mode) == 0o444
                 and 0 < st.st_size <= self.max_artifact_bytes,
                 "permissions or size",
             )
-            require(not os.statvfs(p).f_flag & getattr(os, "ST_NOEXEC", 0), "noexec")
-            with p.open("rb") as f:
-                data = f.read(self.max_artifact_bytes + 1)
-                require(
-                    identity(os.fstat(f.fileno())) == identity(st)
-                    and hashlib.sha256(data).hexdigest() == ref.sha256,
-                    "file changed or SHA mismatch",
-                )
+            fs = os.fstatvfs(fd) if hasattr(os, "fstatvfs") else os.statvfs(p)
+            require(not fs.f_flag & getattr(os, "ST_NOEXEC", 0), "noexec")
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                data = f.read(st.st_size + 1)
+            require(
+                len(data) == st.st_size and hashlib.sha256(data).hexdigest() == ref.sha256,
+                "file changed or SHA mismatch",
+            )
             require(ref.abi_tag == (self.expected_abi_tag or compute_runtime_abi_tag()), "runtime ABI")
             meta = VerifiedArtifactMeta(ref, identity(st), inspect_elf(data, ref.abi_tag))
             if ref.sha256 not in self.pinned and len(self.pinned) >= self.max_loaded_artifacts:
                 raise ConsistencyError(
                     "NATIVE_DSO_BUDGET_EXCEEDED", needs_cold_restart=True, server_untouched=True
                 )
-            return meta
+            require(identity(os.fstat(fd)) == meta.identity, "file changed during verification")
+            require(expected is None or meta == expected, "changed after prepare")
+            return meta, _loader_fd(stack, fd) if proc else None
         except (ValueError, KeyError, OSError, IndexError, struct.error, AttributeError, TypeError) as e:
             raise ConsistencyError(f"invalid native artifact: {e}", server_untouched=True) from e
 
     def load(self, meta):
         ref = meta.ref
-        require(self.verify_static(ref) == meta, "changed after prepare")
-        if ref.sha256 not in self.pinned:
-            with ExitStack() as stack:
-                fd = os.open(ref.path, os.O_RDONLY | os.O_NOFOLLOW)
-                stack.callback(os.close, fd)
-                require(identity(os.fstat(fd)) == meta.identity, "inode changed")
+
+        def check_path():
+            try:
+                current = os.stat(ref.path, follow_symlinks=False)
+            except OSError as exc:
+                raise ConsistencyError("native artifact path changed during load") from exc
+            if identity(current) != meta.identity:
+                raise ConsistencyError("native artifact path changed during load")
+
+        with ExitStack() as stack:
+            _, proc_fd = self._verify_open(stack, ref, meta)
+            if ref.sha256 in self.pinned:
+                mod = self.pinned[ref.sha256]
+            else:
                 stack.callback(sys.setdlopenflags, sys.getdlopenflags())
                 sys.setdlopenflags(os.RTLD_LOCAL | os.RTLD_NOW)
                 name = f"_vahs_native_{ref.sha256[:16]}.va_native"
-                spec = importlib.util.spec_from_file_location(name, ref.path)
+                if proc_fd:
+                    loader = importlib.machinery.ExtensionFileLoader(name, proc_fd)
+                    spec = importlib.util.spec_from_file_location(name, proc_fd, loader=loader)
+                else:
+                    spec = importlib.util.spec_from_file_location(name, ref.path)
+                    # create_module can already run dlopen and PyInit.
+                    check_path()
                 mod = importlib.util.module_from_spec(spec)
+                if not proc_fd:
+                    check_path()
                 spec.loader.exec_module(mod)
-                require(
-                    identity(os.stat(ref.path, follow_symlinks=False)) == meta.identity,
-                    "path changed during load",
-                )
-        else:
-            mod = self.pinned[ref.sha256]
+                if not proc_fd:
+                    check_path()
         info = mod.abi_info()
         require(
             (json.loads(info) if isinstance(info, str) else info) == meta.note and callable(mod.run),

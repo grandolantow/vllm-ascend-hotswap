@@ -182,6 +182,11 @@ class Worker:
         self.buckets = () if self.strategy == "reuse" else plan.affected_buckets or ()
         self.evicted = None
         self.activated = self.built = False
+        # Rollback rebuilds the parent's slots even for a module-only inverse.
+        has_slots = bool(
+            intent.slots
+            or (manifest["kind"] == "rollback" and (manifest.get("restore") or {}).get("slots"))
+        )
         if shadow:
             # Compile only. Never exec module initializers, builders or touch device telemetry.
             for source in intent.slots.values():
@@ -191,14 +196,32 @@ class Worker:
         else:
             try:
                 self.stage()
-            except BaseException:
-                # Staging may fail before adapter rollback state even exists.
-                # It owns no live mutation, only a possible unactivated binder.
+            except BaseException as exc:
+                # A pre-exec rejection on a later module cannot vouch for a
+                # preceding initializer or slot builder in the same vote.
+                if len(intent.modules) > 1 or has_slots:
+                    exc.server_untouched = False
                 if self.binder._active_tx_id == env.tx_id:
                     self.binder.finish(env.tx_id, False)
                 self.old = self.target = self._active_tx_id = None
                 raise
-        return self.receipt(env, "prepare", cpu_only=shadow)
+        # A successful rank can have run initializers before another rank rejects.
+        return self.receipt(
+            env,
+            "prepare",
+            cpu_only=shadow,
+            server_untouched=shadow or not (intent.modules or has_slots),
+        )
+
+    def _prepare_error(self, env, op, exc, *, cpu_only=False):
+        return self.receipt(
+            env,
+            op,
+            cpu_only=cpu_only,
+            error=str(exc) or type(exc).__name__,
+            server_untouched=bool(getattr(exc, "server_untouched", False)),
+            needs_cold_restart=bool(getattr(exc, "needs_cold_restart", False)),
+        )
 
     def command(
         self,
@@ -225,13 +248,7 @@ class Worker:
             try:
                 vote = copy.copy(self).prepare(env, base, manifest, plan, shadow=True)
             except _PREPARE_ERRORS as exc:
-                return self.receipt(
-                    env,
-                    "prepare",
-                    cpu_only=True,
-                    error=str(exc),
-                    needs_cold_restart=getattr(exc, "needs_cold_restart", False),
-                )
+                return self._prepare_error(env, "prepare", exc, cpu_only=True)
             self.shadow = env, base, manifest, plan, vote
             return vote
         if op == "pause":
@@ -264,16 +281,11 @@ class Worker:
                 if self.logical.version != head or self.banks.inventory() != vote.resident_banks:
                     return self.receipt(env, "materialize", error="shadow CAS failed")
                 try:
-                    self.prepare(env, head, body, planned)
+                    sealed = self.prepare(env, head, body, planned)
                 except _PREPARE_ERRORS as exc:
-                    return self.receipt(
-                        env,
-                        "materialize",
-                        error=str(exc),
-                        needs_cold_restart=getattr(exc, "needs_cold_restart", False),
-                    )
+                    return self._prepare_error(env, "materialize", exc)
                 if op == "seal_shadow":
-                    return self.receipt(env, "materialize")
+                    return self.receipt(env, "materialize", server_untouched=sealed.server_untouched)
         if op == self.fault:
             self.fault = None
             return self.receipt(env, op, error="injected " + op)
@@ -281,9 +293,7 @@ class Worker:
             try:
                 return self.prepare(env, base, manifest, plan)
             except _PREPARE_ERRORS as exc:
-                return self.receipt(
-                    env, op, error=str(exc), needs_cold_restart=getattr(exc, "needs_cold_restart", False)
-                )
+                return self._prepare_error(env, op, exc)
         if op == "abort" and not self._active_tx_id:
             return self.receipt(env, op)
         if (

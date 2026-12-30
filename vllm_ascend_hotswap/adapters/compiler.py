@@ -340,6 +340,10 @@ class NativeCompilerCacheHook:
         self.epoch = 0
         self.last_invalidation = None
         self._undo = ExitStack()
+        self._policy_undo = None
+        self._last_targets = []
+        self._boot_aot_allow = {}
+        self._disabled_aot = set()
         self._history = {}
         self.invalidate_ms = self.recompile_ms = 0.0
 
@@ -392,6 +396,8 @@ class NativeCompilerCacheHook:
             "_aot_cache_dir",
         )
         self.saved = [(m, {k: vars(m).get(k, _MISSING) for k in keys}) for m in targets]
+        for m, attrs in self.saved:
+            self._boot_aot_allow.setdefault(id(m), (m, attrs["_allow_aot_compile"]))
         self.prior_dir = vars(self.config).get("cache_dir", _MISSING)
         self.prior_local_dir = vars(self.config).get("local_cache_dir", _MISSING)
         cache_dir = str(
@@ -530,20 +536,41 @@ class NativeCompilerCacheHook:
     def close_policy(self):
         if getattr(self, "_policy_undo", None):
             self._policy_undo.close()
+        self._policy_undo = None
 
     def restore(self):
         self._undo.close()
         self._policy_undo = None
         self.saved = []
 
+    def aot_policy_clean(self, at_base):
+        # A per-transaction snapshot can already contain the hot override.
+        if at_base and (self._history or self._disabled_aot):
+            return False
+        return all(
+            vars(module).get("_allow_aot_compile", _MISSING)
+            is (False if key in self._disabled_aot else boot)
+            for key, (module, boot) in self._boot_aot_allow.items()
+        )
+
+    def restore_boot_policy(self):
+        if self._history:
+            raise RecoveryRequired("committed compiler history remains at Base")
+        for key in self._disabled_aot:
+            module, boot = self._boot_aot_allow[key]
+            _restore_attributes(module, {"_allow_aot_compile": boot})
+        self._disabled_aot.clear()
+
     def commit(self, version, rollback_of=None):
-        # Only abort may rewind wrappers. A committed rollback must keep the
-        # exact callable and AOT state exercised by the live canary.
+        # Preserve the canary's callable and cleared stale AOT handle. Only an
+        # abort may rewind wrapper state. Only Base may load boot artifacts.
         self.close_policy()
+        self._disabled_aot.update(map(id, self._last_targets))
         if rollback_of is None:
             self._history[version] = True
         else:
             self._history.pop(rollback_of)
+            if version == "Base":
+                self.restore_boot_policy()
         self._undo = ExitStack()
-        self._policy_undo = None
         self.saved = []

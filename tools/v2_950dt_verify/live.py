@@ -360,6 +360,9 @@ class Session:
                 "native parity, capture or witness failed",
             )
             out[name] = dict(
+                artifact_sha256=refs[name].sha256,
+                artifact_abi_tag=refs[name].abi_tag,
+                artifact_path=refs[name].path,
                 apply=active,
                 hits=hits,
                 block0=block0,

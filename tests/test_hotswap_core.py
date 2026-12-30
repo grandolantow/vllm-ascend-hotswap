@@ -161,6 +161,97 @@ class Autotuner(JITFunction): pass
             ).requires_full_drain
         )
 
+    def test_imperatives_rejected_before_exec(self):
+        for stmt in (
+            "stash.append(f)",
+            "if True:\n    stash.append(f)",
+            "if stash.append(f): pass",
+            "try:\n    stash.append(f)\nexcept Exception: pass",
+            "stash[0] = f",
+            "assert not stash.append(f)",
+        ):
+            mod = module("def f(): return 1")
+            mod.stash = []
+            src = stmt + "\ndef f(): return 1"
+            with self.subTest(stmt=stmt), self.assertRaisesRegex(ConsistencyError, "imperative") as error:
+                stage_module_patch(mod, patch(src, src.replace("return 1", "return 2")))
+            self.assertTrue(error.exception.server_untouched)
+            self.assertEqual(mod.stash, [])
+        stub = """from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from vllm_ascend import Stub
+try:
+    import optional_vllm_stub
+except (ImportError, OSError):
+    optional_vllm_stub = None
+def f(): return 1
+"""
+        mod = module(stub)
+        undo = stage_module_patch(mod, patch(stub, stub.replace("return 1", "return 2"))).activate()
+        self.assertEqual(mod.f(), 2)
+        undo()
+
+    def test_initializer_escape_after_scan(self):
+        for stmt in (
+            "x = stash.append(f)",
+            "class Holder:\n    x = stash.append(f)",
+            "if enabled:\n    x = stash.append(f)",
+        ):
+            mod = module("def f(): return 1")
+            mod.stash, mod.enabled = [], True
+            src = stmt + "\ndef f(): return 1"
+            with self.subTest(stmt=stmt), self.assertRaisesRegex(ConsistencyError, "ESCAPED") as error:
+                stage_module_patch(mod, patch(src, src.replace("return 1", "return 2")))
+            self.assertIs(error.exception.server_untouched, False)
+            self.assertTrue(error.exception.needs_cold_restart)
+            self.assertEqual(mod.stash, [mod.f])
+
+    def test_initializer_mutates_then_raises(self):
+        for stmt in ("x = mutate()", "if enabled:\n    x = mutate()", "class C:\n    x = mutate()"):
+            mod = module("def f(): return 1")
+            mod.enabled, mod.stash = True, []
+
+            def mutate():
+                mod.stash.append("changed")
+                raise RuntimeError("initializer failed")
+
+            mod.mutate = mutate
+            src = stmt + "\ndef f(): return 1"
+            with self.subTest(stmt=stmt):
+                with self.assertRaisesRegex(ConsistencyError, "initializer failed") as error:
+                    stage_module_patch(mod, patch(src, src.replace("return 1", "return 2")))
+                self.assertIs(error.exception.server_untouched, False)
+                self.assertEqual(mod.stash, ["changed"])
+
+    def test_deferred_scan_rejects_new_heap_owner(self):
+        mod = module("def f(): return 1")
+        mod.stash = []
+        dynamo = [mod.f]
+        src = "x = stash.append(f)\ndef f(): return 1"
+        with self.assertRaisesRegex(ConsistencyError, "ESCAPED") as error:
+            stage_module_patch(mod, patch(src, src.replace("return 1", "return 2")), deferred_checks=[])
+        self.assertIs(error.exception.server_untouched, False)
+        self.assertEqual(mod.stash, dynamo)
+
+    def test_initializer_changed_bindings(self):
+        for action in ("other.alias = f", "live.f = lambda: 3"):
+            mod = module("def f(): return 1")
+            mod.live = mod
+            mod.other = types.ModuleType("other")
+            exec("def mutate(): " + action, vars(mod))
+            src = "x = mutate()\ndef f(): return 1"
+            with (
+                self.subTest(action=action),
+                self.assertRaisesRegex(ConsistencyError, "ESCAPED") as error,
+            ):
+                stage_module_patch(
+                    mod,
+                    patch(src, src.replace("return 1", "return 2")),
+                    engine_modules=[mod.other],
+                    rebind_module_aliases=True,
+                )
+            self.assertIs(error.exception.server_untouched, False)
+
     def test_escapes(self):
         a = "def f(): return 1\nclass C:\n    def m(self): return 1\n"
         mod = module(a)

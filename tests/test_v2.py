@@ -182,12 +182,12 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.tx.close)
         self.intent = PatchIntent("Base", slots={"attention@1": SLOT}, state_compatibility=SAME)
 
-    def worker(self, **kwargs):
+    def worker(self, *, rank=0, **kwargs):
         with (
             patch.object(Path, "read_text", return_value="(proc) " + "1 " * 24),
             patch.object(os, "readlink", return_value="ns"),
         ):
-            return VllmWorker(NS(rank=0, model_runner=self.runner, vllm_config=self.cfg), **kwargs)
+            return VllmWorker(NS(rank=rank, model_runner=self.runner, vllm_config=self.cfg), **kwargs)
 
     def capture(self, runner, torch, **kw):
         self.max_pools = max(self.max_pools, len(self.w.banks.pools) + 1)
@@ -462,6 +462,177 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(g.retired for g in self.captures))
         self.clean()
 
+    async def test_prepare_mutation_requires_restore(self):
+        mod = ModuleType("vllm_ascend.test_op")
+        mod.stash = []
+
+        def mutate():
+            mod.stash.append("dirty")
+            raise ConsistencyError("initializer failed", server_untouched=True)
+
+        mod.mutate = mutate
+        exec("def op(x): return x", vars(mod))
+        src = "x = mutate()\ndef op(x): return x"
+        intent = replace(
+            self.intent, slots={}, modules=(ModulePatch(mod.__name__, "op.py", src, src + "+1"),)
+        )
+        self.link.probe = Mock(return_value=[])
+        with (
+            patch.dict(sys.modules, {mod.__name__: mod}),
+            self.assertRaisesRegex(RecoveryRequired, "missing restore probes"),
+        ):
+            await self.tx.apply(intent, restore_probes=("base",))
+        self.assertEqual(mod.stash, ["dirty"])
+        self.link.probe.assert_called_once_with("restored", ("base",))
+        self.assertTrue(self.tx.pending)
+        self.assertNotIn("resume", self.link.ops)
+
+    async def test_shadow_seal_marks_initializer_failure_touched(self):
+        from unittest.mock import AsyncMock
+
+        self.w.caps = replace(self.w.caps, supports_online_shadow_prepare=True)
+        self.link.discard_shadow = AsyncMock()
+        mod = ModuleType("vllm_ascend.test_op")
+        mod.stash = []
+        exec("def op(x): return x", vars(mod))
+        src = "x = (stash.append(1), missing)\ndef op(x): return x"
+        intent = replace(
+            self.intent, slots={}, modules=(ModulePatch(mod.__name__, "op.py", src, src + "+1"),)
+        )
+        self.link.probe = Mock(wraps=self.link.probe)
+        with (
+            patch.dict(sys.modules, {mod.__name__: mod}),
+            self.assertRaisesRegex(ConsistencyError, "missing") as error,
+        ):
+            await self.tx.apply(intent, restore_probes=("base",))
+        self.assertIn("seal_shadow", self.link.ops)
+        self.assertFalse(error.exception.server_untouched)
+        self.assertEqual(mod.stash, [1])
+        self.link.probe.assert_called_once_with("restored", ("base",))
+        self.assertFalse(self.tx.pending)
+
+    async def test_rollback_parent_slot_mutation_before_inverse_rejection(self):
+        mod = ModuleType("vllm.sampler")
+        mod.builds = []
+        old = "def sample(x): return x"
+        exec(old, vars(mod))
+        slot = SLOT.replace(
+            "    def f", "    import sys\n    sys.modules['vllm.sampler'].builds.append(1)\n    def f"
+        )
+        with patch.dict(sys.modules, {mod.__name__: mod}):
+            parent = await self.tx.apply(replace(self.intent, slots={"attention@1": slot}))
+            self.npu.is_current_stream_capturing.return_value = False
+            probe = self.link.probe
+
+            def sample(*args):
+                mod.sample(1)
+                return probe(*args)
+
+            self.link.probe = sample
+            child = await self.tx.apply(
+                PatchIntent(
+                    parent.version,
+                    modules=(ModulePatch(mod.__name__, "v1/sample/sampler.py", old, old + "+1"),),
+                    state_compatibility=SAME,
+                )
+            )
+            mod.builds.clear()
+            held = [mod.sample]  # Force the real inverse scan to reject the live function.
+            self.link.probe = Mock(wraps=sample)
+            with self.assertRaisesRegex(ConsistencyError, "ESCAPED_REFERENCE") as error:
+                await self.tx.rollback(restore_probes=("child",))
+            self.assertEqual(mod.builds, [1])
+            self.assertIs(held[0], mod.sample)
+            self.assertIs(error.exception.server_untouched, False)
+            self.link.probe.assert_called_once_with("restored", ("child",))
+            self.assertEqual(self.tx.head, child.version)
+            self.assertFalse(self.tx.pending)
+
+    async def test_tp2_shadow_seal_preserves_touched_rank(self):
+        from unittest.mock import AsyncMock
+
+        workers = []
+        self.pc.tensor_parallel_size = 2
+        with patch.dict(os.environ, ASCEND_RT_VISIBLE_DEVICES="0,1"):
+            for rank in range(2):
+                self.npu.current_device.return_value = rank
+                self.runner = NS(
+                    cudagraph_manager=Manager(),
+                    sampler=self.sampler,
+                    get_model=lambda: self.model,
+                    speculator=NS(),
+                )
+                worker = self.worker(rank=rank)
+                worker.identity = replace(worker.identity, pid=rank + 1)
+                worker.caps = replace(worker.caps, supports_online_shadow_prepare=True)
+                workers.append(worker)
+        link = Adapter(workers)
+        link.discard_shadow = AsyncMock()
+        link.probe = Mock(wraps=link.probe)
+        tx = HotSwapTransactionController(link)
+        self.addCleanup(tx.close)
+        mod = ModuleType("vllm.sampler")
+        mod.stash = []
+        exec("def sample(x): return x", vars(mod))
+        src = "x = stash.append(1)\ndef sample(x): return x"
+        intent = replace(
+            self.intent, slots={}, modules=(ModulePatch(mod.__name__, "sampler.py", src, src + "+1"),)
+        )
+        with (
+            patch.dict(sys.modules, {mod.__name__: mod}),
+            patch.object(
+                workers[1],
+                "stage",
+                side_effect=ConsistencyError("rank 1 pre-exec", server_untouched=True),
+            ),
+            self.assertRaisesRegex(ConsistencyError, "rank 1 pre-exec") as error,
+        ):
+            await tx.apply(intent, restore_probes=("base",))
+        self.assertIn("seal_shadow", link.ops)
+        self.assertEqual(mod.stash, [1])
+        self.assertIs(error.exception.server_untouched, False)
+        link.probe.assert_called_once_with("restored", ("base",))
+        self.assertFalse(tx.pending)
+
+    async def test_second_module_rejection_cannot_hide_first_exec(self):
+        first, second = ModuleType("fixture_a"), ModuleType("fixture_b")
+        first.stash = []
+        src = "def sample(): return 1"
+        for mod in (first, second):
+            exec(src, vars(mod))
+        modules = tuple(
+            ModulePatch(mod.__name__, "sampler.py", prefix + src, prefix + src + "+1")
+            for mod, prefix in ((first, "x = stash.append(1)\n"), (second, "raise RuntimeError()\n"))
+        )
+        self.link.probe = Mock(wraps=self.link.probe)
+        with (
+            patch.dict(sys.modules, {m.__name__: m for m in (first, second)}),
+            self.assertRaisesRegex(ConsistencyError, "imperative") as error,
+        ):
+            await self.tx.apply(replace(self.intent, slots={}, modules=modules), restore_probes=("base",))
+        self.assertEqual(first.stash, [1])
+        self.assertFalse(error.exception.server_untouched)
+        self.link.probe.assert_called_once_with("restored", ("base",))
+
+    async def test_prepare_escape_runs_restore_canary(self):
+        mod = ModuleType("vllm_ascend.test_op")
+        mod.stash = []
+        exec("def op(x): return x", vars(mod))
+        src = "x = stash.append(op)\ndef op(x): return x"
+        intent = replace(
+            self.intent, slots={}, modules=(ModulePatch(mod.__name__, "op.py", src, src + "+1"),)
+        )
+        self.link.probe = Mock(wraps=self.link.probe)
+        with (
+            patch.dict(sys.modules, {mod.__name__: mod}),
+            self.assertRaisesRegex(ConsistencyError, "ESCAPED") as error,
+        ):
+            await self.tx.apply(intent, restore_probes=("base",))
+        self.assertFalse(error.exception.server_untouched)
+        self.link.probe.assert_called_once_with("restored", ("base",))
+        self.assertFalse(self.tx.pending)
+        self.assertNotIn("materialize", self.link.ops)
+
     async def test_untouched_prepare_skips_canary_but_verifies_restored(self):
         self.w.fault = "prepare"
         self.link.probe = Mock(side_effect=AssertionError("unexpected canary"))
@@ -708,6 +879,145 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(va, "_capture_model", capture):
             await run()
+
+    async def lost_commit_ack(self):
+        resume = self.link.resume
+
+        async def lose(env):
+            await resume(env)
+            raise ConnectionError("lost ACK")
+
+        with (
+            patch.object(self.link, "resume", lose),
+            self.assertRaisesRegex(RecoveryRequired, "lost ACK"),
+        ):
+            await self.tx.apply(self.intent)
+        self.assertNotEqual(self.tx.head, "Base")
+        self.assertEqual(self.tx.epoch, 1)
+        self.assertTrue(self.tx.pending)
+        self.runner.cudagraph_manager = Manager()
+        fresh = self.worker(incarnation_epoch=1)
+        fresh.identity = replace(fresh.identity, pid=self.w.identity.pid + 1)
+        self.w = fresh
+        self.link.workers = [fresh]
+        self.link.ops.clear()
+        return self.tx.head
+
+    async def test_restart_base_after_lost_commit_ack(self):
+        import sqlite3
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "restart.sqlite"
+            self.tx = tx = HotSwapTransactionController(self.link, path)
+            self.addCleanup(tx.close)
+            prior = await self.lost_commit_ack()
+            saved, pending = tx._identities(), tx.pending
+            resume = self.link.resume
+
+            async def lose(env):
+                await resume(env)
+                with sqlite3.connect(path) as reader:
+                    self.assertEqual(reader.execute("SELECT tx FROM pending").fetchone(), pending)
+                    self.assertEqual(
+                        reader.execute("SELECT version,epoch FROM head").fetchone(), (prior, 1)
+                    )
+                    self.assertEqual(tx._identities(), saved)
+                raise ConnectionError("restart ACK lost")
+
+            with (
+                patch.object(self.link, "resume", lose),
+                self.assertRaisesRegex(RecoveryRequired, "resume failed") as error,
+            ):
+                await tx.confirm_restart()
+            self.assertIsInstance(error.exception.__cause__, ConnectionError)
+            self.assertEqual(tx._identities(), saved)
+            self.assertEqual(tx.pending, pending)
+            tx.close()
+            self.tx = tx = HotSwapTransactionController(self.link, path)
+            self.addCleanup(tx.close)
+            await tx.confirm_restart(probes=("base",))
+            self.assertEqual((tx.head, tx.epoch), ("Base", 2))
+            self.assertEqual(tx.db.execute("SELECT version,epoch FROM head").fetchone(), ("Base", 2))
+            self.assertEqual(tx._identities(), {0: self.w.identity})
+            self.assertFalse(tx.pending)
+            event = json.loads(
+                tx.db.execute("SELECT detail FROM events WHERE phase='restart_confirmed'").fetchone()[0]
+            )
+            self.assertEqual(event["prior_head"], prior)
+            self.assertIs(event["reset_to_base"], True)
+            await tx.inspect()
+            receipt = await tx.apply(self.intent)
+            self.assertEqual(receipt.version, prior)
+            await tx.rollback()
+            self.assertEqual((tx.head, tx.epoch), ("Base", 4))
+
+    async def test_restart_rejects_wrong_head_identity_epoch_and_probes(self):
+        prior = await self.lost_commit_ack()
+        tx, worker = self.tx, self.w
+        saved = tx._identities()
+        with self.assertRaises(ConsistencyError):
+            await tx.confirm_restart(reset_to_base=False)
+        for key, value in (
+            ("identity", replace(worker.identity, worker_uuid=saved[0].worker_uuid)),
+            ("identity", replace(worker.identity, pid=saved[0].pid)),
+            ("identity", replace(worker.identity, incarnation_epoch=2)),
+            ("logical", replace(worker.logical, weight_content_digest="wrong")),
+        ):
+            with (
+                patch.object(worker, key, value),
+                self.assertRaises((ConsistencyError, RecoveryRequired)),
+            ):
+                await tx.confirm_restart()
+        for outcomes in ([], [ProbeOutcome("p", 1, ((1,),), "wrong", "base", True, 0)]):
+            with (
+                patch.object(self.link, "probe", return_value=outcomes),
+                self.assertRaises(RecoveryRequired),
+            ):
+                await tx.confirm_restart(probes=("base",))
+        for probes in (("a", "b"), ({"id": "wrong"},), ({"id": "p", "expected_digest": "wrong"},)):
+            with self.assertRaisesRegex(RecoveryRequired, "invalid restart canary"):
+                await tx.confirm_restart(probes=probes)
+        self.assertNotIn("resume", self.link.ops)
+        self.assertTrue(tx.pending)
+        self.assertEqual((tx.head, tx.epoch, tx._identities()), (prior, 1, saved))
+
+    async def test_restart_rejects_worker_drift_before_resume(self):
+        await self.lost_commit_ack()
+        tx = self.tx
+        saved = tx._identities()
+        rpc = self.link.rpc
+        for phase in ("inspect", "restart"):
+
+            def drift(env, op, *args, **kwargs):
+                rows = rpc(env, op, *args, **kwargs)
+                if op == phase and env.manifest_digest == "Base":
+                    rows[0] = replace(rows[0], incarnation=replace(rows[0].incarnation, pid=888888))
+                return rows
+
+            with patch.object(self.link, "rpc", drift), self.assertRaises(RecoveryRequired):
+                await tx.confirm_restart()
+            self.assertTrue(tx.pending)
+            self.assertEqual(tx._identities(), saved)
+            self.assertNotIn("resume", self.link.ops)
+
+    async def test_restart_sqlite_abort_is_retryable(self):
+        import sqlite3
+
+        prior = await self.lost_commit_ack()
+        tx = self.tx
+        saved = tx._identities()
+        tx.db.execute(
+            "CREATE TRIGGER fail_delete BEFORE DELETE ON pending BEGIN SELECT RAISE(ABORT, 'fail'); END"
+        )
+        with self.assertRaises((sqlite3.Error, RecoveryRequired)):
+            await tx.confirm_restart()
+        self.assertTrue(tx.pending)
+        self.assertEqual((tx.head, tx.epoch, tx._identities()), (prior, 1, saved))
+        self.assertFalse(tx.db.execute("SELECT 1 FROM events WHERE phase='restart_confirmed'").fetchone())
+        tx.db.execute("DROP TRIGGER fail_delete")
+        await tx.confirm_restart()
+        await tx.inspect()
 
     async def test_fake_restart_is_not_recovery(self):
         tx = self.tx
@@ -1415,6 +1725,7 @@ class Hardening(unittest.TestCase):
         cell = (lambda fn: lambda: fn)(mod.f)
         with self.assertRaises(EscapedReferenceError) as exc:
             checks[0]()
+        self.assertIs(exc.exception.server_untouched, False)
         self.assertIn("dict[guard]", str(exc.exception))
         self.assertIn("CellType", str(exc.exception))
         self.assertIn("refcount=5, expected=3, aliases=0, forwards=0", str(exc.exception))

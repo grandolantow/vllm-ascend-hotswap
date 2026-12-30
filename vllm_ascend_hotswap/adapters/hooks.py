@@ -34,6 +34,15 @@ class HookStack(ExitStack):
             self.originals.clear()
 
 
+def compiler_cleanliness(worker):
+    hook = getattr(worker, "hook", None)
+    check = getattr(hook, "aot_policy_clean", None)
+    return {
+        "compiler_policy_restored": getattr(hook, "_policy_undo", None) is None,
+        "compiler_aot_restored": check is None or check(worker.logical.version == "Base"),
+    }
+
+
 def assert_post_tx_clean(entries=(), worker=None):
     for owner, name, old in entries:
         if vars(owner).get(name, MISSING) is not old:
@@ -49,6 +58,11 @@ def assert_post_tx_clean(entries=(), worker=None):
             raise RecoveryRequired("unclosed worker transaction")
         if "policy" not in worker.slots and worker.runner.sampler is not worker.native_sampler:
             raise RecoveryRequired("sampler leak")
+        flags = compiler_cleanliness(worker)
+        if not flags["compiler_policy_restored"]:
+            raise RecoveryRequired("unclosed compiler policy")
+        if not flags["compiler_aot_restored"]:
+            raise RecoveryRequired("leaked compiler _allow_aot_compile override")
 
 
 def observe(worker):

@@ -9,7 +9,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
+from vllm_ascend_hotswap import RecoveryRequired
 from vllm_ascend_hotswap.adapters.vllm_ascend import (
+    HybridRsiVllmExtension,
     CompilerInvalidationError,
     CompiledOpBypassError,
     NativeCompilerCacheHook,
@@ -252,7 +254,7 @@ class NativeInvalidation(unittest.TestCase):
         rollback_proof = self.invalidate(root)
         verified = vars(child).copy()
         self.hook.commit("Base", rollback_of="v1")
-        self.assertEqual(vars(child), verified)
+        self.assertEqual(vars(child), {**verified, "_allow_aot_compile": True})
         self.assertEqual(dict(os.environ), saved_env)
         self.assertEqual(vars(self.envs), saved_cached)
         self.assertEqual(vars(self.config), dict(mode=3, cache_dir="/prior", local_cache_dir="/local"))
@@ -309,11 +311,71 @@ class NativeInvalidation(unittest.TestCase):
         VllmWorker.finish(worker, commit=True)
         self.assertIs(wrapper._compiled_callable, verified)
         self.assertIsNone(wrapper.aot_compiled_fn)
-        self.assertIs(wrapper._allow_aot_compile, False)
+        self.assertIs(wrapper._allow_aot_compile, True)
         self.assertFalse(wrapper.was_aot_compile_fn_loaded_from_disk)
         self.assertFalse(self.hook.has_snapshot("v1"))
         self.assertEqual(self.config.cache_dir, "/prior")
         self.assertFalse(hasattr(self.config, "local_cache_dir"))
+
+    def test_multistep_aot_cleanliness(self):
+        child, absent = Wrapper(), Wrapper()
+        child._allow_aot_compile = False
+        del absent._allow_aot_compile
+        root = SimpleNamespace(_allow_aot_compile=True, modules=lambda: [child, absent])
+        worker = object.__new__(VllmWorker)
+        worker.hook, worker.model = self.hook, root
+        worker.runner = SimpleNamespace(sampler=None)
+        worker.native_sampler = worker.bank = worker._active_tx_id = worker.verify_stack = None
+        worker.stats = SimpleNamespace(bound=[], instances=[])
+        worker.banks = SimpleNamespace(staged_banks={})
+        worker.logical = SimpleNamespace(version="Base")
+        worker.slots = {}
+        ext = HybridRsiVllmExtension()
+        ext._hybridrsi = worker
+        for version, rollback in (("v1", None), ("v2", None), ("v1", "v2"), ("Base", "v1")):
+            worker._hook_baseline = worker._hook_state()
+            self.invalidate(root)
+            with self.assertRaisesRegex(RecoveryRequired, "compiler policy"):
+                worker.assert_post_tx_clean()
+            self.assertFalse(ext.check_cleanliness()["compiler_policy_restored"])
+            verified = child._compiled_callable = object()
+            self.hook.commit(version, rollback_of=rollback)
+            worker.logical.version = version
+            self.assertIsNone(self.hook._policy_undo)
+            self.assertIs(child._compiled_callable, verified)
+            self.assertTrue(all(m.aot_compiled_fn is None for m in (root, child, absent)))
+            if version != "Base":
+                self.assertTrue(all(m._allow_aot_compile is False for m in (root, child, absent)))
+                with patch.object(root, "_allow_aot_compile", True), self.assertRaises(RecoveryRequired):
+                    worker.assert_post_tx_clean()
+            self.assertTrue(ext.check_cleanliness()["clean"])
+        self.assertIs(root._allow_aot_compile, True)
+        self.assertIs(child._allow_aot_compile, False)
+        self.assertNotIn("_allow_aot_compile", vars(absent))
+        for module, drift in ((root, False), (child, True), (absent, False)):
+            with patch.object(module, "_allow_aot_compile", drift, create=True):
+                with self.assertRaisesRegex(RecoveryRequired, "_allow_aot_compile"):
+                    worker.assert_post_tx_clean()
+                flags = ext.check_cleanliness()
+                self.assertFalse(flags["clean"] or flags["compiler_aot_restored"])
+
+    def test_noncompiled_parent_keeps_aot_disabled(self):
+        root = Wrapper()
+        self.invalidate(root)
+        self.hook.commit("compiled")
+        self.invalidate(root)
+        self.hook.commit("policy", rollback_of="compiled")
+        self.assertIs(root._allow_aot_compile, False)
+        worker = SimpleNamespace(
+            hook=self.hook,
+            recompiled=False,
+            target="Base",
+            plan=SimpleNamespace(rollback=True),
+            runtime_before=None,
+        )
+        VllmWorker.finish(worker, commit=True)
+        self.assertIs(root._allow_aot_compile, True)
+        self.assertIsNone(root.aot_compiled_fn)
 
     def test_dummy_rejects_surviving_callable_or_counter_delta(self):
         for kind in ("fn", "counter"):

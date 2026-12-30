@@ -42,7 +42,7 @@ from ..core.types import (
 )
 
 from .attach import assigned_devices, adopt_base, rank_identity, check_owners, managers
-from .hooks import HookStack, observe, assert_post_tx_clean
+from .hooks import HookStack, observe, assert_post_tx_clean, compiler_cleanliness
 from .runtime import TurboCaMemGenerationHook as TurboCaMemGenerationHook
 from .compiler import (
     NativeCompilerCacheHook,
@@ -1384,6 +1384,9 @@ class VllmWorker(Worker):
         self.saved_slots = self.next_slots = None
         if commit and self.recompiled and isinstance(self.hook, NativeCompilerCacheHook):
             self.hook.commit(self.target, self.intent.base_version if self.plan.rollback else None)
+        elif commit and self.target == "Base" and isinstance(self.hook, NativeCompilerCacheHook):
+            # The final parent can be a non-compiled policy-only transaction.
+            self.hook.restore_boot_policy()
         if commit and self.runtime_before is not None:
             if self.plan.rollback:
                 self.runtime_history.pop(self.intent.base_version)
@@ -1427,14 +1430,22 @@ class HybridRsiVllmExtension(SleepExtension):
     def check_cleanliness(self):
         worker = getattr(self, "_hybridrsi", None)
         flags = dict.fromkeys(
-            ("run_fullgraph_native", "self_attn_native", "gc_utils_restored", "vllm_envs_restored"), True
+            (
+                "run_fullgraph_native",
+                "self_attn_native",
+                "gc_utils_restored",
+                "vllm_envs_restored",
+            ),
+            True,
         )
+        flags.update(compiler_cleanliness(worker))
         if worker:
-            worker.assert_post_tx_clean()
+            if all(flags.values()):
+                worker.assert_post_tx_clean()
             worker._check_serving_graphs()
             baseline = getattr(worker, "_hook_baseline", None)
             if baseline:
-                flags = {key: value == baseline[key] for key, value in worker._hook_state().items()}
+                flags.update({key: value == baseline[key] for key, value in worker._hook_state().items()})
         clean = all(flags.values())
         return {
             "ok": clean,

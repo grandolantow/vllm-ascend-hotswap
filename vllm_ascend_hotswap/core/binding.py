@@ -1,5 +1,6 @@
 """Transactional binding of reviewed, side-effect-free module definitions."""
 
+import ast
 import copy
 import gc
 import functools
@@ -11,7 +12,7 @@ from collections import Counter
 from contextlib import ExitStack
 
 from .tiering import _definitions, analyze_python_ast_diff
-from .types import ConsistencyError, digest
+from .types import ConsistencyError, HotSwapError, digest
 
 
 @functools.lru_cache(maxsize=64)
@@ -353,6 +354,14 @@ def scan_references(
         original_id = id(vars(owner)[key])
 
         def recheck():
+            try:
+                verify_bindings()
+            except BaseException as exc:
+                # The deferred scan runs after the compiler has been reset.
+                exc.server_untouched = False
+                raise
+
+        def verify_bindings():
             new_aliases, new_methods = scan_references(
                 owner,
                 key,
@@ -414,6 +423,57 @@ def _unaccounted_refs(old, owner, key, aliases, forwards):
     return ", ".join(sorted(details)) or "unaccounted frozen or native owner"
 
 
+def _reject_top_level_imperatives(source):
+    # Allow declaration-only import guards (TYPE_CHECKING, optional dependencies).
+    # Initializers, decorators and class bodies still require a post-exec scan.
+    def declarations(body):
+        for node in body:
+            if isinstance(
+                node,
+                (
+                    ast.Import,
+                    ast.ImportFrom,
+                    ast.FunctionDef,
+                    ast.AsyncFunctionDef,
+                    ast.ClassDef,
+                    ast.Pass,
+                ),
+            ):
+                continue
+            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+                if isinstance(node.value.value, str) or node.value.value is Ellipsis:
+                    continue
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if not any(
+                    isinstance(n, (ast.Attribute, ast.Subscript))
+                    for target in targets
+                    for n in ast.walk(target)
+                ):
+                    continue
+            if isinstance(node, ast.If) and not any(
+                isinstance(n, (ast.Call, ast.NamedExpr, ast.comprehension)) for n in ast.walk(node.test)
+            ):
+                declarations(node.body)
+                declarations(node.orelse)
+                continue
+            if isinstance(node, ast.Try):
+                for handler in node.handlers:
+                    if handler.type and any(
+                        not isinstance(n, (ast.Name, ast.Attribute, ast.Tuple, ast.Load))
+                        for n in ast.walk(handler.type)
+                    ):
+                        _cold("top-level imperative exception handler")
+                    declarations(handler.body)
+                declarations(node.body)
+                declarations(node.orelse)
+                declarations(node.finalbody)
+                continue
+            _cold(f"top-level imperative statement ({type(node).__name__}) not allowed in hot patch")
+
+    declarations(ast.parse(source).body)
+
+
 def stage_module_patch(
     module,
     patch,
@@ -428,9 +488,29 @@ def stage_module_patch(
     changed, removed, startup = analyze_python_ast_diff(patch.original_source, patch.new_source)
     if removed - set(allowed_deletions) or startup:
         _cold(f"deleted members or initialization change: {sorted(removed)}")
+    _reject_top_level_imperatives(patch.new_source)
     live = vars(module)
     instances = tuple(instances)
     alias_map = {}
+    engine_modules = tuple(engine_modules or ())
+    scanned_targets = []
+
+    def deferred_refs(obj):
+        # Existing Dynamo references are legitimate until reset. New owners
+        # created by an initializer must still fail during prepare.
+        if deferred_checks is None:
+            return ()
+        if isinstance(obj, (classmethod, staticmethod)):
+            return sys.getrefcount(obj), sys.getrefcount(obj.__func__)
+        if isinstance(obj, property):
+            if obj.fget is None:
+                return (sys.getrefcount(obj),)
+            return sys.getrefcount(obj), sys.getrefcount(obj.fget)
+        return (sys.getrefcount(obj),) if callable(obj) and not isinstance(obj, type) else ()
+
+    def inventory(aliases, methods):
+        return tuple((id(o), k) for o, k in (*aliases, *methods))
+
     forwards = []
     for path in sorted(changed | removed):
         *parents, key = path.split(".")
@@ -448,71 +528,124 @@ def stage_module_patch(
                 deferred_checks=deferred_checks,
                 rebind_module_aliases=rebind_module_aliases,
             )
+            scanned_targets.append(
+                (
+                    owner,
+                    key,
+                    id(vars(owner)[key]),
+                    inventory(aliases, methods),
+                    deferred_refs(vars(owner)[key]),
+                )
+            )
             alias_map[id(owner), key] = aliases
             forwards.extend(methods)
-    ns = live.copy()
-    deletions = []
-    for path in sorted(removed):
-        *parents, key = path.split(".")
-        owner = module
-        for parent in parents:
-            owner = vars(owner)[parent]
-        if key not in vars(owner):
-            _cold("missing rollback member: " + path)
-        if owner is module:
-            ns.pop(key)
-        deletions.append((owner, key, _DELETE))
     filename = "<hot_sources/" + digest(patch.new_source) + ".py>"
-    linecache.cache[filename] = (len(patch.new_source), None, patch.new_source.splitlines(True), filename)
-    _source_users[filename] += 1
+    code = compile(patch.new_source, filename, "exec", dont_inherit=True)
+
+    def execute():
+        # Keep the namespace, edits and loop temporaries out of the refcount scan.
+        ns = live.copy()
+        deletions = []
+        for path in sorted(removed):
+            *parents, key = path.split(".")
+            owner = module
+            for parent in parents:
+                owner = vars(owner)[parent]
+            if key not in vars(owner):
+                _cold("missing rollback member: " + path)
+            if owner is module:
+                ns.pop(key)
+            deletions.append((owner, key, _DELETE))
+        linecache.cache[filename] = (
+            len(patch.new_source),
+            None,
+            patch.new_source.splitlines(True),
+            filename,
+        )
+        _source_users[filename] += 1
+        try:
+            with ExitStack() as guards:
+                _guard_registrations(guards, live)
+                exec(code, ns)
+        finally:
+            _release_source(filename)
+        memo, cells, edits = {}, {}, deletions
+
+        orig_defs = _definitions(patch.original_source)
+
+        def classes(old, new, prefix):
+            memo[id(new)] = old
+            missing = vars(old).keys() - vars(new).keys() - _METADATA
+            if (
+                "name" in missing
+                and isinstance(vars(old)["name"], str)
+                and prefix + "name" not in orig_defs
+            ):
+                missing.remove("name")
+            if any(prefix + key not in removed for key in missing):
+                _cold(f"deleted class member: {missing}")
+            for key, val in vars(new).items():
+                if key in _METADATA:
+                    continue
+                if isinstance(val, type) and key in vars(old) and val.__module__ == module.__name__:
+                    classes(vars(old)[key], val, prefix + key + ".")
+                elif prefix + key in changed:
+                    edits.append((old, key, val))
+
+        for key, value in ns.items():
+            if (
+                isinstance(value, type)
+                and value is not live.get(key)
+                and key in live
+                and value.__module__ == module.__name__
+            ):
+                classes(live[key], value, key + ".")
+            elif key in changed:
+                edits.append((module, key, value))
+        changes = []
+        for o, k, v in edits:
+            new = rehome_globals(v, ns, live, memo, cells)
+            changes.append((o, k, new))
+            changes.extend((m, name, new) for m, name in alias_map.get((id(o), k), ()))
+        for fn in memo.values():
+            if isinstance(fn, types.FunctionType) and fn.__code__.co_filename == filename:
+                linecache.cache.setdefault(
+                    filename, (len(patch.new_source), None, patch.new_source.splitlines(True), filename)
+                )
+                _source_users[filename] += 1
+                weakref.finalize(fn, _release_source, filename)
+        ns.clear()
+        edits.clear()
+        memo.clear()
+        cells.clear()
+        return changes
+
     try:
-        with ExitStack() as guards:
-            _guard_registrations(guards, live)
-            exec(compile(patch.new_source, filename, "exec", dont_inherit=True), ns)
-    finally:
-        _release_source(filename)
-    memo, cells, edits = {}, {}, deletions
-
-    orig_defs = _definitions(patch.original_source)
-
-    def classes(old, new, prefix):
-        memo[id(new)] = old
-        missing = vars(old).keys() - vars(new).keys() - _METADATA
-        if "name" in missing and isinstance(vars(old)["name"], str) and prefix + "name" not in orig_defs:
-            missing.remove("name")
-        if any(prefix + key not in removed for key in missing):
-            _cold(f"deleted class member: {missing}")
-        for key, val in vars(new).items():
-            if key in _METADATA:
-                continue
-            if isinstance(val, type) and key in vars(old) and val.__module__ == module.__name__:
-                classes(vars(old)[key], val, prefix + key + ".")
-            elif prefix + key in changed:
-                edits.append((old, key, val))
-
-    for key, value in ns.items():
-        if (
-            isinstance(value, type)
-            and value is not live.get(key)
-            and key in live
-            and value.__module__ == module.__name__
-        ):
-            classes(live[key], value, key + ".")
-        elif key in changed:
-            edits.append((module, key, value))
-    changes = []
-    for o, k, v in edits:
-        new = rehome_globals(v, ns, live, memo, cells)
-        changes.append((o, k, new))
-        changes.extend((m, name, new) for m, name in alias_map.get((id(o), k), ()))
-    for fn in memo.values():
-        if isinstance(fn, types.FunctionType) and fn.__code__.co_filename == filename:
-            linecache.cache.setdefault(
-                filename, (len(patch.new_source), None, patch.new_source.splitlines(True), filename)
+        changes = execute()
+        for owner, key, original_id, expected, counts in scanned_targets:
+            if id(vars(owner).get(key)) != original_id:
+                raise EscapedReferenceError("target changed during execution")
+            aliases, methods = scan_references(
+                owner,
+                key,
+                instances,
+                engine_modules=engine_modules,
+                # The pre-exec scan already scheduled the full post-Dynamo check.
+                deferred_checks=[] if deferred_checks is not None else None,
+                rebind_module_aliases=rebind_module_aliases,
             )
-            _source_users[filename] += 1
-            weakref.finalize(fn, _release_source, filename)
-    return StagedBindings(changes, forwards, counters, patch.new_source, filename)
+            if counts and any(a > b for a, b in zip(deferred_refs(vars(owner)[key]), counts)):
+                raise EscapedReferenceError("new reference during execution")
+            if inventory(aliases, methods) != expected:
+                raise EscapedReferenceError("binding changed during execution")
+        return StagedBindings(changes, forwards, counters, patch.new_source, filename)
+    except BaseException as exc:
+        # Initializers can mutate live objects even when they raise. Preserve
+        # diagnostic and fencing exceptions, convert other failures to negative votes.
+        exc.server_untouched = False
+        if isinstance(exc, Exception) and not isinstance(exc, (HotSwapError, NameError, OSError)):
+            raise ConsistencyError(f"patch staging failed during execution: {exc}") from exc
+        raise
 
 
 class HotBinder:

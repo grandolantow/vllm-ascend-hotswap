@@ -60,6 +60,7 @@ class HotSwapTransactionController:
             self.db.execute("BEGIN IMMEDIATE")
             self.term = int(self._meta("controller_term") or 0) + 1
             self._set("controller_term", self.term)
+        self.base_version = base_version
         self.head, self.epoch = self.db.execute("SELECT version,epoch FROM head").fetchone() or (
             base_version,
             0,
@@ -146,12 +147,14 @@ class HotSwapTransactionController:
                 raise ConsistencyError("wrong staged transaction")
         return indexed
 
-    def _save(self, rows):
-        self.db.execute("INSERT OR REPLACE INTO head VALUES(1,?,?)", (self.head, self.epoch))
-        self._set("current_epoch", self.epoch)
+    def _save(self, rows, *, head=None, epoch=None):
+        head = self.head if head is None else head
+        epoch = self.epoch if epoch is None else epoch
+        self.db.execute("INSERT OR REPLACE INTO head VALUES(1,?,?)", (head, epoch))
+        self._set("current_epoch", epoch)
         self.db.execute(
             "INSERT OR REPLACE INTO logical_state VALUES(?,?)",
-            (self.head, canonical({r.rank: r.logical_state for r in rows})),
+            (head, canonical({r.rank: r.logical_state for r in rows})),
         )
         self.db.executemany(
             "INSERT OR REPLACE INTO incarnation VALUES(?,?)",
@@ -164,17 +167,20 @@ class HotSwapTransactionController:
             for k, v in self.db.execute("SELECT rank,body FROM incarnation")
         }
 
-    def _compare(self, rows, restart=False):
+    def _compare(self, rows, restart=False, expected_version=None):
         current = {r.rank: r.incarnation for r in rows}
         saved = self._identities()
         if restart:
+            if current.keys() != saved.keys():
+                raise RecoveryRequired("restart rank set changed")
             fresh(saved.values(), current.values())
+            if any(p.incarnation_epoch != saved[k].incarnation_epoch + 1 for k, p in current.items()):
+                raise RecoveryRequired("incarnation epoch not incremented")
         elif saved != current:
             raise FencedError("worker incarnation changed")
-        (logical,) = self.db.execute(
-            "SELECT body FROM logical_state WHERE version=?", (self.head,)
-        ).fetchone()
-        if logical != canonical({r.rank: r.logical_state for r in rows}):
+        version = self.head if expected_version is None else expected_version
+        row = self.db.execute("SELECT body FROM logical_state WHERE version=?", (version,)).fetchone()
+        if row is None or row[0] != canonical({r.rank: r.logical_state for r in rows}):
             raise ConsistencyError("logical state changed")
 
     async def inspect(self):
@@ -620,7 +626,7 @@ class HotSwapTransactionController:
                     self._event("recovery_required", str(exc))
                 raise RecoveryRequired(str(exc)) from exc
 
-    async def confirm_restart(self, *, probes=()):
+    async def confirm_restart(self, *, probes=(), reset_to_base=True):
         async with self.lock:
             if not self.pending:
                 raise ConsistencyError("no pending transaction")
@@ -629,44 +635,88 @@ class HotSwapTransactionController:
                 self.adapter.transition, "inspect", self.head, self.head, replace=True
             )
             index_ranks(rows, self.ranks)
-            self._compare(rows, restart=True)
-            self._rows(rows, "inspect", self.head)
+            recovery_version = self.head
+            if (
+                reset_to_base
+                and self.head != self.base_version
+                and all(r.version == self.base_version for r in rows)
+            ):
+                recovery_version = self.base_version
+            self._compare(rows, restart=True, expected_version=recovery_version)
+            self._rows(rows, "inspect", recovery_version)
+            by_rank = {r.rank: r for r in rows}
+            reset = recovery_version != self.head
+            epoch = self.epoch + int(reset)
+            if reset:
+                # Replacement inspect installs base_epoch in each worker's command
+                # fence. Adopt the new epoch before probing and releasing admission.
+                self._start(recovery_version)
+                self.env = replace(self.env, base_epoch=epoch, target_epoch=epoch + 1)
+                rows = await self._call(
+                    self.adapter.transition, "inspect", recovery_version, recovery_version, replace=True
+                )
+                self._rows(rows, "inspect", recovery_version)
+                if any(
+                    r.incarnation != by_rank[r.rank].incarnation
+                    or r.logical_state != by_rank[r.rank].logical_state
+                    for r in rows
+                ):
+                    raise RecoveryRequired("worker changed during restart")
             from .types import PatchIntent, StateCompatibility
 
             plan = plan_patch(
-                PatchIntent(self.head, state_compatibility=StateCompatibility.IDENTICAL),
+                PatchIntent(recovery_version, state_compatibility=StateCompatibility.IDENTICAL),
                 rows[0].capabilities,
             )
-            w = await self._witness("restart", self.head, plan, probes)
-            identities = self._identities()
-            by_rank = {r.rank: r for r in rows}
-            if not parity(w.probes) or any(
-                r.incarnation != by_rank[r.rank].incarnation
-                or r.pending_tx
-                or r.logical_state != by_rank[r.rank].logical_state
-                for r in w.ranks
+            probes = tuple(probes)
+            w = await self._witness("restart", recovery_version, plan, probes)
+            if (
+                not parity(w.probes)
+                or (probes and len(w.probes) != len(probes))
+                or any(
+                    isinstance(request, dict)
+                    and (
+                        request.get("id", result.probe_id) != result.probe_id
+                        or (
+                            request.get("expected_digest")
+                            and request["expected_digest"] != result.output_digest
+                        )
+                    )
+                    for request, result in zip(probes, w.probes)
+                )
+                or any(
+                    r.incarnation != by_rank[r.rank].incarnation
+                    or r.pending_tx is not None
+                    or r.logical_state != by_rank[r.rank].logical_state
+                    for r in w.ranks
+                )
             ):
                 raise RecoveryRequired("invalid restart canary")
-            if any(
-                r.incarnation.incarnation_epoch != identities[r.rank].incarnation_epoch + 1 for r in rows
-            ):
-                raise RecoveryRequired("incarnation epoch not incremented")
-            with self.db:
-                self.db.execute("BEGIN IMMEDIATE")
-                self._check_term()
-                self._save(rows)
-                self._event("restart_confirmed", w)
-                self.db.execute("DELETE FROM pending")
-            self._reclaim_database()
+            # Resume workers BEFORE deleting pending / bumping saved incarnation so a
+            # controller crash or resume failure never drops the fence or breaks retry.
             try:
                 await self._call(self.adapter.resume)
             except BaseException as exc:
                 with self.db:
-                    self.db.execute(
-                        "INSERT INTO pending VALUES(1,?,?,?,?)",
-                        (self.env.tx_id, "restart", self.head, time()),
-                    )
+                    self._event("restart_resume_failed", str(exc))
                 raise RecoveryRequired("restart resume failed") from exc
+            prior_head = self.head
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                self._check_term()
+                self._save(rows, head=recovery_version, epoch=epoch)
+                self._event(
+                    "restart_confirmed",
+                    {
+                        "witness": w,
+                        "prior_head": prior_head,
+                        "recovered_head": recovery_version,
+                        "reset_to_base": reset,
+                    },
+                )
+                self.db.execute("DELETE FROM pending")
+            self.head, self.epoch = recovery_version, epoch
+            self._reclaim_database()
             return w
 
 

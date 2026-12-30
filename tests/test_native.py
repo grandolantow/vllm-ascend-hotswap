@@ -1,3 +1,5 @@
+import asyncio
+import fcntl
 import hashlib
 import json
 import os
@@ -8,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch, Mock
+from unittest.mock import patch, Mock, AsyncMock
 from vllm_ascend_hotswap.core import (
     NativeArtifactRef,
     ConsistencyError,
@@ -110,6 +112,8 @@ class Native(unittest.TestCase):
     def test_static_and_load(self):
         flags = sys.getdlopenflags()
         with (
+            patch("os.path.exists", return_value=False),
+            patch("fcntl.flock", wraps=fcntl.flock) as flock,
             patch("importlib.util.spec_from_file_location") as spec,
             patch("importlib.util.module_from_spec") as create,
         ):
@@ -122,8 +126,144 @@ class Native(unittest.TestCase):
 
             create.side_effect = make
             self.assertIs(self.v.load(meta), self.v.load(meta))
+            self.assertEqual(flock.call_args.args[1], fcntl.LOCK_SH)
             spec.assert_called_once_with(f"_vahs_native_{self.ref.sha256[:16]}.va_native", self.ref.path)
         self.assertEqual(sys.getdlopenflags(), flags)
+
+    def swap_image(self, data):
+        other = self.root / "replacement"
+        other.write_bytes(data)
+        other.chmod(0o444)
+        other.replace(self.ref.path)
+
+    def test_swap_after_verify_rejected_before_init(self):
+        meta = self.v.verify_static(self.ref)
+        self.swap_image(image())  # Identical bytes on another inode.
+        with (
+            patch("importlib.util.module_from_spec") as create,
+            patch("importlib.machinery.ExtensionFileLoader.exec_module") as execute,
+        ):
+            with self.assertRaises(ConsistencyError):
+                self.v.load(meta)
+            create.assert_not_called()
+            execute.assert_not_called()
+        self.assertFalse(self.v.pinned)
+
+    def test_proc_fd_survives_swap_and_dlopen_name_reuse(self):
+        from vllm_ascend_hotswap.adapters.native import inspect_elf
+
+        origins = set()
+        for ref in (self.ref, publish(self.root, image(artifact_tag="2"))):
+            self.ref = ref
+            with (
+                patch("os.open", wraps=os.open) as opened,
+                patch("vllm_ascend_hotswap.adapters.native.inspect_elf", wraps=inspect_elf) as inspect,
+            ):
+                meta = self.v.verify_static(ref)
+                opened.assert_called_once_with(ref.path, os.O_RDONLY | os.O_NOFOLLOW)
+
+                def create(spec):
+                    self.assertEqual(spec.loader.path, spec.origin)
+                    self.assertRegex(spec.origin, r"^/proc/self/fd/\d+$")
+                    self.assertNotIn(spec.origin, origins)
+                    origins.add(spec.origin)
+                    fd = int(spec.origin.rsplit("/", 1)[1])
+                    self.swap_image(b"foreign bytes")
+                    self.assertEqual(os.fstat(fd).st_ino, meta.identity[1])
+                    self.assertEqual(hashlib.sha256(os.pread(fd, 4096, 0)).hexdigest(), ref.sha256)
+                    return NS(abi_info=lambda: meta.note, run=Mock())
+
+                with (
+                    patch("os.path.exists", return_value=True),
+                    patch("importlib.util.module_from_spec", side_effect=create),
+                    patch("importlib.machinery.ExtensionFileLoader.exec_module") as execute,
+                ):
+                    self.v.load(meta)
+                    execute.assert_called_once()
+                self.assertEqual(opened.call_count, 2)
+                self.assertEqual(inspect.call_count, 2)
+
+    def test_fallback_swap_during_load(self):
+        meta = self.v.verify_static(self.ref)
+        with (
+            patch("os.path.exists", return_value=False),
+            patch(
+                "importlib.util.module_from_spec", return_value=NS(abi_info=lambda: meta.note, run=Mock())
+            ),
+            patch(
+                "importlib.machinery.ExtensionFileLoader.exec_module",
+                side_effect=lambda mod: self.swap_image(image()),
+            ) as execute,
+        ):
+            with self.assertRaisesRegex(ConsistencyError, "path changed"):
+                self.v.load(meta)
+            execute.assert_called_once()
+        self.assertFalse(self.v.pinned)
+
+    def test_fallback_swap_before_create(self):
+        import importlib.util
+
+        meta = self.v.verify_static(self.ref)
+        make_spec = importlib.util.spec_from_file_location
+
+        def swap(*args, **kwargs):
+            spec = make_spec(*args, **kwargs)
+            self.swap_image(image())
+            return spec
+
+        with (
+            patch("os.path.exists", return_value=False),
+            patch("importlib.util.spec_from_file_location", side_effect=swap),
+            patch("importlib.util.module_from_spec") as create,
+        ):
+            with self.assertRaisesRegex(ConsistencyError, "path changed"):
+                self.v.load(meta)
+            create.assert_not_called()
+
+    def test_rehash_at_load_even_if_identity_matches(self):
+        from vllm_ascend_hotswap.adapters.native import identity
+
+        meta = self.v.verify_static(self.ref)
+        self.swap_image(image(artifact_tag="2"))
+        forged = replace(meta, identity=identity(os.stat(self.ref.path)))
+        with (
+            patch("importlib.util.module_from_spec") as create,
+            self.assertRaisesRegex(ConsistencyError, "SHA"),
+        ):
+            self.v.load(forged)
+        create.assert_not_called()
+
+    def test_native_evidence_per_variant(self):
+        from dataclasses import asdict
+        from tools.v2_950dt_verify import live
+
+        refs = [
+            replace(self.ref, name="v1_exact"),
+            replace(publish(self.root, image(artifact_tag="2")), name="v2_causal_scale"),
+        ]
+        rank = dict(bucket_markers={"1": 3}, graph_map={"1": "hot"}, base_graph_map={"1": "boot"})
+        session = NS(
+            profile=lambda: {"kernels": 1},
+            negative=AsyncMock(return_value={}),
+            base=[{"request": {}, "expected": [1]}],
+            switch=AsyncMock(return_value={"receipt": {"witness": {"ranks": [rank]}}}),
+            link=NS(last={"activate": [NS(post_apply_witness=NS(bucket_markers={"1": 1}))]}),
+            rpc=Mock(return_value=[]),
+            tokens=lambda _: [1],
+            logits=lambda _: [],
+            original=[],
+        )
+        with (
+            patch.object(
+                live, "read", side_effect=[[asdict(r) for r in refs], dict(canaries=[], logits=[])]
+            ),
+            patch.object(live, "negatives", return_value={}),
+            patch.object(live.metrics, "difference", side_effect=[0, 0, 0, 1, 0, 0]),
+        ):
+            report = json.loads(json.dumps(asyncio.run(live.Session.native(session))))
+        for ref in refs:
+            for field in ("sha256", "abi_tag", "path"):
+                self.assertEqual(report[ref.name]["artifact_" + field], getattr(ref, field))
 
     def test_corrupt(self):
         for kwargs in [
@@ -167,7 +307,7 @@ class Native(unittest.TestCase):
     def test_noexec(self):
         with (
             patch.object(os, "ST_NOEXEC", 8, create=True),
-            patch.object(os, "statvfs", return_value=NS(f_flag=8)),
+            patch.object(os, "fstatvfs", return_value=NS(f_flag=8)),
             self.assertRaisesRegex(ConsistencyError, "noexec"),
         ):
             self.v.verify_static(self.ref)
