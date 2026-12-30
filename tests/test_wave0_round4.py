@@ -94,14 +94,19 @@ def real_symbolic_cycle():
         journal.finish([])
         return journal, weakref.ref(env), weakref.ref(mode), weakref.ref(fake)
 
-    for keep in ("env", "mode"):
+    for keep in ("env", "mode", "cache"):
         journal, envref, moderef, fakeref = orphan()
-        held = envref() if keep == "env" else moderef()
+        if keep == "cache":
+            held = moderef().dispatch_cache
+        else:
+            held = envref() if keep == "env" else moderef()
         gc.collect()
         journal()
         assert envref().tracked_fakes[0] is fakeref()
         assert envref().fake_tensor_cache["key"] is fakeref()
         assert moderef().dispatch_cache["key"] is fakeref()
+        if keep == "cache":
+            assert moderef().dispatch_cache is held
         moderef().dispatch_cache.clear()
         envref().fake_tensor_cache.clear()
         envref().tracked_fakes.clear()

@@ -120,8 +120,10 @@ class TrialLifecycle:
             raise RecoveryRequired("trial serving identity drift")
         return index_ranks(rows, self.ranks)
 
-    def _release_trial_admission(self):
-        release = getattr(self.adapter, "release_trial_admission", None)
+    def _release_admission(self):
+        release = getattr(self.adapter, "release_admission", None)
+        if release is None:
+            release = getattr(self.adapter, "release_trial_admission", None)
         if release is not None:
             release()
 
@@ -156,7 +158,7 @@ class TrialLifecycle:
             raise RecoveryRequired(f"trial persistence failed: {exc}") from exc
         self.trial = t
         self.timer = asyncio.create_task(self._expire(t))
-        self._release_trial_admission()
+        self._release_admission()
         return receipt
 
     async def _expire(self, t):
@@ -201,7 +203,7 @@ class TrialLifecycle:
                 if start:
                     t.scheduler = sample
                     t.observation = await self._sample(t, "trial_start")
-                    self._release_trial_admission()
+                    self._release_admission()
                     return dict(tx_id=tx, observing=True)
                 rows = await self._sample(t, "trial_stop")
                 limits, counters = self.compat.scheduler_schema()
@@ -241,7 +243,7 @@ class TrialLifecycle:
                         )
                     )
                 t.observation = None
-                self._release_trial_admission()
+                self._release_admission()
                 return dict(tx_id=tx, observing=False, ranks=evidence)
             except BaseException as exc:
                 await self._trial_failure(t, exc)
@@ -305,8 +307,7 @@ class TrialLifecycle:
                     result["restored"] = to_wire(rst)
                     if expired:
                         result["reason"] = "TTL_EXPIRED"
-                self.ledger.finish(tx, state, result, state=state, receipt=result)
-                await self._resume_finished(t.context)
+                await self._finish_and_resume(t.context, state, result, state=state, receipt=result)
                 self._forget()
                 self._reclaim_database()
                 return result

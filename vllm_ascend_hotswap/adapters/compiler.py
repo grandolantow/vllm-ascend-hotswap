@@ -209,7 +209,7 @@ def _analyze_fx_graph(gm, *, trace=None, slots=None, implementations=None):
             matches["unclassified_norms"] += 1
     if rotary_inputs:
         matches["qknorm_rope_pairs"] = sum(
-            len(pair) == 2 and pair[0][0] == pair[1][0] and pair[0][1] != pair[1][1]
+            len(pair) == 2 and pair[0][0] == pair[1][0] and {pair[0][1], pair[1][1]} == {0, 1}
             for pair in rotary_inputs.values()
         )
     if trace is not None:
@@ -224,28 +224,43 @@ def is_w8a8(config, model_ref=""):
     def field(owner, key):
         return owner.get(key) if isinstance(owner, Mapping) else getattr(owner, key, None)
 
-    def indicates_w8a8(value):
+    def labels(value):
         if isinstance(value, Mapping):
-            return any(indicates_w8a8(v) for v in value.values())
-        if isinstance(value, (list, tuple)):
-            return any(indicates_w8a8(v) for v in value)
-        return isinstance(value, str) and "w8a8" in value.lower()
+            value = value.values()
+        elif isinstance(value, str):
+            yield value.lower()
+            return
+        elif not isinstance(value, (tuple, list)):
+            return
+        for item in value:
+            yield from labels(item)
 
+    positive = re.compile(r"(?<![a-z0-9])w8a8(?![a-z0-9])")
+    negated = re.compile(r"(?<![a-z0-9])(?:not|no)[^a-z0-9]+w8a8(?![a-z0-9])")
+    other = re.compile(r"(?<![a-z0-9])(?:fp8|w4a16|bf16|fp16)(?![a-z0-9])")
     model = field(config, "model_config") or config
-    if indicates_w8a8(model_ref) or indicates_w8a8(field(model, "model")):
-        return True
-    # Ascend and ModelSlim are providers, each supporting several precisions.
+    explicit, descriptions = set(), set()
     for owner in (model, config, field(model, "hf_config")):
         for quant in (owner, field(owner, "quant_config"), field(owner, "quantization_config")):
-            if isinstance(quant, str) and indicates_w8a8(quant):
-                return True
-            for key in ("quant_description", "quant_method", "quantization", "quant_type", "method"):
-                if indicates_w8a8(field(quant, key)):
-                    return True
+            if isinstance(quant, str):
+                explicit.add(quant.lower())
+            for key in ("quant_method", "quantization", "quant_type", "method", "precision"):
+                explicit.update(labels(field(quant, key)))
+            descriptions.update(labels(field(quant, "quant_description")))
             name = field(quant, "get_name")
-            if callable(name) and indicates_w8a8(name()):
-                return True
-    return False
+            if callable(name):
+                explicit.update(labels(name()))
+    if any(other.search(v) or negated.search(v) for v in explicit):
+        return False
+    # Mixed-precision descriptions can legitimately retain BF16 layers.
+    if any(positive.search(v) and not negated.search(v) for v in explicit | descriptions):
+        return True
+    if any(other.search(v) or negated.search(v) for v in descriptions):
+        return False
+    return any(
+        positive.search(v) and not negated.search(v)
+        for v in labels((model_ref, field(model, "model")))
+    )
 
 
 def validate_w8a8_fusions(counts, baseline=None):
@@ -685,7 +700,7 @@ def _cycle_members(retired):
             cache = vars(owner).get(name)
             if id(cache) != identity or type(cache) not in (dict, list):
                 continue
-            internal[id(cache)] = cache
+            members[id(cache)] = cache
             for fake in cache.values() if type(cache) is dict else cache:
                 if not isinstance(fake, fake_type):
                     continue
@@ -712,9 +727,12 @@ def _exclusive_cycle(members, internal):
         return False
     # CPython fast locals and C extensions need not show up in get_referrers.
     # Count only known inbound edges plus members, the loop local and getrefcount.
-    edges = Counter()
-    for source in internal.values():
-        edges.update(id(x) for x in gc.get_referents(source) if id(x) in members)
+    edges = Counter(
+        id(x)
+        for source in chain(internal.values(), members.values())
+        for x in gc.get_referents(source)
+        if id(x) in members
+    )
     for obj in members.values():
         if sys.getrefcount(obj) != edges[id(obj)] + 3:
             return False
@@ -1127,9 +1145,6 @@ class NativeCompilerCacheHook:
                         if hasattr(self.authorized, "disable_guard_check"):
                             self.authorized.disable_guard_check()
                         compiled_fn = self.authorized._artifacts.compiled_fn
-                        require_lowering = (
-                            require_lowering or getattr(compiled_fn, "_fake_mode", None) is not None
-                        )
                         with (
                             maybe_use_cudagraph_partition_wrapper(wrapper.vllm_config),
                             self.observe.shadow_finalize(

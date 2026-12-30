@@ -127,7 +127,7 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
         self.utility(self.route, "inject_once", op, rank)
 
     def rpc(self, envelope, op, *args, **kwargs):
-        if op in ("pause", "trial_open", "trial_start", "trial_stop"):
+        if op in ("pause", "resume", "trial_open", "trial_start", "trial_stop"):
             with self.admission:
                 self.paused = True
         if op == "active":
@@ -141,13 +141,14 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
                 raise RecoveryRequired("malformed worker reply") from exc
         if op in ("pause", "resume"):
             self._acks(rows)
-            self.paused = op == "pause"
         self.last[op] = rows
         return rows
 
-    def release_trial_admission(self):
+    def release_admission(self):
         with self.admission:
             self.paused = False
+
+    release_trial_admission = release_admission
 
     async def discard_shadow(self, tx_id):
         self.utility(self.route, "discard_shadow", tx_id)

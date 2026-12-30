@@ -29,6 +29,15 @@ def finalize_policy(fx, manifest=None):
 
 
 class ArtifactStore:
+    @staticmethod
+    def identity_from_manifest(manifest):
+        metadata = {
+            "cache_key", "artifact_sha256", "bundle_file_digests", "canonical_fx_digest",
+            "fusion_matches", "fx", "finalize_lowering", "expected_load_units",
+            "builder_job_id", "completion_status", "schema_version",
+        }
+        return {k: v for k, v in manifest.items() if k not in metadata}
+
     def __init__(self, root=None, capacity=2):
         self.temp = tempfile.TemporaryDirectory(prefix="vahs-shadow-", dir=root)
         self.root = Path(self.temp.name).resolve()
@@ -65,6 +74,7 @@ class ArtifactStore:
             completion_status="complete",
             schema_version=1,
         )
+        require(self.identity_from_manifest(manifest) == identity)
         if key in self.registry:
             self.discard(key)
         with tempfile.TemporaryDirectory(dir=self.root) as stage:
@@ -122,7 +132,7 @@ class ArtifactStore:
             m["artifact_sha256"] == sha
             and m["bundle_file_digests"] == {"unit.aot": sha}
             and m["cache_key"] == key == digest([identity, sha, m["fx"]])
-            and all(canonical(m[k]) == canonical(v) for k, v in identity.items())
+            and canonical(self.identity_from_manifest(m)) == canonical(identity)
             and m["completion_status"] == "complete"
             and m["canonical_fx_digest"] == digest(m["fx"]["regions"])
             and m["fusion_matches"] == m["fx"]["matches"]

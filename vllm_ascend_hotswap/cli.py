@@ -10,7 +10,7 @@ Integrates vllm-ascend-hotswap upgrades while retaining full RedRSI-Serve compat
 """
 
 from vllm_ascend_hotswap.adapters.control import Admission, AdmissionMiddleware, transaction, collective
-from vllm_ascend_hotswap.core import RecoveryRequired, ConsistencyError, strict_rpc_ok
+from vllm_ascend_hotswap.core import RecoveryRequired, ConsistencyError, FencedError, strict_rpc_ok
 import asyncio
 import hmac
 import json
@@ -193,7 +193,7 @@ def attach_control(app: Any, *, native=False) -> Any:
                     server_untouched=e.server_untouched,
                     needs_cold_restart=e.needs_cold_restart,
                 )
-            except (RecoveryRequired, TimeoutError, ConnectionError, asyncio.CancelledError):
+            except (RecoveryRequired, FencedError, TimeoutError, ConnectionError, asyncio.CancelledError):
                 gate.failed = True
                 raise
             finally:

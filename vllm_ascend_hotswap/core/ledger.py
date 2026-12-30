@@ -228,20 +228,30 @@ class TxLedger:
         if deleted.rowcount != 1:
             raise FencedError("pending ownership lost")
 
-    def finish(self, tx, phase, detail, **trial):
+    def finish(self, tx, phase, detail, *, keep_pending=False, **trial):
+        """Persist the decision before resume, withholding any replayable receipt until ACK."""
         with self.atomic(tx):
+            self._event(tx, phase, detail)
+            if keep_pending:
+                self.db.execute("UPDATE pending SET kind='resume_pending' WHERE tx=?", (tx,))
+                if trial:
+                    self._put_trial(tx, **(trial | {"state": "RECOVERY_REQUIRED", "receipt": None}))
+            else:
+                if trial:
+                    self._put_trial(tx, **trial)
+                self._clear(tx)
+        if not keep_pending:
+            self._owned_tx = None
+
+    def clear_pending(self, tx, **trial):
+        """Publish the receipt and remove the fence in one term-checked transaction."""
+        with self.atomic(tx):
+            if self.db.execute("SELECT kind FROM pending WHERE tx=?", (tx,)).fetchone() != ("resume_pending",):
+                raise FencedError("not awaiting resume")
             if trial:
                 self._put_trial(tx, **trial)
-            self._event(tx, phase, detail)
             self._clear(tx)
         self._owned_tx = None
-
-    def fence_failed_resume(self, tx, kind, target):
-        """A lost resume ACK requires restart even after a durable terminal decision."""
-        with self.atomic():
-            self.db.execute("INSERT INTO pending VALUES(1,?,?,?,?)", (tx, kind, target, time()))
-            if self.record(tx):
-                self._put_trial(tx, state="RECOVERY_REQUIRED", receipt=None)
 
     def confirm_restart(self, tx, inspection_tx, rows, version, epoch, witness):
         with self.atomic(tx, restart=True):

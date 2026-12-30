@@ -603,9 +603,18 @@ class ShadowFinalization(unittest.TestCase):
         self.compiled.finalize_loading.side_effect = None
         self.reject()
 
-    def test_fake_mode_overrides_packaged_flag(self):
+    def test_sealed_package_policy_ignores_private_fake_mode(self):
         self.manifest["finalize_lowering"] = False
+        self.manifest["fx"]["finalize_lowering"] = False
         self.compiled.finalize_loading.side_effect = None
+        result = self.load()
+        self.addCleanup(self.hook.restore)
+        self.assertEqual(result["shadow_finalize_calls"], 0)
+        self.assertEqual(self.hook.assert_no_aot_bypass(), 1)
+
+    def test_conflicting_sealed_policy_rejected(self):
+        self.manifest["finalize_lowering"] = False
+        self.manifest["fx"]["finalize_lowering"] = True
         self.reject()
 
     def test_mismatched_serialized_region_set_rejected_before_load(self):
@@ -1072,6 +1081,19 @@ class Artifacts(unittest.TestCase):
         self.assertTrue(m["finalize_lowering"])
         self.assertEqual(unit, b"unit")
         self.assertEqual(m["artifact_sha256"], hashlib.sha256(unit).hexdigest())
+
+    def test_shadow_evidence_reconstructs_exact_sealed_identity(self):
+        from tools.v2_950dt_verify.probes import probe
+
+        manifest = json.loads((self.path / "manifest.json").read_text())
+        identity = self.store.identity_from_manifest(manifest)
+        self.assertEqual(identity, self.identity)
+        self.assertEqual(self.store.open(self.key, identity), (manifest, b"unit"))
+        jobs = NS(store=self.store, status=lambda: {"bundles": [self.key]})
+        worker = NS(rank=0, model_runner=Mock(), _hybridrsi=NS(jobs=jobs))
+        with patch.dict(sys.modules, {"torch": NS()}):
+            evidence = probe(worker, "shadow_evidence")
+        self.assertEqual(len(evidence[0]["rejected"]), 6)
 
     def test_publish_requires_complete_serialized_regions(self):
         with self.assertRaises(CompiledOpBypassError):

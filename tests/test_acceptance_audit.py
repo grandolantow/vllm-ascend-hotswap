@@ -2,6 +2,8 @@
 
 from dataclasses import replace
 import sqlite3
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -11,7 +13,7 @@ from vllm_ascend_hotswap.adapters import compiler, numeric, shadow_worker
 from vllm_ascend_hotswap.adapters.serial import VllmAscendHotSwapAdapter
 from vllm_ascend_hotswap.core import HotSwapTransactionController, ConsistencyError, RecoveryRequired
 from vllm_ascend_hotswap.core.recovery import RestorationMode, verify_restoration
-from vllm_ascend_hotswap.core.types import Verdict, to_wire
+from vllm_ascend_hotswap.core.types import FencedError, Verdict, to_wire
 
 if __package__:
     from . import test_v2 as fixtures
@@ -70,7 +72,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.f.tx.pending)
         self.assertNotIn("resume", self.f.link.ops)
 
-    def serial(self, drift=None):
+    def serial(self, drift=None, *, path=":memory:"):
         adapter = VllmAscendHotSwapAdapter(None, {0}, generate=lambda req: "ok")
         adapter.probe = self.f.link.probe
         adapter.workers = self.f.link.workers
@@ -82,9 +84,63 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             return to_wire(rows)
 
         adapter._collect = collect
-        tx = HotSwapTransactionController(adapter)
+        tx = HotSwapTransactionController(adapter, path)
         self.addCleanup(tx.close)
         return tx, adapter
+
+    async def test_resume_keeps_durable_pending_until_ack(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "tx.db"
+        tx, adapter = self.serial(path=path)
+        resume = adapter.resume
+        reader = sqlite3.connect(path)
+        self.addCleanup(reader.close)
+        seen = []
+
+        async def check(env):
+            await resume(env)
+            seen.append(reader.execute("SELECT tx,kind FROM pending").fetchone())
+            with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+                adapter.infer({})
+
+        with patch.object(adapter, "resume", check):
+            trial = (await tx.stage(self.f.intent))["tx_id"]
+            await tx.commit(trial, evidence_ref="ok")
+        self.assertEqual(seen, [(trial, "resume_pending")])
+        self.assertIsNone(reader.execute("SELECT tx FROM pending").fetchone())
+        self.assertEqual(adapter.infer({}), "ok")
+
+    async def test_term_change_during_resume_fences_infer(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "tx.db"
+        tx, adapter = self.serial(path=path)
+        resume = adapter.resume
+        replacement = sqlite3.connect(path)
+        self.addCleanup(replacement.close)
+
+        async def takeover(env):
+            await resume(env)
+            with replacement:
+                replacement.execute("UPDATE meta SET value=value+1 WHERE key='controller_term'")
+
+        with patch.object(adapter, "resume", takeover), self.assertRaises(FencedError):
+            await tx.apply(self.f.intent)
+        self.assertTrue(tx.pending)
+        self.assertEqual(replacement.execute("SELECT kind FROM pending").fetchone(), ("resume_pending",))
+        with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+            adapter.infer({})
+
+    async def test_clear_failure_does_not_publish_trial_receipt_or_open_infer(self):
+        tx, adapter = self.serial()
+        trial = (await tx.stage(self.f.intent))["tx_id"]
+        with (
+            patch.object(tx.ledger, "clear_pending", side_effect=sqlite3.OperationalError("disk full")),
+            self.assertRaisesRegex(RecoveryRequired, "disk full"),
+        ):
+            await tx.abort(trial)
+        self.assertEqual(tx.pending, (trial,))
+        self.assertEqual(tx.ledger.record(trial)["state"], "RECOVERY_REQUIRED")
+        self.assertIsNone(tx.ledger.record(trial)["receipt"])
+        with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+            adapter.infer({})
 
     async def test_trial_open_receipt_drift_fences_infer(self):
         tx, adapter = self.serial("trial_open")
@@ -203,7 +259,7 @@ class Validation(unittest.TestCase):
         self.assertNotEqual(key(), key((object(), 8)))
 
     def test_rotary_needs_two_distinct_norms_per_consumer(self):
-        def analyze(groups, *, same_branch=False, separate_splits=False):
+        def analyze(groups, *, second_branch=1, separate_splits=False):
             nodes = []
             for count in groups:
                 consumer = NS(target="rotary", args=(), users=[])
@@ -211,7 +267,7 @@ class Validation(unittest.TestCase):
                     if index == 0 or separate_splits:
                         split = NS(target="split", args=(), users=[])
                         nodes.append(split)
-                    branch = NS(target="getitem", args=(split, 0 if same_branch else index), users=[])
+                    branch = NS(target="getitem", args=(split, second_branch if index == 1 else index), users=[])
                     nodes.append(branch)
                     norm = NS(target="npu_rms_norm", args=(branch,), users=[])
                     item = NS(target="getitem", args=(norm, 0), users=[consumer])
@@ -225,7 +281,11 @@ class Validation(unittest.TestCase):
 
         valid = analyze([2])
         compiler.validate_w8a8_fusions(valid)
-        for bad in (analyze([2], same_branch=True), analyze([2], separate_splits=True)):
+        for bad in (
+            analyze([2], second_branch=0),
+            analyze([2], second_branch=2),
+            analyze([2], separate_splits=True),
+        ):
             with self.assertRaises(ConsistencyError):
                 compiler.validate_w8a8_fusions(bad)
         for groups in ([1], [1, 1], [3], [2, 1]):
@@ -233,6 +293,16 @@ class Validation(unittest.TestCase):
                 compiler.validate_w8a8_fusions(analyze(groups))
         with self.assertRaisesRegex(ConsistencyError, "baseline"):
             compiler.validate_w8a8_fusions(valid, analyze([2, 2]))
+
+    def test_w8a8_respects_negation_boundaries_and_explicit_precision(self):
+        for path in ("not_w8a8", "/models/no_w8a8/model", "not-W8A8", "mW8A8", "W8A8x"):
+            self.assertFalse(compiler.is_w8a8(NS(), path))
+        for precision in ("fp8", "deepseek_v4_fp8", "W4A16", "BF16", "fp16", "no_w8a8"):
+            cfg = NS(model_config=NS(quantization=precision, model="Qwen-W8A8"))
+            self.assertFalse(compiler.is_w8a8(cfg, "Qwen-W8A8"))
+        self.assertFalse(compiler.is_w8a8(NS(quant_config={"precision": "FP8"}), "Qwen-W8A8"))
+        mixed = {"proj.weight": "W8A8_STATIC", "norm.weight": "BF16"}
+        self.assertTrue(compiler.is_w8a8(NS(quant_config={"quant_description": mixed})))
 
     def test_w8a8_uses_quantizer_metadata(self):
         for provider in ("ascend", "modelslim"):

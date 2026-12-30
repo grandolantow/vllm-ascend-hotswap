@@ -642,12 +642,11 @@ class HotSwapTransactionController(TrialLifecycle):
             await self._commit_verified(ctx, report, marked=marked)
             ctx.timings["commit_ms"] = (monotonic_ns() - start) / 1e6
         staged = ctx.target if not report else None
-        self.ledger.finish(
-            ctx.tx,
+        await self._finish_and_resume(
+            ctx,
             "committed" if report else "prewarmed",
             dict(verdict=verdict.value, version=self.head, staged_version=staged),
         )
-        await self._resume_finished(ctx)
         self._reclaim_database()
         end = monotonic_ns()
         timings = PhaseTimings(
@@ -665,12 +664,11 @@ class HotSwapTransactionController(TrialLifecycle):
             capture_profile_ms=tuple(r.capture_profile_ms for r in material),
         )
 
-    async def _resume_finished(self, ctx):
-        try:
-            await self._call(ctx, self.adapter.resume)
-        except BaseException:
-            self.ledger.fence_failed_resume(ctx.tx, ctx.kind, ctx.target)
-            raise
+    async def _finish_and_resume(self, ctx, phase, detail, **trial):
+        self.ledger.finish(ctx.tx, phase, detail, keep_pending=True, **trial)
+        await self._call(ctx, self.adapter.resume)
+        self.ledger.clear_pending(ctx.tx, **trial)
+        self._release_admission()
 
     async def _discard_shadow(self, ctx):
         await asyncio.wait_for(self.adapter.discard_shadow(ctx.tx), self.timeout)
@@ -702,9 +700,10 @@ class HotSwapTransactionController(TrialLifecycle):
                 if ctx.shadow:
                     await self._discard_shadow(ctx)
                 trial = dict(state="REJECTED", decision="abort") if ctx.kind == "stage" else {}
-                self.ledger.finish(ctx.tx, "aborted_before_staging", str(exc), **trial)
                 if ctx.shadow or ctx.pause is not None:
-                    await self._resume_finished(ctx)
+                    await self._finish_and_resume(ctx, "aborted_before_staging", str(exc), **trial)
+                else:
+                    self.ledger.finish(ctx.tx, "aborted_before_staging", str(exc), **trial)
             else:
                 if ctx.shadow:
                     try:
@@ -725,8 +724,7 @@ class HotSwapTransactionController(TrialLifecycle):
                 trial = (
                     dict(state="RESTORED", decision="abort", restored=rst) if ctx.kind == "stage" else {}
                 )
-                self.ledger.finish(ctx.tx, "aborted", rst, **trial)
-                await self._resume_finished(ctx)
+                await self._finish_and_resume(ctx, "aborted", rst, **trial)
             self._reclaim_database()
         except BaseException as failure:
             self.ledger.event(ctx.tx, "recovery_required", str(failure))
@@ -833,6 +831,7 @@ class HotSwapTransactionController(TrialLifecycle):
                 self.ledger.event(ctx.tx, "restart_resume_failed", str(exc))
                 raise RecoveryRequired("restart resume failed") from exc
             self.ledger.confirm_restart(pending[0], ctx.tx, rows, recovery_version, epoch, w)
+            self._release_admission()
             self._reclaim_database()
             return w
 

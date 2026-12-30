@@ -423,7 +423,7 @@ def probe(worker, op, value=None):
         result=[]
         for key in jobs.status()["bundles"]:
             manifest=json.loads((jobs.store.root/key/"manifest.json").read_text())
-            ident={k:v for k,v in manifest.items() if k not in ("cache_key","artifact_sha256","bundle_file_digests","canonical_fx_digest","fusion_matches","fx","expected_load_units","builder_job_id","completion_status","schema_version")}
+            ident = jobs.store.identity_from_manifest(manifest)
             verified,_=jobs.store.open(key,ident)
             rejected=[]
             for k in ("code_sha256","config_sha256","epoch","base_version","rank_compatibility_key","clean_flag"):
