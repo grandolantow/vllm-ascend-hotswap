@@ -571,7 +571,7 @@ async def cases(s, card, descriptors):
                 row["name"] + ".json",
                 dict(apply=a, block=tag, delta=delta, rollback=await s.switch(restore=expected)),
             )
-            require(delta == 0 if scaled else 0 <= delta <= 1e-3, "native parity")
+            require(delta == 0, "native parity")
         triton = suites.patterns(s.rpc("norm_target")[0]["name"])["triton"]
         atomic("triton.json", await suites.pair(s, intent(modules=triton)))
         await compound(s, suites.equivalent(), descriptors)

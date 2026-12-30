@@ -33,7 +33,8 @@ def real_symbolic_cycle():
 
     prior = ShapeEnv()
     prior.guards.append("boot")
-    resources = compiler.CompileResources([], torch._dynamo, Counter())
+    owners = Counter()
+    resources = compiler.CompileResources([], torch._dynamo, owners)
     env = ShapeEnv()
     mode = FakeTensorMode(shape_env=env)
     size = env.create_unbacked_symint()
@@ -45,7 +46,14 @@ def real_symbolic_cycle():
     env.fake_tensor_cache["key"] = fake
     mode.dispatch_cache = {"key": fake}
     envref, fakeref = weakref.ref(env), weakref.ref(fake)
+    foreign = torch.fx.Graph().placeholder("outside")
+    foreign.meta["external"] = True
+    gm = NS(graph=node.graph)
+    resources.track_graph(gm)
     resources.finish([])
+    shared = compiler.CompileResources([], torch._dynamo, owners)
+    shared.track_graph(gm)
+    shared.finish([])
     assert not resources._prior_cycle_ids
     bank = Bank("resident")
     resources.attach(bank)
@@ -56,11 +64,15 @@ def real_symbolic_cycle():
     later.guards.append("other bank")
     bank.release_hooks.pop()()
     assert not resources._cycle_refs
-    assert not env.tracked_fakes and not env.fake_tensor_cache and not node.meta
-    assert mode.shape_env is None and size.node.shape_env is None
-    assert mode.fake_tensor_converter is None and not mode.dispatch_cache
+    assert env.tracked_fakes and mode.dispatch_cache
+    shared()
+    assert not owners
+    assert not env.tracked_fakes and not env.fake_tensor_cache and not mode.dispatch_cache
+    assert mode.shape_env is env and size.node.shape_env is env
+    assert node.meta["val"] is fake and foreign.meta == {"external": True}
+    assert mode.fake_tensor_converter is not None
     assert prior.guards == ["boot"] and later.guards == ["other bank"]
-    del env, mode, size, fake, node
+    del env, mode, size, fake, node, gm
     gc.collect()
     assert envref() is None and fakeref() is None
 

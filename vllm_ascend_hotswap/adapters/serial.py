@@ -127,7 +127,7 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
         self.utility(self.route, "inject_once", op, rank)
 
     def rpc(self, envelope, op, *args, **kwargs):
-        if op == "pause":
+        if op in ("pause", "trial_open", "trial_start", "trial_stop"):
             with self.admission:
                 self.paused = True
         if op == "active":
@@ -142,10 +142,12 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
         if op in ("pause", "resume"):
             self._acks(rows)
             self.paused = op == "pause"
-        if op in ("trial_open", "trial_start", "trial_stop"):
-            self.paused = False
         self.last[op] = rows
         return rows
+
+    def release_trial_admission(self):
+        with self.admission:
+            self.paused = False
 
     async def discard_shadow(self, tx_id):
         self.utility(self.route, "discard_shadow", tx_id)

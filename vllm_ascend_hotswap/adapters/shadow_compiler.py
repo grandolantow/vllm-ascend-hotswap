@@ -21,7 +21,7 @@ from ..core.types import digest, canonical, ConsistencyError, parse_intent, to_w
 from .artifact_store import ArtifactStore
 from .compiler_bank import configuration
 from .attach import assigned_devices
-from .compiler import validate_w8a8_fusions
+from .compiler import is_w8a8, validate_w8a8_fusions
 
 
 def check(condition, reason):
@@ -168,7 +168,7 @@ def preflight(worker, intent, *, alias_inventory=None):
         in (None, frozenset(range(worker.logical.dp_size * worker.logical.tp_size))),
         "wrong participants",
     )
-    w8 = "w8a8" in worker.logical.model_ref.lower()
+    w8 = is_w8a8(worker.cfg, worker.logical.model_ref)
     for key, source in intent.slots.items():
         check(
             key in {"policy", *(f"attention@{n}" for n in worker.caps.captured_buckets)}, "unknown slot"
@@ -399,7 +399,7 @@ def specification(worker, intent, term, epoch):
         parameters=shapes,
         config=config,
         intent=wire,
-        w8a8="w8a8" in base.model_ref.lower(),
+        w8a8=is_w8a8(worker.cfg, base.model_ref),
         aot=plan.requires_compiler_invalidation,
         clean_pair=plan.recapture_clean_graph,
     )

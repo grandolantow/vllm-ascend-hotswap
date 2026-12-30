@@ -731,6 +731,7 @@ class LiveFixes(Temporary):
             add_rmsnorm_quant_boundaries=1,
             fusible_qknorm_rope_edges=128,
             qknorm_rope_norms=128,
+            qknorm_rope_pairs=64,
         )
         metrics.w8_fusions(counts)
         for extra in (

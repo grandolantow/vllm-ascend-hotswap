@@ -338,7 +338,11 @@ class Candidates(unittest.TestCase):
 
             x = add("getitem", add("aten.split_with_sizes.default"), 0)
             x = add(producer, add("view", x))
-            add("rotary", add("getitem", add("npu_rms_norm", x), 0))
+            rotary = add("rotary", add("getitem", add("npu_rms_norm", x), 0))
+            k = add("getitem", add("aten.split_with_sizes.default"), 1)
+            key = add("getitem", add("npu_rms_norm", k), 0)
+            key.users.append(rotary)
+            rotary.args += (key,)
             y = add("getitem", add("npu_add_rms_norm_bias"), 0)
             add("quantize", add(consumer, y))
             return _analyze_fx_graph(NS(graph=NS(nodes=nodes)))[1]

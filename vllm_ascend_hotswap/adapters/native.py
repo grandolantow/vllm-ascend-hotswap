@@ -184,6 +184,7 @@ class NativeArtifactVerifier:
         self.max_loaded_artifacts = max_loaded_artifacts
         self.max_artifact_bytes = max_artifact_bytes
         self.pinned = {}
+        self._quarantined = {}
         self.ops = {}
         self.buffers = {}
 
@@ -242,7 +243,10 @@ class NativeArtifactVerifier:
             )
             require(ref.abi_tag == (self.expected_abi_tag or compute_runtime_abi_tag()), "runtime ABI")
             meta = VerifiedArtifactMeta(ref, identity(st), inspect_elf(data, ref.abi_tag))
-            if ref.sha256 not in self.pinned and len(self.pinned) >= self.max_loaded_artifacts:
+            if ref.sha256 in self._quarantined:
+                raise ConsistencyError("native image failed post-load verification", needs_cold_restart=True)
+            used = len(self.pinned) + len(self._quarantined)
+            if ref.sha256 not in self.pinned and used >= self.max_loaded_artifacts:
                 raise ConsistencyError(
                     "NATIVE_DSO_BUDGET_EXCEEDED", needs_cold_restart=True, server_untouched=True
                 )
@@ -279,6 +283,9 @@ class NativeArtifactVerifier:
                     # create_module can already run dlopen and PyInit.
                     check_path()
                 mod = importlib.util.module_from_spec(spec)
+                # create_module already executed dlopen. Never retry a partially
+                # initialized image or free its budget slot on a later failure.
+                self._quarantined[ref.sha256] = mod
                 if not proc_fd:
                     check_path()
                 spec.loader.exec_module(mod)
@@ -290,6 +297,7 @@ class NativeArtifactVerifier:
             "loaded ABI mismatch",
         )
         self.pinned[ref.sha256] = mod
+        self._quarantined.pop(ref.sha256, None)
         return mod
 
     def callable(self, meta, compiled):

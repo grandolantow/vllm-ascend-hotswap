@@ -343,10 +343,8 @@ class Trials(unittest.IsolatedAsyncioTestCase):
         del self.counter.num_aot_artifacts_loaded
         nested = Mock(return_value=unit)
         f.torch._inductor = NS(aoti_load_package=nested)
-        loader = Mock(side_effect=lambda *a, **kw: f.torch._inductor.aoti_load_package())
-        unit._artifacts.compiled_fn.finalize_loading.side_effect = lambda cfg: (
-            f.torch._inductor.aoti_load_package()
-        )
+        loader = Mock(return_value=unit)
+        unit._artifacts.compiled_fn._fake_mode = None
         f.torch.compiler = NS(load_compiled_function=loader)
         f.w.caps = replace(f.w.caps, supports_online_shadow_prepare=True)
         f.stack.enter_context(
@@ -384,7 +382,7 @@ class Trials(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(witness["backend_compilations_delta"], 0)
         loader.assert_called_once()
         unit.disable_guard_check.assert_called_once_with()
-        self.assertEqual(nested.call_count, 2)
+        nested.assert_not_called()
         self.assertIsNone(self.worker.hook.authorized)
         self.assertIsNone(self.worker.hook._loader_guard)
         f.torch._dynamo.utils.counters["stats"] = {"unique_graphs": 4}
@@ -529,10 +527,15 @@ class ShadowFinalization(unittest.TestCase):
     def setUp(self):
         fixture = wave1.Transactions()
         fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        self.addCleanup(fixture.f.stack.close)
+        self.addCleanup(fixture.tx.close)
         fixture.compiled()
         self.hook = fixture.worker.hook
-        self.addCleanup(lambda: self.hook.build_cache.owner.cleanup())
+        def cleanup_cache():
+            if self.hook.build_cache is not None:
+                self.hook.build_cache.owner.cleanup()
+
+        self.addCleanup(cleanup_cache)
         self.wrapper = fixture.wrapper
         self.wrapper.forward = lambda: None
         self.wrapper.vllm_config = fixture.f.cfg
@@ -571,9 +574,12 @@ class ShadowFinalization(unittest.TestCase):
         self.sealed = self.manifest, payload
         self.unit = Mock()
         self.compiled = self.unit._artifacts.compiled_fn
+        self.compiled._fake_mode = object()
         self.compiled.graph_module = self.graph
         self.compiled.finalize_loading.side_effect = self.finalize
-        fixture.f.torch.compiler = NS(load_compiled_function=Mock(return_value=self.unit))
+        self.torch = fixture.f.torch
+        self.torch.compiler = NS(load_compiled_function=Mock(return_value=self.unit))
+        self.torch._inductor = NS(aoti_load_package=Mock())
         self.runner._dummy_run.side_effect = lambda n: self.wrapper.aot_compiled_fn(self.wrapper)
 
     def finalize(self, config):
@@ -588,6 +594,38 @@ class ShadowFinalization(unittest.TestCase):
         self.assertIsNone(self.hook._loading_thread)
         self.assertFalse(hasattr(self.hook.observe._finalizing, "verify"))
 
+    def test_lowering_required_even_if_finalizer_silently_returns(self):
+        self.compiled.finalize_loading.side_effect = None
+        self.reject()
+        self.assertEqual(self.hook.observe.shadow_finalize_calls, 0)
+
+    def test_package_guard_without_primary_loader(self):
+        del self.torch.compiler.load_compiled_function
+        package = self.torch._inductor.aoti_load_package
+        with HookStack() as stack:
+            self.hook.guard_loaders(stack)
+            with self.assertRaisesRegex(CompiledOpBypassError, "AOT_TIER2_STALE_RELOAD"):
+                self.torch._inductor.aoti_load_package()
+            self.assertEqual(self.hook._loader_guard, [1])
+        package.assert_not_called()
+        self.assertIs(self.torch._inductor.aoti_load_package, package)
+
+    def test_nested_shadow_load_denied(self):
+        def nested(cfg):
+            self.torch.compiler.load_compiled_function(None)
+        self.compiled.finalize_loading.side_effect = nested
+        self.reject()
+        self.torch.compiler.load_compiled_function.assert_called_once()
+
+    def test_nested_package_load_denied_even_when_error_is_swallowed(self):
+        def nested(cfg):
+            with self.assertRaises(CompiledOpBypassError):
+                self.torch._inductor.aoti_load_package()
+            self.finalize(cfg)
+        self.compiled.finalize_loading.side_effect = nested
+        self.reject()
+        self.torch._inductor.aoti_load_package.assert_not_called()
+
     def test_verified_lowering_preserves_sealed_evidence(self):
         result = self.load()
         self.addCleanup(self.hook.restore)
@@ -596,6 +634,8 @@ class ShadowFinalization(unittest.TestCase):
         self.assertEqual(self.hook.assert_no_aot_bypass(), 1)
         self.assertEqual(result["verified_shadow_aot_loaded_delta"], 1)
         self.assertEqual(self.hook.observe.live_calls, 0)
+        self.assertEqual(self.hook.observe.shadow_finalize_calls, 1)
+        self.assertEqual(result["shadow_finalize_calls"], 1)
         self.assertEqual(self.hook.observe.regions, self.manifest["fx"]["regions"])
         ok, witness = self.hook.verify_recompiled({"0": region("fx_ir", "0", "a" * 64)})
         self.assertTrue(ok)

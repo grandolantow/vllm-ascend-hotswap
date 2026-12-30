@@ -77,7 +77,8 @@ def verify_restoration(before, report, mode, *, probes=(), numeric=False, saved=
                 mismatch("probe", f"restart probe mismatch {result.probe_id}", probe_id=result.probe_id)
     else:
         fields += ("bank_states", "graph_map")
-    if mode == RestorationMode.TRIAL_ABORT:
+    abort = mode in (RestorationMode.ABORT, RestorationMode.TRIAL_ABORT)
+    if abort:
         fields += ("descriptor_graphs", "compiler_witness")
         if report.restore_accuracy_passed is not True:
             mismatch("restore_accuracy_passed", "restore_accuracy_passed=False")
@@ -87,7 +88,6 @@ def verify_restoration(before, report, mode, *, probes=(), numeric=False, saved=
             mismatch("production_compatible", "incompatible restore report")
         if not recovery_coverage(probes, report.probes, numeric=numeric):
             mismatch("recovery_coverage", "restore coverage")
-    elif mode == RestorationMode.ABORT:
         if not report.probes:
             mismatch("probes", "missing restore probes")
         for p in report.probes:
@@ -97,10 +97,8 @@ def verify_restoration(before, report, mode, *, probes=(), numeric=False, saved=
                     f"probe {p.probe_id} actual={p.output_digest} expected={p.expected_digest}",
                     probe_id=p.probe_id,
                 )
-        if not report.restore_accuracy_passed:
-            mismatch("restore_accuracy_passed", "restore_accuracy_passed=False")
     for r in report.ranks:
-        if mode == RestorationMode.TRIAL_ABORT and r.stream_state_unknown:
+        if abort and r.stream_state_unknown:
             mismatch("stream_state_unknown", f"rank {r.rank} unknown stream state", rank=r.rank)
         for field in fields:
             actual, expected = getattr(r, field), getattr(old[r.rank], field)

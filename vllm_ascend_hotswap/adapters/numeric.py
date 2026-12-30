@@ -16,8 +16,15 @@ def ranked(outputs):
             ranks = [getattr(v, "rank", None) for _, v in entries]
             if (
                 len(entries) not in (20, 21)
-                or any(type(r) is not int for r in ranks)
-                or any(type(getattr(v, "logprob", None)) not in (float, int) for _, v in entries)
+                or any(type(r) is not int or r < 1 for r in ranks)
+                or any(type(token) is not int or token < 0 for token, _ in entries)
+                or len({token for token, _ in entries}) != len(entries)
+                or any(
+                    type(getattr(v, "logprob", None)) not in (float, int)
+                    or v.logprob > 0
+                    or (type(v.logprob) is float and not math.isfinite(v.logprob))
+                    for _, v in entries
+                )
             ):
                 raise ConsistencyError(f"missing or duplicate Top-20 ranks: {ranks}")
             # vLLM inserts the sampled token first, even when outside topk.

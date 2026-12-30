@@ -118,6 +118,9 @@ class Attention:
         return NS(shape=(1, 32))
 
 
+RESTORE_PROBES = ({"id": "p", "expected": [[1]]},)
+
+
 class Adapter(SerialAdapter):
     fuse_witness = True
 
@@ -138,7 +141,7 @@ class Adapter(SerialAdapter):
         tokens = ((2 if self.fail_clean and stage == "active" and self.workers[0].clean else 1,),)
         rows = [ProbeOutcome("p", 1, tokens, digest(tokens), digest(tokens), True, 0)]
         plan = self.workers[0].plan
-        if plan and plan.recapture_decode_graph:
+        if stage == "restored" or (plan and plan.recapture_decode_graph):
             # Fixed simulated cold reference for the numeric protocol.
             ids = ((1,) * 16,) * 16
             top = ((tuple((k, -float(k)) for k in range(1, 21)),) * 16,) * 16
@@ -538,9 +541,9 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             patch.dict(sys.modules, {mod.__name__: mod}),
             self.assertRaisesRegex(RecoveryRequired, "missing restore probes"),
         ):
-            await self.tx.apply(intent, restore_probes=("base",))
+            await self.tx.apply(intent, restore_probes=RESTORE_PROBES)
         self.assertEqual(mod.stash, ["dirty"])
-        self.link.probe.assert_called_once_with("restored", ("base",))
+        self.link.probe.assert_called_once_with("restored", RESTORE_PROBES)
         self.assertTrue(self.tx.pending)
         self.assertNotIn("resume", self.link.ops)
 
@@ -561,11 +564,11 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             patch.dict(sys.modules, {mod.__name__: mod}),
             self.assertRaisesRegex(ConsistencyError, "missing") as error,
         ):
-            await self.tx.apply(intent, restore_probes=("base",))
+            await self.tx.apply(intent, restore_probes=RESTORE_PROBES)
         self.assertIn("seal_shadow", self.link.ops)
         self.assertFalse(error.exception.server_untouched)
         self.assertEqual(mod.stash, [1])
-        self.link.probe.assert_called_once_with("restored", ("base",))
+        self.link.probe.assert_called_once_with("restored", RESTORE_PROBES)
         self.assertFalse(self.tx.pending)
 
     async def test_rollback_parent_slot_mutation_before_inverse_rejection(self):
@@ -597,11 +600,11 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             held = [mod.sample]  # Force the real inverse scan to reject the live function.
             self.link.probe = Mock(wraps=sample)
             with self.assertRaisesRegex(ConsistencyError, "ESCAPED_REFERENCE") as error:
-                await self.tx.rollback(restore_probes=("child",))
+                await self.tx.rollback(restore_probes=RESTORE_PROBES)
             self.assertEqual(mod.builds, [1])
             self.assertIs(held[0], mod.sample)
             self.assertIs(error.exception.server_untouched, False)
-            self.link.probe.assert_called_once_with("restored", ("child",))
+            self.link.probe.assert_called_once_with("restored", RESTORE_PROBES)
             self.assertEqual(self.tx.head, child.version)
             self.assertFalse(self.tx.pending)
 
@@ -644,11 +647,11 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             ),
             self.assertRaisesRegex(ConsistencyError, "rank 1 pre-exec") as error,
         ):
-            await tx.apply(intent, restore_probes=("base",))
+            await tx.apply(intent, restore_probes=RESTORE_PROBES)
         self.assertIn("seal_shadow", link.ops)
         self.assertEqual(mod.stash, [1])
         self.assertIs(error.exception.server_untouched, False)
-        link.probe.assert_called_once_with("restored", ("base",))
+        link.probe.assert_called_once_with("restored", RESTORE_PROBES)
         self.assertFalse(tx.pending)
 
     async def test_second_module_rejection_cannot_hide_first_exec(self):
@@ -666,10 +669,10 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             patch.dict(sys.modules, {m.__name__: m for m in (first, second)}),
             self.assertRaisesRegex(ConsistencyError, "imperative") as error,
         ):
-            await self.tx.apply(replace(self.intent, slots={}, modules=modules), restore_probes=("base",))
+            await self.tx.apply(replace(self.intent, slots={}, modules=modules), restore_probes=RESTORE_PROBES)
         self.assertEqual(first.stash, [1])
         self.assertFalse(error.exception.server_untouched)
-        self.link.probe.assert_called_once_with("restored", ("base",))
+        self.link.probe.assert_called_once_with("restored", RESTORE_PROBES)
 
     async def test_prepare_escape_runs_restore_canary(self):
         mod = ModuleType("vllm_ascend.test_op")
@@ -684,9 +687,9 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
             patch.dict(sys.modules, {mod.__name__: mod}),
             self.assertRaisesRegex(ConsistencyError, "ESCAPED") as error,
         ):
-            await self.tx.apply(intent, restore_probes=("base",))
+            await self.tx.apply(intent, restore_probes=RESTORE_PROBES)
         self.assertFalse(error.exception.server_untouched)
-        self.link.probe.assert_called_once_with("restored", ("base",))
+        self.link.probe.assert_called_once_with("restored", RESTORE_PROBES)
         self.assertFalse(self.tx.pending)
         self.assertNotIn("materialize", self.link.ops)
 
@@ -694,7 +697,7 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         self.w.fault = "prepare"
         self.link.probe = Mock(side_effect=AssertionError("unexpected canary"))
         with self.assertRaisesRegex(ConsistencyError, "injected prepare"):
-            await self.tx.apply(self.intent, restore_probes=("base",))
+            await self.tx.apply(self.intent, restore_probes=RESTORE_PROBES)
         self.assertIn("restored", self.link.ops)
         self.assertNotIn("materialize", self.link.ops)
         self.link.probe.assert_not_called()
@@ -711,8 +714,8 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         self.w.fault = "prepare"
         self.link.probe = Mock(return_value=[])
         with self.assertRaisesRegex(RecoveryRequired, "missing restore probes"):
-            await self.tx.apply(self.intent, restore_probes=("base",))
-        self.link.probe.assert_called_once_with("restored", ("base",))
+            await self.tx.apply(self.intent, restore_probes=RESTORE_PROBES)
+        self.link.probe.assert_called_once_with("restored", RESTORE_PROBES)
         self.assertTrue(self.tx.pending)
 
     async def test_abort_records_all_restored_rank_diffs_even_if_untouched(self):
@@ -740,22 +743,22 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         self.link.witness = dirty
         self.w.fault = "prepare"
         with self.assertRaisesRegex(RecoveryRequired, "rollback not clean") as exc:
-            await self.tx.apply(self.intent, restore_probes=("base",))
+            await self.tx.apply(self.intent, restore_probes=RESTORE_PROBES)
         self.assertTrue(self.tx.pending)
         for field in ("bank_states", "graph_map", "incarnation", "logical_state", "pending_tx"):
             self.assertIn("rank 0 " + field, str(exc.exception))
         self.assertNotIn("restore_accuracy", str(exc.exception))
 
     async def test_materialize_and_activate_abort_require_restoration_probes(self):
-        self.link.probe = Mock(return_value=[ProbeOutcome("boot", 1, ((1,),), "ok", "ok", True, 0)])
+        self.link.probe = Mock(wraps=self.link.probe)
         self.w.fault = "materialize"
         with self.assertRaisesRegex(ConsistencyError, "injected materialize"):
-            await self.tx.apply(self.intent, restore_probes=("base",))
-        self.link.probe.assert_called_once_with("restored", ("base",))
+            await self.tx.apply(self.intent, restore_probes=RESTORE_PROBES)
+        self.link.probe.assert_called_once_with("restored", RESTORE_PROBES)
         self.link.probe.return_value = [ProbeOutcome("drift", 1, ((1,),), "bad", "good", False, 0)]
         self.w.fault = "activate"
         with self.assertRaisesRegex(RecoveryRequired, "probe drift actual=bad expected=good"):
-            await self.tx.apply(self.intent, restore_probes=("base",))
+            await self.tx.apply(self.intent, restore_probes=RESTORE_PROBES)
         self.assertTrue(self.tx.pending)
         (detail,) = self.tx.db.execute(
             "SELECT detail FROM events WHERE phase='abort_verify_failed'"
@@ -1682,13 +1685,19 @@ class Hardening(unittest.TestCase):
 
         nodes = []
         for norm, consumer in [("add_rms_norm_bias", "quantize"), ("npu_rms_norm", "rotary")]:
-            for _ in range(128):
+            for index in range(128):
                 n = node(norm)
                 view = node("getitem", n, 0)
                 q = node(consumer, view)
                 n.users = [view]
                 view.users = [q]
-                nodes.extend((n, view, q))
+                if consumer == "rotary" and index % 2:
+                    shared = nodes[-1]
+                    shared.args += (view,)
+                    view.users = [shared]
+                    nodes[-1:-1] = [n, view]
+                else:
+                    nodes.extend((n, view, q))
         gm = NS(graph=NS(nodes=nodes))
         before, matches = _analyze_fx_graph(gm)
         self.assertEqual(
@@ -1698,6 +1707,7 @@ class Hardening(unittest.TestCase):
                 "fusible_qknorm_rope_edges": 128,
                 "add_rmsnorm_quant_norms": 128,
                 "qknorm_rope_norms": 128,
+                "qknorm_rope_pairs": 64,
             },
         )
         mul = node("mul", nodes[1])
@@ -2529,7 +2539,12 @@ assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
                 if end == "rotary":
                     for op in ("view", "reshape", shape, "contiguous"):
                         view = add("call_method", op, view)
-                add("call_function", end, view)
+                consumer = add("call_function", end, view)
+                if end == "rotary":
+                    k = add("call_function", "getitem", source.args[0], 1)
+                    key = add("call_function", "getitem", add("call_function", norm, k), 0)
+                    key.users.append(consumer)
+                    consumer.args += (key,)
             return NS(graph=NS(nodes=nodes))
 
         first, matches = _analyze_fx_graph(graph("a", with_witness=True))
@@ -2568,6 +2583,12 @@ assert not {'torch','torch_npu','vllm','fastapi'}.intersection(sys.modules)
         quant = [norm(add, "npu_quantize.default") for _ in range(127)]
         norm(add, "output")
         rotary = [norm(qk, "view", "aten._unsafe_view.default", "npu_rotary_mul") for _ in range(128)]
+        for q, k in zip(rotary[::2], rotary[1::2]):
+            q_view, k_view = q.users[0].users[0], k.users[0].users[0]
+            shared = q_view.users[0]
+            nodes[:] = [node for node in nodes if node is not k_view.users[0]]
+            k_view.users = [shared]
+            shared.args += (k_view,)
         norm(qk, "quantize")
 
         def counts():

@@ -123,6 +123,8 @@ def recovery_coverage(requests, probes, *, numeric):
         return False
     remaining = iter(probes)
     for request in requests:
+        if not isinstance(request, dict):
+            return False
         key = request.get("id", "canary")
         result = next((p for p in remaining if p.probe_id == key), None)
         if result is None:

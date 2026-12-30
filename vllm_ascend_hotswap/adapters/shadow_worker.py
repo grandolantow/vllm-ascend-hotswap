@@ -79,7 +79,20 @@ def _shadow_forward(model, args, kwargs):
     return target.forward
 
 
+def _npu_initialized():
+    npu = getattr(sys.modules.get("torch"), "npu", None)
+    return getattr(npu, "is_initialized", lambda: False)()
+
+
 def compile_unit(spec, device):
+    try:
+        return _compile_unit(spec, device)
+    finally:
+        if not device and _npu_initialized():
+            raise RuntimeError("CPU shadow opened device")
+
+
+def _compile_unit(spec, device):
     import torch
     from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -161,8 +174,6 @@ def compile_unit(spec, device):
         peak_reserved_bytes = torch.npu.max_memory_reserved() if device else 0
         if peak_reserved_bytes > 2048 * 2**20:
             raise RuntimeError("shadow memory budget exceeded")
-        if not device and getattr(getattr(torch, "npu", None), "is_initialized", lambda: False)():
-            raise RuntimeError("CPU shadow opened device")
         return dict(
             peak_reserved_bytes=peak_reserved_bytes,
             binding_digest=binding,
@@ -192,9 +203,9 @@ def needs_context(error):
 
 if __name__ == "__main__":
     os.chdir(sys.argv[2])
+    device = sys.argv[1] == "device"
     try:
         spec = json.loads(Path("spec.json").read_text())
-        device = sys.argv[1] == "device"
         result = compile_unit(spec, device)
         Path("fx.json").write_text(json.dumps(result))
         if spec["clean_pair"]:
@@ -206,6 +217,8 @@ if __name__ == "__main__":
             result = compile_unit(spec, device)
             Path("clean-fx.json").write_text(json.dumps(result))
     except Exception as exc:
+        if not device and _npu_initialized():
+            raise RuntimeError("CPU shadow opened device") from exc
         if needs_context(exc):
             Path("context-required").write_text(str(exc))
             sys.exit(42)

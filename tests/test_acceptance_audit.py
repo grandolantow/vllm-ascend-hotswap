@@ -1,0 +1,222 @@
+"""Independent acceptance audit fault injection, without an accelerator."""
+
+from dataclasses import replace
+import sqlite3
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from tools.v2_950dt_verify import generalized_cases as cases
+from vllm_ascend_hotswap.adapters import compiler, numeric, shadow_worker
+from vllm_ascend_hotswap.adapters.serial import VllmAscendHotSwapAdapter
+from vllm_ascend_hotswap.core import HotSwapTransactionController, ConsistencyError, RecoveryRequired
+from vllm_ascend_hotswap.core.recovery import RestorationMode, verify_restoration
+from vllm_ascend_hotswap.core.types import Verdict, to_wire
+
+if __package__:
+    from . import test_v2 as fixtures
+else:
+    import test_v2 as fixtures
+
+
+class Recovery(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.f = fixtures.Transactions()
+        self.f.setUp()
+        self.addCleanup(self.f.stack.close)
+        self.addCleanup(self.f.tx.close)
+
+    async def test_both_abort_modes_fail_closed(self):
+        await self.f.tx.stage(self.f.intent)
+        trial = self.f.tx.trial
+        report = replace(
+            trial.arm, stage="restored", probes=trial.report.probes, restore_accuracy_passed=True
+        )
+        before = trial.arm.ranks
+        for mode in (RestorationMode.ABORT, RestorationMode.TRIAL_ABORT):
+            self.assertFalse(verify_restoration(before, report, mode, numeric=True))
+            for field, bad in (
+                (
+                    "recovery_coverage",
+                    replace(report, probes=tuple(p for p in report.probes if not p.top20)),
+                ),
+                (
+                    "stream_state_unknown",
+                    replace(report, ranks=(replace(before[0], stream_state_unknown=True),)),
+                ),
+                (
+                    "descriptor_graphs",
+                    replace(report, ranks=(replace(before[0], descriptor_graphs={"bad": 1}),)),
+                ),
+                (
+                    "compiler_witness",
+                    replace(report, ranks=(replace(before[0], compiler_witness=object()),)),
+                ),
+                ("production_compatible", replace(report, production_compatible=False)),
+                ("production_compatible", replace(report, rejection_reasons=("bad",))),
+                ("verdict", replace(report, verdict=Verdict.REJECTED)),
+            ):
+                with self.subTest(mode=mode, field=field):
+                    reasons = verify_restoration(before, bad, mode, numeric=True)
+                    self.assertIn(field, {m.field for m in reasons})
+        await self.f.tx.abort(trial.tx)
+
+    async def test_apply_abort_without_numeric_is_fenced(self):
+        self.f.w.fault = "activate"
+        probe = self.f.link.probe
+        self.f.link.probe = lambda *args: [p for p in probe(*args) if not p.top20]
+        with self.assertRaisesRegex(RecoveryRequired, "restore coverage"):
+            await self.f.tx.apply(self.f.intent)
+        self.assertTrue(self.f.tx.pending)
+        self.assertNotIn("resume", self.f.link.ops)
+
+    def serial(self, drift=None):
+        adapter = VllmAscendHotSwapAdapter(None, {0}, generate=lambda req: "ok")
+        adapter.probe = self.f.link.probe
+        adapter.workers = self.f.link.workers
+
+        def collect(route, op, env, *args, **kwargs):
+            rows = self.f.link.rpc(env, op, *args, **kwargs)
+            if op == drift:
+                rows = [replace(rows[0], pending_tx="unrelated")]
+            return to_wire(rows)
+
+        adapter._collect = collect
+        tx = HotSwapTransactionController(adapter)
+        self.addCleanup(tx.close)
+        return tx, adapter
+
+    async def test_trial_open_receipt_drift_fences_infer(self):
+        tx, adapter = self.serial("trial_open")
+        with self.assertRaisesRegex(RecoveryRequired, "identity drift"):
+            await tx.stage(self.f.intent)
+        with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+            adapter.infer({})
+
+    async def test_trial_sqlite_failure_fences_infer(self):
+        tx, adapter = self.serial()
+
+        def fail(*args):
+            with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+                adapter.infer({})
+            raise sqlite3.OperationalError("disk full")
+
+        with (
+            patch.object(tx.ledger, "open_trial", fail),
+            self.assertRaisesRegex(RecoveryRequired, "disk full"),
+        ):
+            await tx.stage(self.f.intent)
+        self.assertTrue(tx.recovery_required)
+        with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+            adapter.infer({})
+
+    async def test_trial_admission_only_after_verified_transitions(self):
+        tx, adapter = self.serial("trial_stop")
+        tx_id = (await tx.stage(self.f.intent))["tx_id"]
+        self.assertEqual(adapter.infer({}), "ok")
+        await tx.observe_start(tx_id)
+        self.assertEqual(adapter.infer({}), "ok")
+        with self.assertRaisesRegex(RecoveryRequired, "identity drift"):
+            await tx.observe_stop(tx_id)
+        with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+            adapter.infer({})
+
+
+class Validation(unittest.TestCase):
+    def test_dropped_top20_entries_are_validated(self):
+        row = {i: NS(rank=i, logprob=-float(i)) for i in range(1, 21)}
+        for token, lp in ((-1, -22), (False, -21), (21, float("nan")), (21, float("-inf")), (21, 0.1)):
+            with self.assertRaises(ConsistencyError):
+                numeric.ranked([NS(logprobs=[{token: NS(rank=21, logprob=lp), **row}])])
+        for token, lp in ((-3, -20), (20, float("nan")), (20, 1)):
+            tail = dict(row)
+            del tail[20]
+            tail[token] = NS(rank=20, logprob=lp)
+            with self.assertRaises(ConsistencyError):
+                numeric.ranked([NS(logprobs=[{21: NS(rank=1, logprob=-1), **tail}])])
+        duplicate = NS(items=lambda: [(1, NS(rank=21, logprob=-22)), *row.items()])
+        with self.assertRaises(ConsistencyError):
+            numeric.ranked([NS(logprobs=[duplicate])])
+
+    def test_cpu_device_initialization_takes_priority_over_context_retry(self):
+        err = RuntimeError("aclInit 107001 Invalid device ID")
+        self.assertTrue(shadow_worker.needs_context(err))
+        for effect in (None, err):
+            with (
+                patch.object(shadow_worker, "_npu_initialized", return_value=True),
+                patch.object(shadow_worker, "_compile_unit", side_effect=effect),
+                self.assertRaisesRegex(RuntimeError, "CPU shadow opened device") as caught,
+            ):
+                shadow_worker.compile_unit({}, False)
+            self.assertFalse(shadow_worker.needs_context(caught.exception))
+
+    def test_triton_layout_and_symbolic_batch(self):
+        class FakeTensor:
+            dtype = "float16"
+            ndim = 2
+
+            def __init__(self, shape, strides, device="npu:0"):
+                self.shape, self.strides, self.device = shape, strides, device
+
+            def stride(self):
+                return self.strides
+
+        def key(shape=(4, 8), strides=(8, 1), device="npu:0"):
+            return compiler._triton_value(FakeTensor(shape, strides, device))
+
+        self.assertEqual(len({key(), key((8, 8)), key(strides=(1, 4)), key(device="npu:1")}), 4)
+        self.assertEqual(key((object(), 8), (object(), 1)), key((object(), 8), (object(), 1)))
+        self.assertNotEqual(key(), key((object(), 8)))
+
+    def test_rotary_needs_two_distinct_norms_per_consumer(self):
+        def analyze(groups):
+            nodes = []
+            for count in groups:
+                consumer = NS(target="rotary", args=(), users=[])
+                for _ in range(count):
+                    norm = NS(target="npu_rms_norm", args=(), users=[])
+                    item = NS(target="getitem", args=(norm, 0), users=[consumer])
+                    norm.users = [item]
+                    consumer.args += (item,)
+                    nodes.extend((norm, item))
+                nodes.append(consumer)
+            counts = compiler._analyze_fx_graph(NS(graph=NS(nodes=nodes)))[1]
+            counts.update(add_rmsnorm_quant_norms=1, fusible_add_rmsnorm_quant_edges=1)
+            return counts
+
+        valid = analyze([2])
+        compiler.validate_w8a8_fusions(valid)
+        for groups in ([1], [1, 1], [3], [2, 1]):
+            with self.assertRaises(ConsistencyError):
+                compiler.validate_w8a8_fusions(analyze(groups))
+        with self.assertRaisesRegex(ConsistencyError, "baseline"):
+            compiler.validate_w8a8_fusions(valid, analyze([2, 2]))
+
+    def test_w8a8_uses_quantizer_metadata(self):
+        for q in ("ascend", "modelslim", "w8a8"):
+            self.assertTrue(compiler.is_w8a8(NS(model_config=NS(quantization=q))))
+            self.assertTrue(compiler.is_w8a8(NS(quant_config={"quant_method": q})))
+        self.assertFalse(compiler.is_w8a8(NS(model_config=NS(quantization=None)), "Qwen3.8-27B"))
+        self.assertFalse(compiler.is_w8a8(NS(model_config=NS(quantization="deepseek_v4_fp8"))))
+        self.assertTrue(compiler.is_w8a8(NS(), "Qwen-W8A8"))
+
+
+class NativeParity(unittest.IsolatedAsyncioTestCase):
+    async def test_nonzero_native_delta_rejected_for_all_variants(self):
+        session = NS(
+            reference=Mock(return_value={"canaries": [], "logits": []}),
+            base=[],
+            original=[],
+            rpc=Mock(),
+            logits=Mock(),
+            switch=AsyncMock(),
+        )
+        for name in ("v1_exact", "v2_causal_scale", "v3_retiled_exact"):
+            ref = dict(name=name, path="x", sha256="a" * 64, abi_tag="abi", target_symbol="op")
+            with (
+                patch.object(cases, "read", return_value=[ref]),
+                patch.object(cases, "atomic"),
+                patch.object(cases.metrics, "difference", return_value=1e-9),
+                self.assertRaisesRegex(RuntimeError, "native parity"),
+            ):
+                await cases.cases(session, 3, [])

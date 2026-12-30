@@ -142,7 +142,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(verify_restoration(before, report, Mode.TRIAL_ABORT))
         drift = replace(report, ranks=(replace(before[0], stream_state_unknown=True),))
         self.assertTrue(verify_restoration(before, drift, Mode.TRIAL_ABORT))
-        self.assertFalse(verify_restoration(before, drift, Mode.ABORT))
+        self.assertTrue(verify_restoration(before, drift, Mode.ABORT))
         old = before[0].incarnation
         with self.assertRaises(IdentityNotRefreshedError):
             verify_restoration(before, report, Mode.RESTART, saved={0: old})

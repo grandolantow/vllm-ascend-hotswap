@@ -109,12 +109,12 @@ class Transport(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.serial.rpc(self.env, "activate"), [row])
         self.assertEqual(await self.http.rpc("activate", self.env), [row])
 
-    def test_trial_check_retains_pause(self):
+    def test_trial_receipts_retain_pause_until_verified(self):
         self.deliver(dto.to_wire(witness()))
         for op in protocol.TRIAL_OPS:
             self.serial.paused = True
             self.serial.rpc(self.env, op)
-            self.assertEqual(self.serial.paused, op == "trial_check")
+            self.assertTrue(self.serial.paused)
 
     def test_plan_and_intent(self):
         intent = dto.PatchIntent(

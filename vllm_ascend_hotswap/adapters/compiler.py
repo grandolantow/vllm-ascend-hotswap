@@ -34,7 +34,7 @@ import hashlib
 from collections import Counter, deque
 
 
-def _norm_consumers(items):
+def _norm_consumers(items, rotary=None):
     """Follow only layout changes. An unknown branch invalidates the entire norm."""
     todo = deque((item, 0) for item in items)
     seen, ends = set(), set()
@@ -51,6 +51,8 @@ def _norm_consumers(items):
                 ends.add("output")
             elif "rotary" in target or "rope" in target:
                 ends.add("rotary")
+                if rotary is not None:
+                    rotary.add(id(user))
             elif re.search(r"(?:^|[. '])(?:npu_)?quantize(?:$|[. '])", target):
                 ends.add("quantize")
             elif re.search(
@@ -129,6 +131,7 @@ def _analyze_fx_graph(gm, *, trace=None, slots=None, implementations=None):
         return literal(x)
 
     lines = []
+    rotary_inputs = {}
     for node in nodes:
         op = getattr(node, "op", "")
         target = str(node.target)
@@ -184,32 +187,72 @@ def _analyze_fx_graph(gm, *, trace=None, slots=None, implementations=None):
             for item in node.users
             if "getitem" in str(item.target) and len(item.args) >= 2 and item.args[1] == 0
         ]
-        ends = _norm_consumers(items)
+        rotary = set()
+        ends = _norm_consumers(items, rotary)
         add = group == "add_rmsnorm_quant"
         x = node.args[0] if node.args else kwargs.get("x")
         if not add and ends == {"rotary"} and hasattr(x, "target") and not _split_producer(x):
             matches["unclassified_norms"] += 1
         elif ends == ({"quantize"} if add else {"rotary"}):
+            if not add and len(rotary) == 1:
+                rotary_inputs.setdefault(next(iter(rotary)), set()).add(id(node))
             matches[group + "_norms"] += 1
             matches["fusible_" + group + "_edges"] += 1
         elif ends == {"output"} or (not add and ends == {"quantize"}):
             matches[group + "_boundaries"] += 1
         else:
             matches["unclassified_norms"] += 1
+    if rotary_inputs:
+        matches["qknorm_rope_pairs"] = sum(len(pair) == 2 for pair in rotary_inputs.values())
     if trace is not None:
         trace.extend(lines)
     return digest(lines), matches
 
 
-def validate_w8a8_fusions(counts):
+def is_w8a8(config, model_ref=""):
+    """Use the configured quantizer as well as the model path."""
+    from collections.abc import Mapping
+
+    model = getattr(config, "model_config", config)
+    labels = []
+    for owner in (model, config, getattr(model, "hf_config", None)):
+        for field in ("quantization", "quant_config", "quantization_config"):
+            value = getattr(owner, field, None)
+            if isinstance(value, str):
+                labels.append(value.lower())
+            elif value is not None:
+                for key in ("quant_method", "quantization", "quant_type", "method"):
+                    label = value.get(key) if isinstance(value, Mapping) else getattr(value, key, None)
+                    if isinstance(label, str):
+                        labels.append(label.lower())
+                name = getattr(value, "get_name", None)
+                if callable(name) and isinstance(label := name(), str):
+                    labels.append(label.lower())
+    if any("fp8" in label for label in labels):
+        return False
+    return (
+        "w8a8" in str(model_ref).lower()
+        or "w8a8" in str(getattr(model, "model", "")).lower()
+        or any(label in ("ascend", "modelslim") or "w8a8" in label for label in labels)
+    )
+
+
+def validate_w8a8_fusions(counts, baseline=None):
     if (
         counts.get("unclassified_norms", 0)
+        or counts.get("qknorm_rope_norms", 0) != 2 * counts.get("qknorm_rope_pairs", 0)
         or counts.get("add_rmsnorm_quant_boundaries", 0) > 1
         or counts.get("qknorm_rope_boundaries", 0) > 2
     ):
         raise ConsistencyError("W8A8 edge changed: unclassified or excess W8A8 norm boundaries")
     for group in ("add_rmsnorm_quant", "qknorm_rope"):
         total = counts.get(group + "_norms", 0)
+        if baseline:
+            metrics = (group + "_norms", "fusible_" + group + "_edges")
+            if group == "qknorm_rope":
+                metrics += ("qknorm_rope_pairs",)
+            if any(k in baseline and counts.get(k, 0) != baseline[k] for k in metrics):
+                raise ConsistencyError("W8A8 edge changed: baseline " + group)
         if total <= 0 or total != counts.get("fusible_" + group + "_edges", 0):
             raise ConsistencyError("unproved W8A8 fusion boundary: " + group)
 
@@ -285,16 +328,19 @@ class ScopedVllmBackendObserver:
         self.nodes, self.slots = {}, []
         self.slot_regions = {}
         self.live_calls = 0
+        self.shadow_finalize_calls = 0
         self._finalizing = local()
 
     @contextmanager
-    def shadow_finalize(self, expected_regions):
+    def shadow_finalize(self, expected_regions, *, require_lowering=False):
         """Only this thread may lower the sealed FX regions, once and in order."""
         if hasattr(self._finalizing, "verify"):
             raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
         observed = {}
+        self.shadow_finalize_calls = 0
 
         def verify(graph):
+            self.shadow_finalize_calls += 1
             key = str(len(observed))
             # Reserve the call even if the loader catches a verification failure.
             observed[key] = None
@@ -312,7 +358,7 @@ class ScopedVllmBackendObserver:
         try:
             yield
             # Fully packaged artifacts need no backend call. A lowering must be complete.
-            if observed and observed != expected_regions:
+            if (require_lowering and not observed) or (observed and observed != expected_regions):
                 raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
         finally:
             del self._finalizing.verify
@@ -323,7 +369,7 @@ class ScopedVllmBackendObserver:
         self.serialized_regions = dict(serialized_regions or {})
         self.slot_regions = {}
 
-    def attach(self, stack):
+    def attach(self, stack, resources=None):
         from vllm.compilation.backends import VllmBackend
 
         original = VllmBackend.__call__
@@ -334,8 +380,11 @@ class ScopedVllmBackendObserver:
         self.slot_regions = {}
 
         self.live_calls = 0
+        self.shadow_finalize_calls = 0
 
         def traced(backend, graph, *args, **kw):
+            if resources is not None:
+                resources.track_graph(graph)
             verify = getattr(self._finalizing, "verify", None)
             if verify is not None:
                 verify(graph)
@@ -420,7 +469,12 @@ def _triton_value(value, *, metadata=False):
     elif cls.__name__ in ("FakeTensor", "Tensor", "Parameter", "TensorBox"):
         ndim = getattr(value, "ndim", None)
         if type(ndim) in (int, type(None)):
-            return ("tensor", str(value.dtype), ndim)
+            def layout(dims):
+                return tuple(d if type(d) is int else "sym" for d in dims)
+
+            shape = layout(value.shape)
+            strides = layout(value.stride())
+            return ("tensor", str(value.dtype), ndim, shape, strides, str(value.device))
     elif cls.__name__ in ("SymInt", "SymFloat", "SymBool") or cls.__module__.startswith("sympy."):
         # generate_ttir maps every symbolic scalar argument to the constant 2.
         return ("sym", cls.__name__)
@@ -585,9 +639,7 @@ def _cycle_classes():
         name: cls
         for module, name in (
             ("torch.fx.experimental.symbolic_shapes", "ShapeEnv"),
-            ("torch.fx.experimental.sym_node", "SymNode"),
             ("torch._subclasses.fake_tensor", "FakeTensorMode"),
-            ("torch.fx.graph", "Graph"),
         )
         if isinstance(cls := getattr(sys.modules.get(module), name, None), type)
     }
@@ -607,31 +659,21 @@ def _cycle_objects():
                 yield obj
 
 
-def _break_compiler_cycles(refs):
-    # A C++ TensorImpl can hide the back edge from cyclic GC. Only touch
-    # objects created by this compile, once its last executable is retired.
-    classes = _cycle_classes()
-    for ref in refs:
-        obj = ref()
-        if obj is None:
+def _break_compiler_cycles(refs, owners):
+    # Drop only the owning compiler's references to transient fake tensors.
+    # Never mutate graphs, SymNodes, aliased containers or symbolic constraints.
+    for token, (ref, caches) in refs.items():
+        owners[token] -= 1
+        if owners[token]:
             continue
-        if isinstance(obj, classes.get("SymNode", ())):
-            obj.shape_env = None
-        elif isinstance(obj, classes.get("ShapeEnv", ())):
-            for value in tuple(vars(obj).values()):
-                if isinstance(value, (dict, list, set)):
-                    value.clear()
-        elif isinstance(obj, classes.get("FakeTensorMode", ())):
-            obj.shape_env = None
-            if hasattr(obj, "fake_tensor_converter"):
-                obj.fake_tensor_converter = None
-            for key in ("cache", "dispatch_cache", "_dispatch_cache"):
-                cache = vars(obj).get(key)
-                if callable(getattr(cache, "clear", None)):
-                    cache.clear()
-        elif isinstance(obj, classes.get("Graph", ())):
-            for node in list(obj.nodes):
-                node.meta.clear()
+        del owners[token]
+        owner = ref()
+        if owner is None:
+            continue
+        for name, identity in caches.items():
+            value = vars(owner).get(name)
+            if id(value) == identity and type(value) in (list, dict):
+                setattr(owner, name, type(value)())
 
 
 class CompileResources:
@@ -648,7 +690,7 @@ class CompileResources:
         self.finalizers = []
         self.prior_finalizers = set(weakref.finalize._registry)
         self._prior_cycle_ids = {id(obj) for obj in _cycle_objects()}
-        self._cycle_refs = []
+        self._cycle_refs = {}
         namespaces = {}
         for wrapper in wrappers:
             ns = getattr(getattr(wrapper, "forward", None), "__globals__", None)
@@ -676,10 +718,39 @@ class CompileResources:
                     )
                 )
 
+    def track_graph(self, graph):
+        """Claim only tracing state reached through this backend's FX metadata."""
+        classes = _cycle_classes()
+        if not classes:
+            return
+
+        def claim(obj, kind, names):
+            if not isinstance(obj, classes.get(kind, ())):
+                return
+            token = ("fx_cache", id(obj))
+            if token in self._cycle_refs:
+                return
+            # A pre-existing mode belongs to boot or an external caller unless
+            # another resident compile already journaled it.
+            if id(obj) in self._prior_cycle_ids and token not in self.owners:
+                return
+            self.owners[token] += 1
+            self._cycle_refs[token] = (weakref.ref(obj), {
+                name: id(vars(obj)[name]) for name in names if name in vars(obj)
+            })
+
+        for node in graph.graph.nodes:
+            meta = getattr(node, "meta", {})
+            for key in ("val", "example_value"):
+                value = meta.get(key)
+                mode = getattr(value, "fake_mode", None)
+                claim(mode, "FakeTensorMode", ("dispatch_cache", "_dispatch_cache"))
+                env = getattr(mode, "shape_env", None)
+                if env is None and type(value).__name__ in ("SymInt", "SymFloat", "SymBool"):
+                    env = value.node.shape_env
+                claim(env, "ShapeEnv", ("tracked_fakes", "fake_tensor_cache"))
+
     def finish(self, wrappers):
-        self._cycle_refs = [
-            weakref.ref(obj) for obj in _cycle_objects() if id(obj) not in self._prior_cycle_ids
-        ]
         self._prior_cycle_ids.clear()
         # Guards and fake-tensor eviction callbacks can outlive their bank.
         registry = weakref.finalize._registry
@@ -762,7 +833,7 @@ class CompileResources:
                     _detach_cleanup_hooks(table, key)
                     table.pop(key, None)
         self.entries.clear()
-        _break_compiler_cycles(self._cycle_refs)
+        _break_compiler_cycles(self._cycle_refs, self.owners)
         self._cycle_refs.clear()
         _prune_transient_compiler_caches()
         gc.collect()
@@ -906,7 +977,7 @@ class NativeCompilerCacheHook:
                     self.observe.serialized_regions.copy(),
                 )
                 self._undo.callback(self.observe.restore, *prior)
-                self.observe.attach(self._policy_undo)
+                self.observe.attach(self._policy_undo, resources)
             self.restore_envs = _patch_vllm_envs(overrides)
             self._policy_undo.callback(self.restore_envs)
             self._undo.callback(setattr, self, "last_invalidation", self.last_invalidation)
@@ -945,8 +1016,8 @@ class NativeCompilerCacheHook:
                 self.shadow_sha = ""
                 self.shadow_hits = 0
                 self.expected_units = 0
-                load = getattr(getattr(torch, "compiler", None), "load_compiled_function", None)
                 self.guard_loaders(self._policy_undo)
+                load = getattr(getattr(torch, "compiler", None), "load_compiled_function", None)
                 self.aot_loaded_before = self._loaded()
                 if sealed:
                     import io
@@ -975,18 +1046,29 @@ class NativeCompilerCacheHook:
                     wrapper = wrappers[0]
                     from threading import get_ident
 
+                    if not callable(load):
+                        raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
+                    self._load_budget = 1
                     self._loading_thread = get_ident()
                     try:
                         self.authorized = load(io.BytesIO(payload), f_globals=wrapper.forward.__globals__)
+                        if self._load_budget != 0:
+                            raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
                         if hasattr(self.authorized, "disable_guard_check"):
                             self.authorized.disable_guard_check()
+                        compiled_fn = self.authorized._artifacts.compiled_fn
+                        require_lowering = getattr(compiled_fn, "_fake_mode", None) is not None
                         with (
                             maybe_use_cudagraph_partition_wrapper(wrapper.vllm_config),
-                            self.observe.shadow_finalize(fx.get("serialized_regions") or fx["regions"]),
+                            self.observe.shadow_finalize(
+                                fx.get("serialized_regions") or fx["regions"],
+                                require_lowering=require_lowering,
+                            ),
                         ):
-                            self.authorized._artifacts.compiled_fn.finalize_loading(wrapper.vllm_config)
+                            compiled_fn.finalize_loading(wrapper.vllm_config)
                     finally:
                         self._loading_thread = None
+                        self._load_budget = 0
                     if not callable(self.authorized) or wrapper.aot_compiled_fn is not None:
                         raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
                     self.expected_units = manifest["expected_load_units"]
@@ -1021,6 +1103,7 @@ class NativeCompilerCacheHook:
         self.last_invalidation = {
             "aot_artifacts_loaded_delta": delta,
             "verified_shadow_aot_loaded_delta": self.shadow_hits,
+            "shadow_finalize_calls": self.observe.shadow_finalize_calls if sealed else 0,
             "boot_aot_loaded_delta": 0,
             "unattributed_aot_loaded_delta": delta - self.shadow_hits,
             "shadow_artifact_sha256": self.shadow_sha,
@@ -1039,19 +1122,24 @@ class NativeCompilerCacheHook:
         import torch
 
         compiler = getattr(torch, "compiler", None)
-        if not callable(getattr(compiler, "load_compiled_function", None)):
-            if hasattr(compilation_counter, "num_aot_artifacts_loaded"):
-                return
+        if not callable(getattr(compiler, "load_compiled_function", None)) and not hasattr(
+            compilation_counter, "num_aot_artifacts_loaded"
+        ):
             raise CompilerInvalidationError("missing AOT load telemetry")
         guard = [0]
         self._loader_guard = guard
         stack.callback(setattr, self, "_loader_guard", None)
 
-        def guarded(original):
+        def guarded(original, name):
             from threading import get_ident
 
             def block(*args, **kwargs):
-                if getattr(self, "_loading_thread", None) == get_ident():
+                if (
+                    name == "load_compiled_function"
+                    and getattr(self, "_loading_thread", None) == get_ident()
+                    and self._load_budget == 1
+                ):
+                    self._load_budget = 0
                     return original(*args, **kwargs)
                 guard[0] += 1
                 raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
@@ -1063,7 +1151,7 @@ class NativeCompilerCacheHook:
             (getattr(torch, "_inductor", None), "aoti_load_package"),
         ):
             if callable(getattr(module, name, None)):
-                stack.patch(module, name, guarded(getattr(module, name)))
+                stack.patch(module, name, guarded(getattr(module, name), name))
 
     def _loaded(self):
         from vllm.compilation.counter import compilation_counter

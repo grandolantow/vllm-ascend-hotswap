@@ -345,25 +345,33 @@ class Native(unittest.TestCase):
         with self.assertRaisesRegex(ConsistencyError, "dependency"):
             inspect_elf(image(dependencies=("ld-linux-aarch64.so.2",)), "test")
 
-    def test_failed_load_never_pins_or_uses_budget(self):
+    def test_post_load_failures_quarantine_image_and_charge_budget(self):
+        for failed_init in (True, False):
+            verifier = NativeArtifactVerifier("test", allowed_roots=[self.root], max_loaded_artifacts=1)
+            meta = verifier.verify_static(self.ref)
+            with (
+                patch("importlib.util.spec_from_file_location") as spec,
+                patch("importlib.util.module_from_spec") as create,
+            ):
+                if failed_init:
+                    spec.return_value.loader.exec_module.side_effect = ImportError("broken init")
+                create.return_value.abi_info.return_value = {}
+                with self.assertRaises(ImportError if failed_init else ConsistencyError):
+                    verifier.load(meta)
+                self.assertFalse(verifier.pinned)
+                with self.assertRaisesRegex(ConsistencyError, "post-load"):
+                    verifier.load(meta)
+                create.assert_called_once()
+                other = publish(self.root, image(artifact_tag="0x2" if failed_init else "0x3"))
+                with self.assertRaisesRegex(ConsistencyError, "NATIVE_DSO_BUDGET_EXCEEDED"):
+                    verifier.verify_static(other)
+
+    def test_failure_before_module_creation_does_not_charge(self):
         self.v.max_loaded_artifacts = 1
         meta = self.v.verify_static(self.ref)
-        with (
-            patch("importlib.util.spec_from_file_location") as spec,
-            patch("importlib.util.module_from_spec") as create,
-        ):
-            spec.return_value.loader.exec_module.side_effect = ImportError("broken init")
-            with self.assertRaises(ImportError):
-                self.v.load(meta)
-            self.assertFalse(self.v.pinned)
-            spec.return_value.loader.exec_module.side_effect = None
-            create.return_value.abi_info.return_value = {}
-            with self.assertRaises(ConsistencyError):
-                self.v.load(meta)
-            self.assertFalse(self.v.pinned)
-            create.return_value.abi_info.return_value = meta.note
-            self.assertIs(self.v.load(meta), create.return_value)
-            self.assertEqual(create.call_count, 3)
+        with patch("importlib.util.module_from_spec", side_effect=ImportError), self.assertRaises(ImportError):
+            self.v.load(meta)
+        self.v.verify_static(publish(self.root, image(artifact_tag="0x2")))
 
     def test_cann_versioned_root_and_cfg(self):
         from vllm_ascend_hotswap.adapters import native

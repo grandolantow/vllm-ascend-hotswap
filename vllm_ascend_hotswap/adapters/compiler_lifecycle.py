@@ -8,6 +8,7 @@ from .compiler import (
     NativeCompilerCacheHook,
     ScopedVllmBackendObserver,
     validate_w8a8_fusions,
+    is_w8a8,
     verify_slots,
 )
 from .compiler_bank import configuration, executable, state
@@ -171,6 +172,8 @@ class CompilerLifecycle:
         clean = getattr(w, "clean", False)
         if not clean:
             w.before_regions = w.hook.fingerprint_regions()
+            observer = getattr(w.hook, "observe", None)
+            w.before_fusions = observer.matches.copy() if isinstance(observer, ScopedVllmBackendObserver) else {}
         w.recompiled = True
         options = {}
         if native or supports_targets:
@@ -206,9 +209,9 @@ class CompilerLifecycle:
             raise CompiledOpBypassError("invalid recompile")
         if (
             any("AscendRMSNorm" in name for name in w.plan.affected_symbols)
-            and "w8a8" in str(w.cfg.model_config.model).lower()
+            and is_w8a8(w.cfg, w.logical.model_ref)
         ):
-            validate_w8a8_fusions(w.compiler.fx_fusion_pass_matches)
+            validate_w8a8_fusions(w.compiler.fx_fusion_pass_matches, w.before_fusions)
 
     def save_snapshot(self, bank):
         w = self.worker

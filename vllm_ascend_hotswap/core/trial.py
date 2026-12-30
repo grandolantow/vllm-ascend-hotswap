@@ -120,11 +120,19 @@ class TrialLifecycle:
             raise RecoveryRequired("trial serving identity drift")
         return index_ranks(rows, self.ranks)
 
+    def _release_trial_admission(self):
+        release = getattr(self.adapter, "release_trial_admission", None)
+        if release is not None:
+            release()
+
     async def _open_trial(self, ctx, report, ttl, marked=None):
         tx = ctx.tx
         t = Trial(tx, ctx.body, ctx.plan, ctx.arm, report, tuple(ctx.restore), time() + ttl, context=ctx)
         self._write_trial(tx, state="MATERIALIZED", witness=report, deadline=t.deadline, marked=marked)
-        await self._sample(t, "trial_open")
+        try:
+            await self._sample(t, "trial_open")
+        except Exception as exc:
+            raise RecoveryRequired(f"trial open failed: {exc}") from exc
         end = monotonic_ns()
         receipt = to_wire(
             dict(
@@ -142,9 +150,13 @@ class TrialLifecycle:
                 ),
             )
         )
-        self.ledger.open_trial(tx, receipt)
+        try:
+            self.ledger.open_trial(tx, receipt)
+        except Exception as exc:
+            raise RecoveryRequired(f"trial persistence failed: {exc}") from exc
         self.trial = t
         self.timer = asyncio.create_task(self._expire(t))
+        self._release_trial_admission()
         return receipt
 
     async def _expire(self, t):
@@ -189,6 +201,7 @@ class TrialLifecycle:
                 if start:
                     t.scheduler = sample
                     t.observation = await self._sample(t, "trial_start")
+                    self._release_trial_admission()
                     return dict(tx_id=tx, observing=True)
                 rows = await self._sample(t, "trial_stop")
                 limits, counters = self.compat.scheduler_schema()
@@ -228,6 +241,7 @@ class TrialLifecycle:
                         )
                     )
                 t.observation = None
+                self._release_trial_admission()
                 return dict(tx_id=tx, observing=False, ranks=evidence)
             except BaseException as exc:
                 await self._trial_failure(t, exc)

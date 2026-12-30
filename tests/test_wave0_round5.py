@@ -26,8 +26,8 @@ else:
 class TieTests(unittest.TestCase):
     row = [(i, -float(i + 1)) for i in range(20)]
 
-    def compare(self, a, b):
-        return top20_metrics([[a]], [[b]], minimum=1, strict=True)
+    def compare(self, a, b, *, strict=True):
+        return top20_metrics([[a]], [[b]], minimum=1, strict=strict)
 
     def test_exact_ties_and_cutoff(self):
         row = self.row.copy()
@@ -37,10 +37,14 @@ class TieTests(unittest.TestCase):
         actual[2], actual[3] = actual[3], actual[2]
         for cutoff in (19, 40):
             actual[-1] = (cutoff, -19.0)
-            result = self.compare(row, actual)
+            result = self.compare(row, actual, strict=cutoff == 19)
             self.assertEqual(result["mean_kl"], 0)
             self.assertEqual(result["p99_abs_logprob_diff"], 0)
-        self.compare(self.row, self.row[:-1] + [(30, -20.0)])
+        with self.assertRaisesRegex(ValueError, "support or order mismatch"):
+            self.compare(row, actual)
+        for strict in (True, False):
+            with self.assertRaisesRegex(ValueError, "support or order mismatch"):
+                self.compare(self.row, self.row[:-1] + [(30, -20.0)], strict=strict)
 
     def test_reject_rank_one_even_when_tied(self):
         row = [(0, -2.0), *self.row[1:]]
@@ -91,7 +95,7 @@ class CompileTests(unittest.TestCase):
         def compile_graph(n):
             identify = wrap.identify_mutated_tensors
             self.assertIsNot(identify, original)
-            out = type("FakeTensor", (), {"ndim": 2, "dtype": "bf16"})()
+            out = type("FakeTensor", (), {"ndim": 2, "dtype": "bf16", "shape": (2, 4), "stride": lambda self: (4, 1), "device": "cpu"})()
             result = identify(kernel, {"out": out}, {})
             self.assertEqual(result, ["out"])
             result.clear()
@@ -140,7 +144,7 @@ class CompileTests(unittest.TestCase):
             identify = wrap.identify_mutated_tensors
             for block in (16, 16, 32):
                 sym = type("SymInt", (), {})()
-                param = type("Parameter", (), {"ndim": 2, "dtype": "bf16"})()
+                param = type("Parameter", (), {"ndim": 2, "dtype": "bf16", "shape": (2, 4), "stride": lambda self: (4, 1), "device": "cpu"})()
                 identify(jit, {"x": 1, "n": sym, "w": param}, {"x": ("stable", ([block],))})
             self.assertEqual(original.call_count, 2)
             for _ in range(2):

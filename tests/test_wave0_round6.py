@@ -199,7 +199,7 @@ class ShadowTests(unittest.TestCase):
         frozen_list = type("immutable_list", (list,), {"__module__": module})
         jit = NS(fn=lambda: None)
         args = {
-            "x": type("FakeTensor", (), {"ndim": 2, "dtype": "bf16"})(),
+            "x": type("FakeTensor", (), {"ndim": 2, "dtype": "bf16", "shape": (2, 4), "stride": lambda self: (4, 1), "device": "cpu"})(),
             "n": type("SymInt", (), {})(),
         }
         self.assertEqual(

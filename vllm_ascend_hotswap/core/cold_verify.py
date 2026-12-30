@@ -374,7 +374,14 @@ def top20_metrics(reference, actual, *, strict=False, minimum=16):
                 cutoff = a[-1][1]
                 strict_a = [k for k, v in a if v > cutoff]
                 strict_b = [k for k, v in b if v > cutoff]
-                if b[-1][1] != cutoff or not strict_a or strict_a != strict_b:
+                if (
+                    strict
+                    or b[-1][1] != cutoff
+                    or not strict_a
+                    or strict_a != strict_b
+                    or a[-2][1] != cutoff
+                    or b[-2][1] != cutoff
+                ):
                     raise ValueError(mismatch)
             x, y = [[v for _, v in row] for row in (a, b)]
             errors.extend(abs(p - q) for p, q in zip(x, y))
