@@ -95,7 +95,6 @@ def reduced_config(config, ds=False):
 
 
 _LAYER = re.compile(r"^(?:(?:model|language_model)\.)*layers\.(\d+)\.")
-_INDEX = "model.safetensors.index.json"
 
 
 def _keep(name, layers, drop_mtp):
@@ -158,12 +157,15 @@ def _filter_shard(source, dest, layers, drop_mtp, indexed=None):
 
 
 def _weights(src, target, layers, drop_mtp):
-    index_path = src / _INDEX
-    if not index_path.exists():
-        name = "model.safetensors"
-        kept, _ = _filter_shard(src / name, target / name, layers, drop_mtp)
+    indices = sorted(src.glob("*.safetensors.index.json"))
+    require(len(indices) <= 1, "multiple safetensors index files")
+    if not indices:
+        files = sorted(src.glob("*.safetensors"))
+        require(len(files) == 1, "expected single safetensors file without index")
+        kept, _ = _filter_shard(files[0], target / files[0].name, layers, drop_mtp)
         require(kept, "no retained model tensors")
         return
+    index_path = indices[0]
     index = json.loads(index_path.read_text())
     shards = {}
     for tensor, name in index["weight_map"].items():
@@ -180,7 +182,7 @@ def _weights(src, target, layers, drop_mtp):
     require(weights, "no retained model tensors")
     index["weight_map"] = weights
     index.setdefault("metadata", {})["total_size"] = total
-    atomic(target / _INDEX, index)
+    atomic(target / index_path.name, index)
 
 
 def checkpoint(path, card):

@@ -518,3 +518,25 @@ class Wave(unittest.TestCase):
         self.assertEqual(client.open.call_count, 3)
         with patch.object(cases.time, "monotonic", side_effect=[0, 61]), self.assertRaises(TimeoutError):
             cases.wait_restored(client, "tx")
+
+    def test_custom_w8a8_index_filename(self):
+        src = self.root.parent / "w8a8"
+        src.mkdir()
+        host.atomic(src / "config.json", dict(num_hidden_layers=64, max_window_layers=64))
+        kept = {"model.embed_tokens.weight": b"em", "model.layers.0.q": b"q0"}
+        mixed = {"model.layers.1.k": b"k1", "model.layers.2.v": b"v2", "lm_head.weight": b"lm"}
+        write_shard(src / "quant_model_weight_w8a8-00001-of-00002.safetensors", kept)
+        write_shard(src / "quant_model_weight_w8a8-00002-of-00002.safetensors", mixed)
+        mapping = {
+            **dict.fromkeys(kept, "quant_model_weight_w8a8-00001-of-00002.safetensors"),
+            **dict.fromkeys(mixed, "quant_model_weight_w8a8-00002-of-00002.safetensors"),
+        }
+        index = "quant_model_weight_w8a8.safetensors.index.json"
+        host.atomic(src / index, dict(metadata=dict(total_size=999), weight_map=mapping))
+        self.root.mkdir()
+        with contextlib.chdir(self.root):
+            target = Path(cases.checkpoint(src, 1))
+        self.assertTrue((target / index).is_file())
+        self.assertFalse((target / "model.safetensors.index.json").exists())
+        out = json.loads((target / index).read_text())
+        self.assertEqual(set(out["weight_map"]), set(kept) | {"model.layers.1.k", "lm_head.weight"})
