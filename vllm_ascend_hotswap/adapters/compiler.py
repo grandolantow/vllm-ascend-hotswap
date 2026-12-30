@@ -270,7 +270,7 @@ def validate_w8a8_fusions(counts, baseline=None):
         or counts.get("add_rmsnorm_quant_boundaries", 0) > 1
         or counts.get("qknorm_rope_boundaries", 0) > 2
     ):
-        raise ConsistencyError("W8A8 edge changed: unclassified or excess W8A8 norm boundaries")
+        raise CompiledOpBypassError("W8A8 edge changed: unclassified or excess W8A8 norm boundaries")
     for group in ("add_rmsnorm_quant", "qknorm_rope"):
         total = counts.get(group + "_norms", 0)
         if baseline:
@@ -278,9 +278,9 @@ def validate_w8a8_fusions(counts, baseline=None):
             if group == "qknorm_rope":
                 metrics += ("qknorm_rope_pairs",)
             if any(k in baseline and counts.get(k, 0) != baseline[k] for k in metrics):
-                raise ConsistencyError("W8A8 edge changed: baseline " + group)
+                raise CompiledOpBypassError("W8A8 edge changed: baseline " + group)
         if total <= 0 or total != counts.get("fusible_" + group + "_edges", 0):
-            raise ConsistencyError("unproved W8A8 fusion boundary: " + group)
+            raise CompiledOpBypassError("unproved W8A8 fusion boundary: " + group)
 
 
 def _boot_region(module, i):
@@ -565,8 +565,38 @@ def _guard_triton(stack, wrap, cache):
         stack.patch(side, "add_constant_args", add_constant_args)
 
 
+_ACL_GRAPH_MODULE = "npugraph_ex._acl_concrete_graph.acl_graph"
+
+
+def _acl_symbol_tables():
+    module = sys.modules.get(_ACL_GRAPH_MODULE)
+    if module is None:
+        return
+    symbols = getattr(module, "_GLOBAL_SYM_EXPR_2_NODE_MAP", None)
+    if isinstance(symbols, dict):
+        yield symbols, False
+    yield vars(module), True
+
+
+def _prune_npu_patterns():
+    for name, module in tuple(sys.modules.items()):
+        if not name.startswith("npugraph_ex.") or "pattern" not in name or module is None:
+            continue
+        for item in tuple(vars(module).values()):
+            if getattr(item, "__module__", None) != name:
+                continue
+            candidates = vars(item).values() if isinstance(item, type) else (item,)
+            for fn in candidates:
+                if isinstance(fn, (staticmethod, classmethod)):
+                    fn = fn.__func__
+                clear = getattr(fn, "cache_clear", None)
+                if callable(clear):
+                    clear()
+
+
 def _prune_transient_compiler_caches():
     """Discard tracing metadata without importing optional backends or resetting Dynamo."""
+    _prune_npu_patterns()
     fake = sys.modules.get("torch._subclasses.fake_tensor")
     matcher = sys.modules.get("torch._inductor.pattern_matcher")
     utils = sys.modules.get("torch._dynamo.utils")
@@ -774,6 +804,10 @@ class CompileResources:
         self.prior_finalizers = set(weakref.finalize._registry)
         self._prior_cycle_ids = {id(obj) for obj in _cycle_objects()}
         self._cycle_refs = {}
+        self._acl_prior = {
+            id(table): {key: id(value) for key, value in table.items()}
+            for table, _ in _acl_symbol_tables()
+        }
         namespaces = {}
         for wrapper in wrappers:
             ns = getattr(getattr(wrapper, "forward", None), "__globals__", None)
@@ -893,6 +927,23 @@ class CompileResources:
                 self.entries.append((table, token))
                 self.owners[token] += 1
         self.before.clear()
+        # The backend may first import acl_graph during compilation. Its
+        # temporary sN proxies pin the same graph as the symbolic node map.
+        for table, namespace in _acl_symbol_tables():
+            prior = self._acl_prior.get(id(table), {})
+            for key, value in table.items():
+                if prior.get(key) == id(value):
+                    continue
+                if namespace and not (
+                    isinstance(key, str)
+                    and re.fullmatch(r"s[0-9]+", key)
+                    and type(value).__name__ == "Proxy"
+                ):
+                    continue
+                token = (id(table), key, id(table[key]))
+                self.entries.append((table, token))
+                self.owners[token] += 1
+        self._acl_prior.clear()
         _prune_transient_compiler_caches()
 
     def attach(self, bank):

@@ -92,7 +92,41 @@ def compile_unit(spec, device):
             raise RuntimeError("CPU shadow opened device")
 
 
+def _probe_npugraph_context(spec):
+    """Query the calling thread's ACL context without initializing a runtime or device."""
+    factory = spec.get("factory_config", {})
+    compilation = factory.get("compilation_config") or {}
+    additional = factory.get("additional_config") or {}
+    ascend = additional.get("ascend_compilation_config") or {}
+    backend = str(compilation.get("backend") or spec.get("identity", {}).get("backend") or "")
+    is_ascend = any(s in backend.lower() for s in ("ascendcompiler", "npugraph_ex"))
+    if backend not in ("", "None") and not is_ascend:
+        return
+    enabled = ascend.get(
+        "enable_npugraph_ex", additional.get("enable_npugraph_ex", compilation.get("enable_npugraph_ex"))
+    )
+    if enabled is False or (enabled is None and not is_ascend):
+        return
+    try:
+        import acl
+    except ModuleNotFoundError as exc:
+        if exc.name != "acl":
+            raise
+        return
+    # acl.rt.get_context is a read-only query. Leave other statuses to the
+    # actual backend rather than turning an unknown error into a device retry.
+    context, status = acl.rt.get_context()
+    if status == 100001:
+        raise RuntimeError(
+            "npugraph_ex requires NPU context: acl.rt.get_context ACL_ERROR_UNINITIALIZE (100001)"
+        )
+    if status == 107002 or (status == 0 and not context):
+        raise RuntimeError(f"acl.rt.get_context: ACL_ERROR_RT_CONTEXT_NULL ({status})")
+
+
 def _compile_unit(spec, device):
+    if not device:
+        _probe_npugraph_context(spec)
     import torch
     from torch._subclasses.fake_tensor import FakeTensorMode
 

@@ -44,6 +44,19 @@ def read(name):
     return json.loads(path.read_text())
 
 
+def reduced_graph_probes(base, descriptors, *, repeats=1):
+    """Keep exact negative proofs separate from the staggered Top-20 window."""
+    requests = {p["request"]["batch"]: p for p in base if "request" in p}
+    keys = [key for key, (_, batch) in descriptors.items() if batch not in (1, 2)]
+    require(keys, "missing excluded descriptors")
+    negative = [
+        dict(requests[descriptors[key][1]], id=f"excluded-{key if repeats == 1 else i}",
+             excluded_descriptor=key)
+        for key in keys for i in range(repeats)
+    ]
+    return [*base[:2], *negative, dict(base[-1], excluded_probe=keys)]
+
+
 def intent(**kwargs):
     return PatchIntent("Base", state_compatibility=StateCompatibility.IDENTICAL, **kwargs)
 
@@ -493,14 +506,9 @@ class Session:
         result = dict(layout=self.rpc("layout"), escaped={})
         boot = self.rpc("runtime")
         caps = (await self.tx.inspect())[0].capabilities
-        requests = {p["request"]["batch"]: p for p in self.base if "request" in p}
-        negative = [
-            dict(requests[v[1]], id="excluded-" + k, excluded_descriptor=k)
-            for k, v in caps.descriptors.items()
-            if v[1] not in (1, 2)
-        ]
         result["apply"] = await self.switch(
-            intent(launch_updates={"cuda_graph_bs": [1, 2]}), [*self.base[:2], *negative, self.base[-1]]
+            intent(launch_updates={"cuda_graph_bs": [1, 2]}),
+            reduced_graph_probes(self.base, caps.descriptors),
         )
         got = self.rpc("runtime")
         require(got == [{"cuda_graph_bs": [1, 2]}], f"reconfig not visible: {got}")
@@ -563,13 +571,45 @@ class Session:
         require("fence" in result, "inspection admitted after failure")
         return result
 
+    def _check_soak_base(self):
+        ranks = [r for r, _, _ in self.link.snapshots()]
+        require(
+            len(ranks) == self.tp and all(
+                r.version == "Base" and r.bank_states == {"Base": "active"} and r.markerless
+                for r in ranks
+            ),
+            "rollback retained a candidate or marker",
+        )
+
+    async def _warm_soak(self, change, cold):
+        # Exercise first attachment and eviction before sampling steady-state Base.
+        atomic("soak_cold.json", cold)
+        apply = await self.switch(change, self.base)
+        rollback = await self.switch(restore=self.base)
+        self._check_soak_base()
+        delta = metrics.difference(self.logits("soak_warmup"), self.original)
+        require(delta == 0, "warm-up rollback drift")
+        self.rpc("trim")
+        warm = self.link.memory()
+        atomic("soak_warmup.json", dict(apply=apply, rollback=rollback, devices=warm, rollback_diff=delta))
+        require(len(cold) == len(warm) == self.tp, "missing warm-up rank")
+        for before, after in zip(cold, warm):
+            require(
+                all(before[k] == after[k] for k in ("pid", "device", "fd_count", "reserved_mb"))
+                and (after["allocated_mb"] - before["allocated_mb"]) * 2**20 in (0, 512),
+                "unexpected warm-up allocator drift",
+            )
+        return warm
+
     async def soak(self):
         change = intent(slots={"attention@1": MARKER}, target_buckets=(1, 2))
         rows = []
         self.rpc("trim")
         baseline = self.link.memory()
-        atomic("soak_base.json", baseline)
         compiled = self.arm == "soak3"
+        if not compiled:
+            baseline = await self._warm_soak(change, baseline)
+        atomic("soak_base.json", baseline)
         for i in range(10 if compiled else 15):
             if compiled:
                 module = probes.source(False)[2]
@@ -580,6 +620,8 @@ class Session:
             expected = self.reference(f"cold_silu_{i}")["canaries"] if compiled else self.base
             apply = await self.switch(change, expected)
             rb = await self.switch(restore=expected)
+            if not compiled:
+                self._check_soak_base()
             atomic(f"cycle_{i + 1}.json", dict(apply=apply, rollback=rb))
             delta = metrics.difference(self.logits("rollback"), self.original)
             require(delta == 0, "rollback drift")
@@ -718,8 +760,11 @@ def sequence(track,target):
 
 
 def stock(session):
+    from .stock import ascend_paths
+
     env={k:v for k,v in os.environ.items() if not k.startswith(("VAHS_","OPEN_RSI","PYTHONPATH"))}
     env.pop("VLLM_PLUGINS", None)
+    env["ASCEND_STOCK_PYTHONPATH"] = os.pathsep.join(ascend_paths(os.environ.get("PYTHONPATH", "")))
     cmd=[sys.executable,"-I",str(Path(__file__).with_name("stock.py"))]
     traces=[]
     with subprocess.Popen(cmd,env=env,text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE) as child:

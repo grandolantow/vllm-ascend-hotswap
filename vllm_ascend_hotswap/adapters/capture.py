@@ -19,6 +19,64 @@ from .markers import ROUTES, CaptureDescriptors, validate_storage
 from .patching import slot_digest
 
 
+def retire_external_events(graph, *, events, event_type):
+    """Extract events while the synchronized last owner's task records still exist."""
+    if not isinstance(event_type, type):
+        return
+    seen = {id(event) for event in events}
+    pending = [getattr(owner, "tasks", None) for owner in (graph, getattr(graph, "graph", None))]
+    while pending:
+        item = pending.pop()
+        if item is None or id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, event_type):
+            events.append(item)
+        elif isinstance(item, dict):
+            pending.extend(item)
+            pending.extend(item.values())
+        elif isinstance(item, (tuple, list, set)):
+            pending.extend(item)
+        else:
+            for name in ("event", "events", "external_event", "external_events"):
+                if name in getattr(item, "__dict__", {}) or hasattr(type(item), name):
+                    pending.append(getattr(item, name, None))
+
+
+def _reuse_external_events(stack, device, events):
+    if not events:
+        return
+    original = device.ExternalEvent
+
+    def create(*args, **kwargs):
+        if not args and not kwargs and events:
+            return events.pop()
+        return original(*args, **kwargs)
+
+    stack.patch(device, "ExternalEvent", create)
+
+
+@contextmanager
+def _capture_task_queue(sync):
+    extension = getattr(sys.modules.get("torch_npu"), "_C", sys.modules.get("torch_npu._C"))
+    get = getattr(extension, "_npu_get_task_queue_enable", None)
+    set_queue = getattr(extension, "_npu_set_task_queue_enable", None)
+    previous = get() if callable(get) and callable(set_queue) else None
+    if previous != 1:
+        yield
+        sync()
+        return
+    sync()
+    try:
+        set_queue(0)
+        yield
+    finally:
+        try:
+            sync()
+        finally:
+            set_queue(previous)
+
+
 def _pool_attributes(platform, backend):
     yield type(platform), "_global_graph_pool"
     extra = [
@@ -241,8 +299,8 @@ def _capture_model(
         if original_graph is not None:
             stack.patch(device, "graph", measure_graph)
         assert not gc.isenabled(), "GC enabled before capture_model"
-        runner.capture_model()
-        timed("sync_ms", device.synchronize)
+        with _capture_task_queue(lambda: timed("sync_ms", device.synchronize)):
+            runner.capture_model()
     if managed_gc:
         for key, duration in gc_times.items():
             times[key] += duration
@@ -291,7 +349,9 @@ class GraphCaptureController:
             borrowed, stock = worker.banks, worker.bank
             from ..core.graph_bank import GraphBankPool
 
-            worker.banks = GraphBankPool("Base", borrowed.max_banks, borrowed.device)
+            worker.banks = GraphBankPool(
+                "Base", borrowed.max_banks, borrowed.device, on_retire_graph=borrowed.on_retire_graph
+            )
             worker.banks.begin("boot", "Base")
             try:
                 worker._capture(
@@ -412,6 +472,7 @@ class GraphCaptureController:
         aux = []
         try:
             with HookStack() as stack:
+                _reuse_external_events(stack, torch.npu, worker._retired_external_events)
                 if not CaptureDescriptors.bind(stack, shadow, select):
                     shadow._capture_descs = {
                         mode: CaptureDescriptors(group, select)

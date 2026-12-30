@@ -7,6 +7,25 @@ import sys
 import time
 
 
+def ascend_paths(raw):
+    """Accept only absolute CANN paths, including after resolving symlinks."""
+    root = Path("/usr/local/Ascend")
+    cwd = Path.cwd().resolve()
+    for entry in raw.split(os.pathsep):
+        path = Path(entry)
+        if root not in path.parents or ".." in path.parts:
+            continue
+        resolved = path.resolve()
+        if root not in resolved.parents or resolved == cwd:
+            continue
+        if any(
+            "vllm-ascend-hotswap" in str(p).lower() or "suite" in p.parts
+            for p in (path, resolved)
+        ):
+            continue
+        yield str(resolved)
+
+
 def clean():
     if any(m.split(".")[0] == "vllm_ascend_hotswap" for m in sys.modules):
         raise RuntimeError("VAHS imported by stock vLLM")
@@ -20,8 +39,11 @@ class StockWorker:
 
 
 def main():
-    sys.path.insert(0, str(Path(__file__).parent))
+    sys.path.extend(ascend_paths(os.environ.pop("ASCEND_STOCK_PYTHONPATH", "")))
+    sys.path.append(str(Path(__file__).parent))  # stock.StockWorker in spawned workers
     from vllm import LLM, SamplingParams
+
+    clean()
 
     kw, prompts = json.loads(sys.stdin.readline())
     engine = LLM(**kw, worker_extension_cls="stock.StockWorker")

@@ -9,7 +9,7 @@ from vllm_ascend_hotswap.core.graph_bank import reclaim_memory
 from vllm_ascend_hotswap.core.types import to_wire
 from . import probes, metrics
 from .common import atomic, require
-from .live import intent,read
+from .live import intent, read, reduced_graph_probes
 
 
 def equivalent(index=0,norm=False):
@@ -188,13 +188,12 @@ async def w1_tp2_suite(s):
             )
             atomic(f"HW-06/{name}-{i}.json",row)
     caps=(await s.tx.inspect())[0].capabilities
-    negative=[dict(s.base[2],id=f"excluded-{i}",excluded_descriptor=key)
-              for key,desc in caps.descriptors.items() if desc[1]==4 for i in range(3)]
-    require(len(negative)==3,"excluded descriptor")
+    probes_hw07 = reduced_graph_probes(s.base, caps.descriptors, repeats=3)
+    require(sum("excluded_descriptor" in p for p in probes_hw07) == 3, "excluded descriptor")
     for i in range(5):
         update={"cuda_graph_bs":[1,2]}
         change=intent(modules=(equivalent(i),),launch_updates=update)
-        a=await s.switch(change,[*s.base[:2],*negative,s.base[-1]])
+        a=await s.switch(change, probes_hw07)
         require(s.rpc("runtime")==[update]*2,"rank readback mismatch")
         atomic(f"HW-07/compound-{i}.json",dict(apply=a,rollback=await s.switch()))
     refs={r["name"]:NativeArtifactRef(**r) for r in read("native/manifest")}
