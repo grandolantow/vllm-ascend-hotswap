@@ -520,6 +520,20 @@ class VllmWorker(Worker):
             eager,
             sizes,
             not eager,
+            supports_online_shadow_prepare=not eager
+            and (
+                (mode == "0" and os.getenv("VAHS_ENABLE_SHADOW") == "1")
+                or (
+                    mode == "3"
+                    and bool(os.getenv("VAHS_SHADOW_FACTORY"))
+                    and bool(os.getenv("VAHS_CANN_VERSION"))
+                    and isinstance(compiler, NativeCompilerCacheHook)
+                    and isinstance(compiler.observe, ScopedVllmBackendObserver)
+                    and callable(
+                        getattr(getattr(torch, "compiler", None), "load_compiled_function", None)
+                    )
+                )
+            ),
             supports_compiler_invalidation=compiler is not None,
             compiled_lowered_ops=ops,
             max_banks=max_banks,
@@ -1302,6 +1316,12 @@ class VllmWorker(Worker):
             self._deferred = None
         if getattr(self, "native_meta", ()) and not self.plan.rollback:
             items = [native_binding(self, m) for m in self.native_meta]
+            occupied = {(id(o), k) for o, k, _ in self.binder.previous[0]}
+            for item in items:
+                for o, k, _ in item.changes:
+                    if (id(o), k) in occupied:
+                        raise ConsistencyError("conflicting native binding")
+                    occupied.add((id(o), k))
             self.binder.staged.extend(items)
             for item in items:
                 self.binder.previous[0].extend((o, k, vars(o)[k]) for o, k, _ in item.changes)
@@ -1347,6 +1367,8 @@ class VllmWorker(Worker):
                 and isinstance(hook.observe, ScopedVllmBackendObserver)
                 and not comparable(before, before)
             ):
+                if self.sealed:
+                    raise ConsistencyError("shadow requires prior Base FX calibration")
                 # Sample only under the transaction fence, with the original bindings.
                 hook.invalidate_regions([digest(before)], (), clean=True)
                 try:
@@ -1423,7 +1445,13 @@ class VllmWorker(Worker):
                     else [self.target, *[m.new_source for m in self.intent.modules]],
                     self.plan.affected_symbols,
                     **(
-                        {"clean": getattr(self, "clean", False), "after_reset": after_reset}
+                        {
+                            "clean": getattr(self, "clean", False),
+                            "after_reset": after_reset,
+                            "sealed": self.sealed[int(self.clean)]
+                            if getattr(self, "sealed", ())
+                            else None,
+                        }
                         if isinstance(self.hook, NativeCompilerCacheHook)
                         else ({"after_reset": after_reset} if isinstance(self, VllmWorker) else {})
                     ),
@@ -1445,7 +1473,13 @@ class VllmWorker(Worker):
                 if hasattr(self.hook, "assert_no_aot_bypass"):
                     self.hook.assert_no_aot_bypass()
                 ok, self.compiler = self.hook.verify_recompiled(before)
-                if self.compiler.aot_artifacts_loaded_delta:
+                from ..core.witness import valid_aot
+
+                if (
+                    not valid_aot(self.compiler)
+                    if hasattr(self.compiler, "compiler_source")
+                    else self.compiler.aot_artifacts_loaded_delta != 0
+                ):
                     raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
                 if not ok:
                     raise CompiledOpBypassError("invalid recompile")
@@ -1501,6 +1535,9 @@ class VllmWorker(Worker):
         self.install()
         self.flush()
 
+    def observe_policy(self):
+        self.verify_stack.patch(self.runner, "sampler", _Sampler(self, self.runner.sampler))
+
     def install(self):
         self.slots = self.next_slots
         if "policy" in self.plan.affected_slots:
@@ -1515,7 +1552,7 @@ class VllmWorker(Worker):
         if "policy" in self.plan.affected_slots:
             if self.verify_stack is None:
                 self.verify_stack = HookStack()
-            self.verify_stack.patch(self.runner, "sampler", _Sampler(self, self.runner.sampler))
+            self.observe_policy()
         if self.plan.recapture_decode_graph and self.bank.captured_digest != slot_digest(self.slots):
             raise ConsistencyError("graph/code digest mismatch")
 
@@ -1667,6 +1704,14 @@ class HybridRsiVllmExtension(SleepExtension):
                 return True
             if op == "observe_close":
                 worker.strip()
+                return True
+            if op == "background":
+                from .shadow_compiler import background
+
+                return background(worker, *args)
+            if op == "strip_trial":
+                if worker._active_tx_id == args[0]:
+                    worker.strip()
                 return True
             if op == "discard_shadow":
                 if worker.shadow and worker.shadow[0].tx_id == args[0]:
@@ -1840,6 +1885,8 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
         if op in ("pause", "resume"):
             self._acks(rows)
             self.paused = op == "pause"
+        if op in ("trial_open", "trial_start", "trial_stop"):
+            self.paused = False
         self.last[op] = rows
         return rows
 

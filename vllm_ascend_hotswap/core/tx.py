@@ -7,6 +7,7 @@ import sqlite3
 from time import monotonic_ns, time, time_ns
 from uuid import uuid4
 
+from .trial import TrialLifecycle
 from .graph_bank import _malloc_trim
 from .tiering import plan_patch, reverse_intent
 from .types import (
@@ -32,6 +33,7 @@ from .witness import WitnessGate, index_ranks, fresh, parity
 _SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=FULL;
+CREATE TABLE IF NOT EXISTS trials(tx TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- controller_term, current_epoch
 CREATE TABLE IF NOT EXISTS versions(id TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS head(singleton INTEGER PRIMARY KEY CHECK(singleton=1), version TEXT NOT NULL, epoch INTEGER NOT NULL);
@@ -43,13 +45,14 @@ CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL
 """
 
 
-class HotSwapTransactionController:
+class HotSwapTransactionController(TrialLifecycle):
     def __init__(
         self, adapter, db_path=":memory:", *, base_version="Base", timeout=90, max_events_rows=2000
     ):
         if type(max_events_rows) is not int or max_events_rows < 1:
             raise ValueError("invalid retention")
         self.max_events_rows = max_events_rows
+        self.next_key = None
         self.adapter, self.timeout = adapter, timeout
         self.ranks = frozenset(adapter.ranks)
         self.participants = digest(sorted((0, r) for r in self.ranks))
@@ -67,6 +70,7 @@ class HotSwapTransactionController:
         )
 
     def close(self):
+        self._forget()
         self.db.close()
 
     def _reclaim_database(self):
@@ -111,6 +115,7 @@ class HotSwapTransactionController:
         self._check_term()
         self.env = replace(self.env, cmd_seq=self.env.cmd_seq + 1)
         reply = await asyncio.wait_for(method(self.env, *args, **kwargs), self.timeout)
+        self._check_term()
         if isinstance(reply, (dict, bool)) and not strict_rpc_ok(reply):
             raise ConsistencyError("negative utility acknowledgement")
         return reply
@@ -215,6 +220,64 @@ class HotSwapTransactionController:
             raise ConsistencyError("unknown version")
         return json.loads(row[0])
 
+    def _with_parents(self, intent):
+        base = self.head
+        parents = {}
+        cursor = base
+        while intent.native_artifacts and (prior := self.version(cursor)):
+            prev = parse_intent(prior["intent"])
+            for ref in prev.native_artifacts:
+                parents.setdefault(ref.target_symbol, ref)
+            cursor = prev.base_version
+        intent = replace(
+            intent,
+            parent_native_artifacts=tuple(
+                parents[r.target_symbol] for r in intent.native_artifacts if r.target_symbol in parents
+            ),
+        )
+        return intent
+
+    async def prepare_next(self, intent):
+        self._check_term()
+        if self.recovery_required or intent.base_version != self.head:
+            raise ConsistencyError("shadow parent unavailable")
+        if not self._identities():
+            await self.bootstrap()
+        key = digest(intent)
+        if self.next_key and self.next_key != key:
+            raise ConsistencyError("shadow busy")
+        self.next_key = key
+        try:
+            return await self._jobs("prepare_next", intent=to_wire(self._with_parents(intent)))
+        except BaseException:
+            await self.cancel_prepare()
+            raise
+
+    async def _jobs(self, action, **kwargs):
+        self._check_term()
+        rows = await self.adapter.background(action, dict(term=self.term, epoch=self.epoch, **kwargs))
+        self._check_term()
+        saved = self._identities()
+        if (
+            len(rows) != len(self.ranks)
+            or {r["rank"] for r in rows} != self.ranks
+            or any(r["incarnation"] != digest(saved[r["rank"]]) for r in rows)
+        ):
+            raise ConsistencyError("invalid shadow ranks")
+        if any(r.get("error") and "state" not in r for r in rows):
+            raise ConsistencyError(str(rows))
+        return rows
+
+    async def cancel_prepare(self):
+        rows = await self._jobs("cancel_prepare")
+        self.next_key = None
+        return rows
+
+    async def prepare_status(self):
+        if not self._identities():
+            await self.bootstrap()
+        return await self._jobs("prepare_status")
+
     async def apply(self, intent, *, probes=(), restore_probes=()):
         return await self._run(intent, "apply", probes, restore_probes)
 
@@ -269,31 +332,34 @@ class HotSwapTransactionController:
             raise ConsistencyError("strategy or bucket disagreement")
         return votes
 
-    async def _run(self, intent, kind, probes, restore_probes, target=None):
+    async def _run(self, intent, kind, probes, restore_probes, target=None, *, ttl=None, request_id=None):
         async with self.lock:
             start = monotonic_ns()
             probes = tuple(probes)
+            self._check_term()
+            request = digest([intent, probes, restore_probes, ttl]) if kind == "stage" else None
+            if request_id and (prior := self._record(request_id)):
+                if (
+                    prior["request"] != request
+                    or not prior.get("stage_receipt")
+                    or self.recovery_required
+                ):
+                    raise ConsistencyError("trial request conflict or unresolved")
+                return prior["stage_receipt"]
+            if self.trial:
+                raise ConsistencyError("trial already pending")
             rows = await self._inspect()
+            prepared = self.next_key is not None and self.next_key == digest(intent)
+            if prepared:
+                ready = await self.prepare_status()
+                if any(r["state"] != "READY" for r in ready):
+                    raise ConsistencyError("shadow not ready: " + str(ready))
             base = self.head
             caps = rows[0].capabilities
             if any(r.capabilities != caps for r in rows):
                 raise ConsistencyError("capabilities differ across ranks")
             if kind != "rollback":
-                parents = {}
-                cursor = base
-                while intent.native_artifacts and (prior := self.version(cursor)):
-                    prev = parse_intent(prior["intent"])
-                    for ref in prev.native_artifacts:
-                        parents.setdefault(ref.target_symbol, ref)
-                    cursor = prev.base_version
-                intent = replace(
-                    intent,
-                    parent_native_artifacts=tuple(
-                        parents[r.target_symbol]
-                        for r in intent.native_artifacts
-                        if r.target_symbol in parents
-                    ),
-                )
+                intent = self._with_parents(intent)
             body = json.loads(
                 canonical(
                     {"intent": intent, "slots": {**self.version(base).get("slots", {}), **intent.slots}}
@@ -301,6 +367,8 @@ class HotSwapTransactionController:
             )
             target = target or digest(body)
             self._start(target)
+            if request_id:
+                self.env = replace(self.env, tx_id=request_id)
             tx = self.env.tx_id
             try:
                 if not (
@@ -317,7 +385,7 @@ class HotSwapTransactionController:
                 rollback_of = self.version(base) if kind == "rollback" else None
                 plan = plan_patch(intent, caps, rollback_of=rollback_of)
                 if plan.recapture_clean_graph and (
-                    kind != "apply"
+                    kind not in ("apply", "stage")
                     or not plan.recapture_decode_graph
                     or any(len(r.resident_banks) > 1 or target in r.resident_banks for r in rows)
                 ):
@@ -325,7 +393,8 @@ class HotSwapTransactionController:
                         "clean recapture requires a single incumbent pool and a fresh graph"
                     )
                 if (
-                    plan.effective_tier == HotSwapTier.REJECT
+                    (kind == "stage" and plan.effective_tier >= 4)
+                    or plan.effective_tier == HotSwapTier.REJECT
                     or (plan.effective_tier == 4 and not caps.supports_l4_generation_swap)
                     or (kind == "prewarm" and plan.effective_tier != 2)
                 ):
@@ -341,9 +410,12 @@ class HotSwapTransactionController:
                     None,
                     (str(exc),),
                 )
+            if kind == "stage" and not prepared and hasattr(self.adapter, "background"):
+                await self._jobs("preflight", intent=to_wire(intent))
             manifest = dict(
                 body,
                 kind=kind,
+                prepared=prepared,
                 version=target,
                 restore=self.version(target) if kind == "rollback" else None,
                 rollback_of=rollback_of,
@@ -352,6 +424,17 @@ class HotSwapTransactionController:
                 self.db.execute("BEGIN IMMEDIATE")
                 self._check_term()
                 self.db.execute("INSERT INTO pending VALUES(1,?,?,?,?)", (tx, kind, target, time()))
+                if kind == "stage":
+                    self._write_trial(
+                        tx,
+                        state="PREPARING",
+                        parent=base,
+                        candidate=target,
+                        epoch=self.epoch,
+                        controller_term=self.term,
+                        manifest_digest=digest(manifest),
+                        request=request,
+                    )
                 self._event("begin", manifest)
             pause = None
             phase = {}
@@ -360,7 +443,13 @@ class HotSwapTransactionController:
             materialized = False
             votes = ()
             decided = False
-            shadow = caps.supports_online_shadow_prepare and plan.effective_tier <= 2
+            shadow = prepared or (
+                caps.supports_online_shadow_prepare
+                and plan.effective_tier <= 2
+                and kind in ("apply", "stage")
+            )
+            if prepared:
+                self.next_key = None
 
             async def timed(name, method, *args, **kw):
                 t = monotonic_ns()
@@ -390,10 +479,24 @@ class HotSwapTransactionController:
                 if any(r.pending_tx for r in arm.ranks):
                     raise RecoveryRequired("arm identity mismatch")
                 staging = True
-                if shadow and hasattr(self.adapter, "seal_shadow"):
+                if shadow:
                     sealed = await self._call(self.adapter.seal_shadow, base)
                     self._rows(sealed, "materialize", base)
                     self._compare(sealed)
+                    # Lazy stock adoption registers the exact already-serving Base
+                    # under pause. No new graph or dispatch change is permitted.
+                    initial = index_ranks(arm.ranks, self.ranks)
+                    if (
+                        plan.recapture_decode_graph
+                        and base == self.base_version
+                        and all(not v.resident_banks for v in votes)
+                        and all(
+                            r.resident_banks == initial[r.rank].bank_states == {base: "active"}
+                            and r.graph_map == initial[r.rank].graph_map
+                            for r in sealed
+                        )
+                    ):
+                        votes = [replace(r, resident_banks={base: "active"}) for r in votes]
                     if self._vote(sealed, plan) != self._vote(votes, plan):
                         raise ConsistencyError("shadow vote changed")
                 if not shadow:
@@ -482,32 +585,24 @@ class HotSwapTransactionController:
                             raise ConsistencyError("rollback logical identity mismatch")
                     verdict = report.verdict
                     decided = True
-                    with self.db:
-                        self.db.execute("BEGIN IMMEDIATE")
-                        self._check_term()
-                        self.head, self.epoch = target, self.env.target_epoch
-                        if kind != "rollback":
-                            self.db.execute(
-                                "INSERT OR IGNORE INTO versions VALUES(?,?)", (target, canonical(body))
-                            )
-                        self._save(report.ranks)
-                        if plan.recapture_clean_graph:
-                            self.db.execute(
-                                "INSERT INTO witnesses(tx,stage,body) VALUES(?,?,?)",
-                                (tx, "marked", canonical(marked)),
-                            )
-                        self.db.execute(
-                            "INSERT INTO witnesses(tx,stage,body) VALUES(?,?,?)",
-                            (tx, "active", canonical(report)),
+                    if kind == "stage":
+                        return await self._open_trial(
+                            body,
+                            plan,
+                            arm,
+                            report,
+                            restore_probes,
+                            ttl,
+                            start,
+                            pause,
+                            phase,
+                            marked if plan.recapture_clean_graph else None,
                         )
-                        self._event("decide_commit")
-                    done = await timed("commit_ms", self.adapter.transition, "commit", base, target)
-                    self._rows(done, "commit", target)
-                    self._compare(done)
-                    if plan.recapture_decode_graph:
-                        proved = {r.rank: r.graph_map for r in report.ranks}
-                        if any(r.graph_map != proved[r.rank] for r in done):
-                            raise RecoveryRequired("served graph changed after verification")
+                    commit_start = monotonic_ns()
+                    await self._commit_verified(
+                        body, report, plan, kind, marked=marked if plan.recapture_clean_graph else None
+                    )
+                    phase["commit_ms"] = (monotonic_ns() - commit_start) / 1e6
                 await self._call(self.adapter.resume)
                 with self.db:
                     self._event(
@@ -547,6 +642,11 @@ class HotSwapTransactionController:
                     sqlite3.Error,
                 )
                 # A transport failure can hide a partial pause even before prepare.
+                if prepared and not materialized:
+                    try:
+                        await self.cancel_prepare()
+                    except BaseException as failure:
+                        raise RecoveryRequired("shadow cleanup uncertain") from failure
                 if not staging and isinstance(exc, uncertain):
                     with self.db:
                         self._event("recovery_required", str(exc))
@@ -565,6 +665,8 @@ class HotSwapTransactionController:
                         raise RecoveryRequired(str(failure)) from failure
                     with self.db:
                         self._event("aborted_before_staging", str(exc))
+                        if kind == "stage":
+                            self._write_trial(tx, state="REJECTED", decision="abort")
                         self.db.execute("DELETE FROM pending")
                     self._reclaim_database()
                     raise
@@ -633,6 +735,8 @@ class HotSwapTransactionController:
                         await self._call(self.adapter.resume)
                         with self.db:
                             self._event("aborted", rst)
+                            if kind == "stage":
+                                self._write_trial(tx, state="RESTORED", decision="abort", restored=rst)
                             self.db.execute("DELETE FROM pending")
                         self._reclaim_database()
                     except BaseException as failure:
@@ -644,9 +748,39 @@ class HotSwapTransactionController:
                     self._event("recovery_required", str(exc))
                 raise RecoveryRequired(str(exc)) from exc
 
+    async def _commit_verified(self, body, report, plan, kind, evidence=None, marked=None):
+        tx, target, base = self.env.tx_id, self.env.manifest_digest, self.head
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self._check_term()
+            self.head, self.epoch = target, self.env.target_epoch
+            if kind != "rollback":
+                self.db.execute("INSERT OR IGNORE INTO versions VALUES(?,?)", (target, canonical(body)))
+            self._save(report.ranks)
+            if kind == "stage":
+                self._write_trial(tx, decision="commit", evidence_ref=evidence)
+            if marked is not None:
+                self.db.execute(
+                    "INSERT INTO witnesses(tx,stage,body) VALUES(?,?,?)",
+                    (tx, "marked", canonical(marked)),
+                )
+            self.db.execute(
+                "INSERT INTO witnesses(tx,stage,body) VALUES(?,?,?)",
+                (tx, "active", canonical(report)),
+            )
+            self._event("decide_commit")
+        done = await self._call(self.adapter.transition, "commit", base, target)
+        self._rows(done, "commit", target)
+        self.next_key = None
+        self._compare(done)
+        if plan.recapture_decode_graph:
+            proved = {r.rank: r.graph_map for r in report.ranks}
+            if any(r.graph_map != proved[r.rank] for r in done):
+                raise RecoveryRequired("served graph changed after verification")
+
     async def confirm_restart(self, *, probes=(), reset_to_base=True):
         async with self.lock:
-            if not self.pending:
+            if self.trial or not self.pending:
                 raise ConsistencyError("no pending transaction")
             self._start(self.head)
             rows = await self._call(
@@ -723,6 +857,8 @@ class HotSwapTransactionController:
                 self.db.execute("BEGIN IMMEDIATE")
                 self._check_term()
                 self._save(rows, head=recovery_version, epoch=epoch)
+                if self._record(self.pending[0]):
+                    self._write_trial(self.pending[0], state="RESTARTED", recovered_head=recovery_version)
                 self._event(
                     "restart_confirmed",
                     {
@@ -739,18 +875,65 @@ class HotSwapTransactionController:
 
 
 class SyncHotSwapController:
+    """Keep a single event loop and SQLite owner alive between synchronous calls."""
+
     def __init__(self, *args, **kwargs):
-        self.controller = HotSwapTransactionController(*args, **kwargs)
+        from threading import Thread
+
         self.loop = asyncio.new_event_loop()
-        if not self.controller.pending:
-            self.loop.run_until_complete(self.controller.bootstrap())
+        self.thread = Thread(target=self.loop.run_forever, daemon=True, name="vahs-controller")
+        self.thread.start()
+
+        async def start():
+            controller = HotSwapTransactionController(*args, **kwargs)
+            try:
+                if not controller.pending:
+                    await controller.bootstrap()
+            except BaseException:
+                controller.close()
+                raise
+            return controller
+
+        try:
+            self.controller = self._submit(start())
+        except BaseException:
+            self._shutdown()
+            raise
+
+    def _submit(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, self.loop).result()
 
     def __getattr__(self, key):
-        method = getattr(self.controller, key)
-        if asyncio.iscoroutinefunction(method):
-            return lambda *a, **kw: self.loop.run_until_complete(method(*a, **kw))
-        return method
+        async def lookup():
+            return getattr(self.controller, key)
+
+        value = self._submit(lookup())
+        if not callable(value):
+            return value
+
+        async def invoke(*args, **kw):
+            result = value(*args, **kw)
+            return await result if asyncio.iscoroutine(result) else result
+
+        return lambda *args, **kw: self._submit(invoke(*args, **kw))
+
+    def _shutdown(self):
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join()
+        self.loop.close()
 
     def close(self):
-        self.controller.close()
-        self.loop.close()
+        if self.loop.is_closed():
+            return
+
+        async def finish():
+            async with self.controller.lock:
+                timer = self.controller.timer
+                self.controller.close()
+            if timer:
+                await asyncio.gather(timer, return_exceptions=True)
+
+        try:
+            self._submit(finish())
+        finally:
+            self._shutdown()

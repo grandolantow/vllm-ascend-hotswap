@@ -14,7 +14,17 @@ from .types import (
 from dataclasses import dataclass
 
 TransitionOp = Literal["inspect", "activate", "clean", "commit", "abort"]
-WitnessStage = Literal["arm", "post_apply", "active", "restored", "restart"]
+WitnessStage = Literal[
+    "arm",
+    "post_apply",
+    "active",
+    "restored",
+    "restart",
+    "trial_open",
+    "trial_start",
+    "trial_stop",
+    "trial_check",
+]
 
 
 @runtime_checkable
@@ -115,6 +125,7 @@ class ShadowPreparableAdapter(Protocol):
     async def shadow_prepare(
         self, envelope: TxEnvelope, base_version: str, target_manifest: dict[str, Any], plan: PlanResult
     ) -> list[RankReceipt]: ...
+    async def seal_shadow(self, envelope: TxEnvelope, base_version: str) -> list[RankReceipt]: ...
     async def discard_shadow(self, tx_id: str) -> None: ...
 
 
@@ -163,6 +174,7 @@ class CommandFence:
         self.tx = None
         self.paused = None
         self.closed = set()
+        self.trial = None
 
     def check(self, env, op, *, replace=False):
         if env.participant_set_digest != self.participants or env.controller_term < self.term:
@@ -171,6 +183,15 @@ class CommandFence:
             raise FencedError("completed transaction or invalid sequence")
         if env.target_epoch != env.base_epoch + 1:
             raise FencedError("invalid epoch")
+        if (
+            op == "trial_open"
+            and self.trial
+            or op in ("trial_start", "trial_stop", "trial_check")
+            and self.trial != env.tx_id
+        ):
+            raise FencedError("invalid trial transition")
+        if self.trial and not replace and (env.tx_id != self.trial or env.controller_term != self.term):
+            raise FencedError("trial owned by another command")
         if self.tx == env.tx_id and (env.cmd_seq <= self.seq or self.manifest != env.manifest_digest):
             raise FencedError("out-of-order command or manifest change")
         if self.paused and self.paused != env.tx_id and not replace:
@@ -195,10 +216,14 @@ class CommandFence:
         if op == "pause" or replace:
             self.paused = env.tx_id
         if replace:
+            self.trial = None
             self.epoch = env.base_epoch
         if op == "commit":
             self.epoch = env.target_epoch
+        if op in ("trial_open", "trial_start", "trial_stop"):
+            self.trial, self.paused = env.tx_id, None
         if op == "resume":
+            self.trial = None
             self.paused = None
             if self.epoch == env.target_epoch:
                 self.closed.clear()

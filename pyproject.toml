@@ -22,3 +22,9 @@ include = ["vllm_ascend_hotswap*"]
 
 [tool.ruff]
 line-length = 106
+
+[project.entry-points."vllm.general_plugins"]
+vahs_engine_hooks = "vllm_ascend_hotswap.plugins.general:register"
+
+[project.entry-points."vllm.endpoint_plugins"]
+vahs_control = "vllm_ascend_hotswap.plugins.endpoint:VahsControlEndpointPlugin"

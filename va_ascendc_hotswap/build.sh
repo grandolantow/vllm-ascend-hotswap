@@ -1,5 +1,6 @@
 #!/bin/bash
 set -eu
+export TORCH_DEVICE_BACKEND_AUTOLOAD=0 ASCEND_RT_VISIBLE_DEVICES=""
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 p=$(python3 -c 'import sysconfig;print(sysconfig.get_path("purelib"))')
 c=""
@@ -26,14 +27,24 @@ for inc in "$c/asc/include" "$c/aarch64-linux/asc/include" "$c/include/ascendc" 
     [[ ! -d "$inc" ]] || includes+=("-I$inc")
 done
 mkdir -p "$1"
+private=${2:-}
 set -- "$(realpath "$1")"
 export PYTHONPATH="$SCRIPT_DIR/..${PYTHONPATH:+:$PYTHONPATH}"
-abi_output=$(python3 -c 'from vllm_ascend_hotswap.adapters.native import compute_runtime_abi_tag; print(compute_runtime_abi_tag())')
+abi_output=$(python3 -c 'from vllm_ascend_hotswap.adapters.native import compute_runtime_abi_tag; print(compute_runtime_abi_tag(offline=True))')
 abi=$(grep -m1 '^vahs1-[^[:space:]]*$' <<< "$abi_output") || {
     echo "ERROR: missing VAHS runtime ABI tag" >&2
     exit 1
 }
 cxx=$(python3 -c 'import torch; print(int(torch._C._GLIBCXX_USE_CXX11_ABI))')
+if [[ "$private" != --private-build ]]; then
+    compiler_status=0
+    compiler_version=$("${BISHENG:-$c/bin/bisheng}" --version "${includes[@]}") || compiler_status=$?
+    if ((compiler_status)); then
+        echo "$compiler_version"
+        exit "${compiler_status:-1}"
+    fi
+    exec python3 -m vllm_ascend_hotswap.adapters.native_build "$SCRIPT_DIR/build.sh" "$1" "$abi" "$cxx" "$compiler_version" "$arch"
+fi
 tmp=$(mktemp -d "$1/.build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 for spec in v1_exact:256:37:0 v2_causal_scale:256:37:1 v3_retiled_exact:128:64:0; do

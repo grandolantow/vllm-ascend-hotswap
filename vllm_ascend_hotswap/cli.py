@@ -37,6 +37,7 @@ _COLLECTIVE_RPC_ACTIONS = frozenset(
     {
         "ping",
         "operator_probe",
+        "profile_detach",
         "inspect_targets",
         "hot_code",
         "revert",
@@ -50,7 +51,7 @@ _COLLECTIVE_RPC_ACTIONS = frozenset(
 )
 
 
-def attach_control(app: Any) -> Any:
+def attach_control(app: Any, *, native=False) -> Any:
     """Register the token-authenticated `/orsi/control` RPC route on a vLLM FastAPI app."""
     token = setting("CONTROL_TOKEN", "")
     if not token:
@@ -68,6 +69,8 @@ def attach_control(app: Any) -> Any:
         db.close()
     if hasattr(app, "add_middleware"):
         built = getattr(app, "middleware_stack", None) is not None
+        if built and native:
+            raise RuntimeError("late native plugin attachment")
         if built:
             app.middleware_stack = None
         app.add_middleware(AdmissionMiddleware, gate=gate)
@@ -91,6 +94,33 @@ def attach_control(app: Any) -> Any:
                 raise HTTPException(503, "RECOVERY_REQUIRED")
             if gate.sleeping and action not in ("wake_up", "is_sleeping"):
                 raise HTTPException(409, "sleeping")
+            controller = getattr(app.state, "vahs", None)
+            if (
+                controller
+                and controller.trial
+                and action
+                not in (
+                    "tx_status",
+                    "tx_commit",
+                    "tx_abort",
+                    "tx_observe_start",
+                    "tx_observe_stop",
+                    "tx_stage",
+                    "tx_prepare_next",
+                    "tx_cancel_prepare",
+                    "tx_prepare_status",
+                    "ping",
+                    "get_sched",
+                    "get_stats",
+                    "check_cleanliness",
+                    "rss_anatomy",
+                    "profile_start",
+                    "profile_stop",
+                    "profile_detach",
+                    "verify_weight_content_digest",
+                )
+            ):
+                raise HTTPException(409, "trial already pending")
             try:
                 if action in ("hotswap_control", "hybridrsi_control"):
                     action = command.get("op")
@@ -120,7 +150,7 @@ def attach_control(app: Any) -> Any:
                 if action.startswith("tx_"):
                     path = os.path.join(setting("CMD_DIR"), "vahs.sqlite")
                     result = await transaction(app, gate, client, command, path)
-                    if app.state.vahs.pending:
+                    if app.state.vahs.recovery_required:
                         gate.failed = True
                     if action in ("tx_apply", "tx_rollback", "tx_prewarm", "tx_confirm_restart"):
                         result["drain_receipt"] = gate.receipt
@@ -167,7 +197,7 @@ def attach_control(app: Any) -> Any:
                 gate.failed = True
                 raise
             finally:
-                if hasattr(app.state, "vahs") and app.state.vahs.pending:
+                if hasattr(app.state, "vahs") and app.state.vahs.recovery_required:
                     gate.failed = True
                 if not gate.sleeping or gate.failed:
                     gate.open.set()
@@ -315,6 +345,7 @@ def attach_control(app: Any) -> Any:
 
         raise HTTPException(status_code=400, detail=f"Unsupported control action: {action}")
 
+    app.add_api_route("/vahs/v2/control", control, methods=["POST"])
     app.add_api_route("/orsi/control", control, methods=["POST"])
     return app
 
@@ -337,6 +368,19 @@ def _run_headless_worker() -> None:
 
 
 def main() -> None:
+    import logging
+
+    if os.getenv("VAHS_ENABLED") == "1":
+        from .plugins.endpoint import detect_mode
+
+        if detect_mode() != "compat":
+            raise RuntimeError("native endpoint available, use vllm serve")
+        os.environ["VAHS_PLUGIN_MODE"] = "compat"
+        from .plugins.general import register
+
+        register()
+    else:
+        logging.getLogger(__name__).warning("plugin_mode=compat explicit legacy launcher")
     if "--headless" in sys.argv[1:]:
         _run_headless_worker()
         return

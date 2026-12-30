@@ -19,9 +19,17 @@ from ..core.types import ConsistencyError, NativeArtifactRef
 from ..core.binding import StagedBindings, scan_references
 
 
-def compute_runtime_abi_tag():
+def compute_runtime_abi_tag(*, offline=False):
     import torch
-    import torch_npu
+
+    if offline:
+        from importlib.metadata import version
+
+        npu_version = version("torch-npu")
+    else:
+        import torch_npu
+
+        npu_version = torch_npu.__version__
 
     def mm(v):
         return re.match(r"\d+\.\d+", v).group()
@@ -57,7 +65,7 @@ def compute_runtime_abi_tag():
             "cannot identify CANN version, set VAHS_CANN_VERSION", server_untouched=True
         )
     arch = os.getenv("VAHS_NPU_ARCH", os.getenv("NPU_ARCH", "dav-3510")).replace("-", "")
-    return f"vahs1-{sys.platform}-{platform.machine()}-py{sys.version_info.major}{sys.version_info.minor}-pt{mm(torch.__version__)}-cxx11abi{int(torch._C._GLIBCXX_USE_CXX11_ABI)}-npu{mm(torch_npu.__version__)}-cann{mm(cann)}-{arch}"
+    return f"vahs1-{sys.platform}-{platform.machine()}-py{sys.version_info.major}{sys.version_info.minor}-pt{mm(torch.__version__)}-cxx11abi{int(torch._C._GLIBCXX_USE_CXX11_ABI)}-npu{mm(npu_version)}-cann{mm(cann)}-{arch}"
 
 
 def require(condition, reason):

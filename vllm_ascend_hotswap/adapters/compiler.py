@@ -233,6 +233,7 @@ class ScopedVllmBackendObserver:
         self.matches = Counter()
         self.nodes, self.slots = {}, []
         self.slot_regions = {}
+        self.live_calls = 0
 
     def restore(self, regions, matches, nodes=None, slots=()):
         self.nodes, self.slots = nodes or {}, list(slots)
@@ -248,7 +249,10 @@ class ScopedVllmBackendObserver:
         self.nodes, self.slots = {}, []
         self.slot_regions = {}
 
+        self.live_calls = 0
+
         def traced(backend, graph, *args, **kw):
+            self.live_calls += 1
             key = str(len(self.regions))
             first_slot = len(self.slots)
             fingerprint, matches = _analyze_fx_graph(
@@ -350,6 +354,9 @@ class NativeCompilerCacheHook:
         self.last_invalidation = None
         self._undo = ExitStack()
         self._policy_undo = None
+        self.shadow_hits = 0
+        self.shadow_sha = ""
+        self.expected_units = 0
         self._loader_guard = None
         self._last_targets = []
         self._boot_aot_allow = {}
@@ -371,7 +378,9 @@ class NativeCompilerCacheHook:
     def detect_lowered_ops(self, symbols):
         return [op for op in self.ops if any(op in s for s in symbols)]
 
-    def invalidate_regions(self, affected_modules, affected_symbols, *, clean=False, after_reset=None):
+    def invalidate_regions(
+        self, affected_modules, affected_symbols, *, clean=False, after_reset=None, sealed=None
+    ):
         import torch
         from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper, reset_compile_wrapper
         from vllm.config import set_current_vllm_config
@@ -490,11 +499,56 @@ class NativeCompilerCacheHook:
                     after_reset()
                 self.counters = torch._dynamo.utils.counters
                 self.before = self._counts()
+                self.authorized = None
+                self.shadow_sha = ""
+                self.shadow_hits = 0
+                self.expected_units = 0
+                load = getattr(getattr(torch, "compiler", None), "load_compiled_function", None)
                 self.guard_loaders(self._policy_undo)
                 self.aot_loaded_before = self._loaded()
+                if sealed:
+                    import io
+                    from vllm.compilation.decorators import maybe_use_cudagraph_partition_wrapper
+
+                    manifest, payload = sealed
+                    if (
+                        len(wrappers) != 1
+                        or manifest["expected_load_units"] != 1
+                        or manifest["clean_flag"] is not clean
+                        or manifest["compilation_mode"] != self.mode
+                        or hashlib.sha256(payload).hexdigest() != manifest["artifact_sha256"]
+                    ):
+                        raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
+                    fx = manifest["fx"]
+                    self.observe.restore(
+                        fx["regions"].copy(), Counter(fx["matches"]), fx["nodes"], fx["slots"]
+                    )
+                    self.observe.slot_regions = {int(k): set(v) for k, v in fx["slot_regions"].items()}
+                    self.shadow_sha = manifest["artifact_sha256"]
+                    self.shadow_fx = manifest["canonical_fx_digest"]
+                    wrapper = wrappers[0]
+                    self.authorized = load(io.BytesIO(payload), f_globals=wrapper.forward.__globals__)
+                    with maybe_use_cudagraph_partition_wrapper(wrapper.vllm_config):
+                        self.authorized._artifacts.compiled_fn.finalize_loading(wrapper.vllm_config)
+                    if not callable(self.authorized):
+                        raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
+                    self.expected_units = manifest["expected_load_units"]
+                    self.shadow_hits += 1
+                    self.authorized_owner = wrapper
+                    invoked = []
+
+                    def canary(*args, **kwargs):
+                        invoked.append(True)
+                        return self.authorized(*args, **kwargs)
+
+                    wrapper.aot_compiled_fn = canary
                 middle = monotonic_ns()
                 self.runner._dummy_run(32)
                 torch.npu.synchronize()
+                if sealed:
+                    if not invoked or wrapper.aot_compiled_fn is not canary:
+                        raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
+                    wrapper.aot_compiled_fn = self.authorized
                 delta = self.assert_no_aot_bypass(targets)
         except BaseException:
             self.restore()
@@ -504,6 +558,10 @@ class NativeCompilerCacheHook:
         self.epoch += 1
         self.last_invalidation = {
             "aot_artifacts_loaded_delta": delta,
+            "verified_shadow_aot_loaded_delta": self.shadow_hits,
+            "boot_aot_loaded_delta": 0,
+            "unattributed_aot_loaded_delta": delta - self.shadow_hits,
+            "shadow_artifact_sha256": self.shadow_sha,
             "wrappers_reset_count": len(wrappers),
             "aot_compile_disabled_count": len(targets),
             "cache_dir": self.config.cache_dir,
@@ -516,12 +574,12 @@ class NativeCompilerCacheHook:
     def guard_loaders(self, stack):
         from vllm.compilation.counter import compilation_counter
 
-        if hasattr(compilation_counter, "num_aot_artifacts_loaded"):
-            return
         import torch
 
         compiler = getattr(torch, "compiler", None)
         if not callable(getattr(compiler, "load_compiled_function", None)):
+            if hasattr(compilation_counter, "num_aot_artifacts_loaded"):
+                return
             raise CompilerInvalidationError("missing AOT load telemetry")
         guard = [0]
         self._loader_guard = guard
@@ -550,14 +608,28 @@ class NativeCompilerCacheHook:
 
     def assert_no_aot_bypass(self, targets=None) -> int:
         delta = self._loaded() - self.aot_loaded_before
-        if delta or any(
-            getattr(m, "_allow_aot_compile", False) is not False
-            or getattr(m, "was_aot_compile_fn_loaded_from_disk", False) is True
-            or getattr(m, "aot_compiled_fn", None) is not None
-            for m in (self._last_targets if targets is None else targets)
+        allowed = getattr(self, "authorized", None)
+        if (
+            delta
+            or (self._loader_guard and self._loader_guard[0])
+            or (
+                allowed is not None
+                and (
+                    self._counts() != self.before
+                    or self.observe.live_calls
+                    or digest(self.observe.regions) != self.shadow_fx
+                )
+            )
+            or any(
+                getattr(m, "_allow_aot_compile", False) is not False
+                or getattr(m, "was_aot_compile_fn_loaded_from_disk", False) is True
+                or getattr(m, "aot_compiled_fn", None)
+                is not (allowed if m is getattr(self, "authorized_owner", None) else None)
+                for m in (self._last_targets if targets is None else targets)
+            )
         ):
             raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD", server_untouched=False)
-        return delta
+        return delta + getattr(self, "shadow_hits", 0)
 
     def has_snapshot(self, version):
         return version in self._versions
@@ -573,6 +645,14 @@ class NativeCompilerCacheHook:
         mode = _compilation_mode(self.config.mode)
         scoped = isinstance(self.observe, ScopedVllmBackendObserver)
         same = comparable(before_fingerprints, after["regions"]) if scoped else True
+        unexpected = self._loaded() - self.aot_loaded_before
+        boot = min(
+            max(unexpected, 0),
+            sum(
+                getattr(m, "was_aot_compile_fn_loaded_from_disk", False) is True
+                for m in self._last_targets
+            ),
+        )
         w = CompilerWitness(
             self.mode,
             mode,
@@ -582,11 +662,17 @@ class NativeCompilerCacheHook:
             digest(after["regions"]),
             graphs,
             breaks,
-            after.get("compilations", 0),
+            self.observe.live_calls if self.shadow_hits else after.get("compilations", 0),
             after.get("cache_hit", False),
             after.get("piecewise_subgraphs", 0),
             after.get("fusion_matches", {}),
-            aot_artifacts_loaded_delta=self._loaded() - self.aot_loaded_before,
+            aot_artifacts_loaded_delta=unexpected + self.shadow_hits,
+            boot_aot_loaded_delta=boot,
+            unattributed_aot_loaded_delta=unexpected - boot,
+            verified_shadow_aot_loaded_delta=self.shadow_hits,
+            expected_shadow_units=self.expected_units,
+            shadow_artifact_sha256=self.shadow_sha,
+            compiler_source="verified_shadow" if self.shadow_hits else "fresh_compile",
             wrappers_reset_count=self.last_invalidation["wrappers_reset_count"],
             before_domain="fx_ir" if same else "incomparable",
             region_domain="fx_ir",
@@ -607,10 +693,11 @@ class NativeCompilerCacheHook:
                 )
             )
             and w.production_compatible
-            and not w.aot_artifacts_loaded_delta
+            and w.aot_artifacts_loaded_delta == self.shadow_hits
             and not w.compile_cache_hit
             and (
                 not isinstance(self.observe, ScopedVllmBackendObserver)
+                or self.shadow_hits
                 or w.backend_compilations_delta > 0
             )
             and not breaks
@@ -622,6 +709,7 @@ class NativeCompilerCacheHook:
         self._policy_undo = None
 
     def restore(self):
+        self.authorized = self.authorized_owner = None
         self._undo.close()
         if self.build_cache:
             self.build_cache.finish(False)
@@ -650,6 +738,7 @@ class NativeCompilerCacheHook:
     def commit(self, version, rollback_of=None):
         # Preserve the canary's callable and cleared stale AOT handle. Only an
         # abort may rewind wrapper state. Only Base may load boot artifacts.
+        self.authorized = self.authorized_owner = None
         self.close_policy()
         if self.build_cache:
             self.build_cache.finish(True)

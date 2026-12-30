@@ -1,0 +1,436 @@
+"""One speculative job per rank. No transaction commands run on the build thread."""
+
+import ast
+import atexit
+import json
+import marshal
+import hashlib
+import os
+from pathlib import Path
+import signal
+import sys
+import tempfile
+import threading
+from time import monotonic
+from uuid import uuid4
+
+from ..core.binding import _reject_top_level_imperatives, scan_references, compile_slot
+from ..core.tiering import plan_patch, analyze_python_ast_diff
+from ..core.types import digest, canonical, ConsistencyError, parse_intent, to_wire
+from .artifact_store import ArtifactStore
+from .compiler_bank import configuration
+from .attach import assigned_devices
+from .compiler import validate_w8a8_fusions
+
+
+def check(condition, reason):
+    if not condition:
+        raise ConsistencyError(reason, server_untouched=True)
+
+
+def fusion_edges(tree):
+    """Track direct norm outputs through assignments to quant/rotary consumers."""
+    edges = []
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        values = {}
+
+        def classify(node):
+            if isinstance(node, ast.Name):
+                return values.get(node.id, "input")
+            if isinstance(node, ast.Subscript):
+                return classify(node.value)
+            if isinstance(node, ast.Call):
+                name = ast.unparse(node.func).lower()
+                if "rmsnorm" in name or "rms_norm" in name:
+                    return name
+                if isinstance(node.func, ast.Attribute) and node.func.attr in (
+                    "view",
+                    "reshape",
+                    "contiguous",
+                    "transpose",
+                ):
+                    return classify(node.func.value)
+            return "other"
+
+        for node in ast.walk(fn):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+                for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                    for t in ast.walk(target):
+                        if isinstance(t, ast.Name):
+                            values[t.id] = classify(node.value)
+            if isinstance(node, ast.Call):
+                name = ast.unparse(node.func).lower()
+                if any(k in name for k in ("rms_norm", "rmsnorm", "quant", "rope", "rotary")):
+                    edges.append(
+                        (
+                            fn.name,
+                            name,
+                            tuple(classify(x) for x in (*node.args, *(k.value for k in node.keywords))),
+                        )
+                    )
+    return edges
+
+
+def preflight(worker, intent):
+    plan = plan_patch(intent, worker.caps)
+    check(plan.effective_tier <= 3 and not plan.escaped_references, "unsupported shadow tier")
+    check(
+        intent.expected_ranks
+        in (None, frozenset(range(worker.logical.dp_size * worker.logical.tp_size))),
+        "wrong participants",
+    )
+    w8 = "w8a8" in worker.logical.model_ref.lower()
+    for key, source in intent.slots.items():
+        check(
+            key in {"policy", *(f"attention@{n}" for n in worker.caps.captured_buckets)}, "unknown slot"
+        )
+        _reject_top_level_imperatives(source)
+        for node in ast.parse(source).body:
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                ast.literal_eval(node.value)
+            elif isinstance(node, ast.FunctionDef):
+                check(
+                    not node.decorator_list and not node.args.defaults and not node.args.kw_defaults,
+                    "executable slot declaration",
+                )
+            else:
+                check(
+                    isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant),
+                    "unsupported slot declaration",
+                )
+        functions = [
+            f for f in ast.parse(source).body if isinstance(f, ast.FunctionDef) and f.name == "build"
+        ]
+        check(len(functions) == 1 and len(functions[0].args.args) == 1, "invalid build ABI")
+    for patch in intent.modules:
+        changed, removed, startup = analyze_python_ast_diff(patch.original_source, patch.new_source)
+        check(changed and not removed and not startup, "unsupported change")
+        _reject_top_level_imperatives(patch.new_source)
+        module = sys.modules.get(patch.module_name)
+        check(module is not None, "missing target module")
+        old, new = map(ast.parse, (patch.original_source, patch.new_source))
+        for node in new.body:
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and any(
+                isinstance(n, ast.Call) for n in ast.walk(node)
+            ):
+                raise ConsistencyError("imperative initializer")
+
+        def funcs(node, prefix=""):
+            for f in node.body:
+                if isinstance(f, ast.ClassDef):
+                    yield from funcs(f, prefix + f.name + ".")
+                elif isinstance(f, ast.FunctionDef):
+                    yield prefix + f.name, f
+
+        before, after = dict(funcs(old)), dict(funcs(new))
+        for name in changed:
+            *parents, k = name.split(".")
+            owner = module
+            for p in parents:
+                owner = vars(owner).get(p)
+                check(owner is not None, "missing target")
+            check(k in vars(owner), "missing target")
+            if name in before:
+                check(
+                    name in after
+                    and ast.dump(before[name].args) == ast.dump(after[name].args)
+                    and [ast.dump(n) for n in before[name].decorator_list]
+                    == [ast.dump(n) for n in after[name].decorator_list],
+                    "static ABI mismatch",
+                )
+            scan_references(
+                owner,
+                k,
+                worker.binding_instances(),
+                deferred_checks=[] if plan.requires_compiler_invalidation else None,
+            )
+        for node in ast.walk(new):
+            if isinstance(node, ast.Call):
+                check(
+                    not any(
+                        x in ast.unparse(node.func)
+                        for x in (
+                            "torch.library",
+                            "register_kernel",
+                            "register_fake",
+                            "custom_op",
+                            "register_dispatch",
+                        )
+                    ),
+                    "dispatcher registration",
+                )
+        if w8:
+            check(fusion_edges(old) == fusion_edges(new), "W8A8 AddRmsNormQuant/QKNormRoPE edge changed")
+    for ref in intent.native_artifacts:
+        from .native import native_locations
+
+        native_locations(
+            worker,
+            worker.native_verifier.verify_static(ref),
+            deferred_checks=[] if plan.requires_compiler_invalidation else None,
+        )
+    return plan
+
+
+def specification(worker, intent, term, epoch):
+    plan = preflight(worker, intent)
+    base = worker.old[0] if worker.fence.trial else worker.logical
+    check(
+        (base.version, worker.fence.epoch, worker.fence.term) == (intent.base_version, epoch, term),
+        "shadow CAS failed",
+    )
+    config = configuration(worker)
+    codes = [
+        hashlib.sha256(marshal.dumps(compile(src, "<vahs>", "exec", dont_inherit=True))).hexdigest()
+        for src in [*intent.slots.values(), *(m.new_source for m in intent.modules)]
+    ]
+    model = worker.cfg.model_config
+    npu = sys.modules.get("torch_npu")
+    shapes = {
+        k: dict(
+            shape=list(v.shape),
+            stride=list(v.stride()),
+            dtype=str(v.dtype),
+            format=int(npu.get_npu_format(v)) if npu else str(v.layout),
+        )
+        for k, v in worker.model.named_parameters()
+    }
+    parent = worker.old[2] if worker.fence.trial else worker.bank
+    inventory = parent.graph_map if parent else worker.boot_map
+    identity = dict(
+        graph_inventory=digest(inventory),
+        base_version=base.version,
+        parent_fingerprint=digest(base),
+        epoch=epoch,
+        term=term,
+        code_sha256=digest([codes, intent]),
+        config_sha256=digest(config),
+        model_identity=digest([base.config_sha256, shapes]),
+        rank_compatibility_key=digest([worker.identity, worker.fence.participants]),
+        **config["versions"],
+        CANN=os.getenv("VAHS_CANN_VERSION", ""),
+        arch=os.getenv("VAHS_NPU_ARCH", "dav-3510"),
+        backend=str(getattr(worker.cfg.compilation_config, "backend", "")),
+        compilation_mode=worker.caps.compilation_mode,
+        witness_schema=config["schema"],
+        descriptor_inventory=worker.caps.descriptors,
+        clean_flag=False,
+        factory=os.getenv("VAHS_SHADOW_FACTORY", ""),
+    )
+    if plan.requires_compiler_invalidation:
+        check(not intent.native_artifacts, "SHADOW_COMPILE_UNAVAILABLE: native binding")
+        check(
+            identity["factory"] and identity["CANN"] and worker.caps.supports_online_shadow_prepare,
+            "SHADOW_COMPILE_UNAVAILABLE",
+        )
+    wire = to_wire(intent)
+    for ref in wire["native_artifacts"] + wire["parent_native_artifacts"]:
+        ref.pop("path")
+    return dict(
+        identity=identity,
+        targets=list(plan.executable_targets),
+        model=model.hf_config.to_dict(),
+        parameters=shapes,
+        config=config,
+        intent=wire,
+        w8a8="w8a8" in base.model_ref.lower(),
+        aot=plan.requires_compiler_invalidation,
+        clean_pair=plan.recapture_clean_graph,
+    )
+
+
+def spawn(spec, path, device, cancel, deadline):
+    # posix_spawn starts a clean interpreter even in a serving process with initialized ACL.
+    env = {
+        **os.environ,
+        "ASCEND_RT_VISIBLE_DEVICES": "" if device is None else str(device),
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        "VLLM_CACHE_ROOT": str(path),
+        "TORCHINDUCTOR_CACHE_DIR": str(path),
+        "ASCEND_CACHE_PATH": str(path),
+    }
+    for k in tuple(env):
+        if k.startswith(("HCCL_", "OMPI_", "PMI_", "RANK_TABLE_", "VAHS_", "OPEN_RSI_")) and k not in (
+            "VAHS_SHADOW_FACTORY",
+            "VAHS_CANN_VERSION",
+            "VAHS_NPU_ARCH",
+        ):
+            env.pop(k)
+    for k in ("RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT", "LOCAL_RANK", "RSI_ALLOWED_CARDS"):
+        env.pop(k, None)
+    (path / "spec.json").write_text(canonical(spec))
+    argv = [
+        sys.executable,
+        "-m",
+        "vllm_ascend_hotswap.adapters.shadow_worker",
+        "cpu" if device is None else "device",
+        str(path),
+    ]
+    pid = os.posix_spawn(sys.executable, argv, env, setsid=True)
+    while True:
+        got, status = os.waitpid(pid, os.WNOHANG)
+        if got:
+            code = os.waitstatus_to_exitcode(status)
+            if code == 42 and not (path / "context-required").is_file():
+                raise ConsistencyError("unexpected compiler exit")
+            return code
+        if cancel.wait(0.05) or monotonic() >= deadline:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            finally:
+                os.waitpid(pid, 0)
+            raise TimeoutError("shadow cancelled or timed out")
+
+
+def compile_shadow(spec, cancel, deadline, device=None, run=spawn):
+    for dev in [None, device] if device is not None else [None]:
+        with tempfile.TemporaryDirectory(prefix="vahs-compile-") as tmp:
+            path = Path(tmp)
+            status = run(spec, path, dev, cancel, deadline)
+            if status == 42 and dev is None and not cancel.is_set():
+                continue
+            check(status == 0, "SHADOW_COMPILE_UNAVAILABLE")
+            units = []
+            for prefix in ("", "clean-") if spec["clean_pair"] else ("",):
+                fx = json.loads((path / (prefix + "fx.json")).read_text())
+                if spec["w8a8"]:
+                    validate_w8a8_fusions(fx["matches"])
+                units.append(((path / (prefix + "unit.aot")).read_bytes(), fx))
+            return units, "cpu" if dev is None else "device"
+    raise ConsistencyError("SHADOW_COMPILE_UNAVAILABLE")
+
+
+class ShadowJobs:
+    def __init__(self, device=None, compiler=compile_shadow, timeout=300):
+        self.store = ArtifactStore()
+        self.device, self.compiler, self.timeout = device, compiler, timeout
+        self.lock = threading.Lock()
+        self.job = self.thread = None
+        self.cancelled = threading.Event()
+        atexit.register(self.close)
+
+    def submit(self, spec):
+        key = digest(spec)
+        with self.lock:
+            if self.job and self.job["key"] == key and self.job["state"] in ("RUNNING", "READY"):
+                return self.job.copy()
+            check(not self.thread or not self.thread.is_alive(), "shadow busy")
+            self._clear()
+            self.cancelled.clear()
+            self.job = dict(job_id=uuid4().hex, key=key, state="RUNNING", bundles=[], started=monotonic())
+            self.thread = threading.Thread(
+                target=self._build, args=(json.loads(canonical(spec)),), daemon=True
+            )
+            self.thread.start()
+            return self.job.copy()
+
+    def _clear(self):
+        for key in list(self.store.registry):
+            self.store.discard(key)
+
+    def _build(self, spec):
+        deadline = monotonic() + self.timeout
+        try:
+            if not spec["aot"]:
+                for src in spec["intent"]["slots"].values():
+                    compile_slot(src)
+                for patch in spec["intent"]["modules"]:
+                    compile(patch["new_source"], patch["rel_path"], "exec", dont_inherit=True)
+            else:
+                units, path = self.compiler(spec, self.cancelled, deadline, self.device)
+                check(len(units) == 1 + int(spec["clean_pair"]), "incomplete compilation")
+                for i, (artifact, fx) in enumerate(units):
+                    identity = dict(spec["identity"], clean_flag=bool(i))
+                    with self.lock:
+                        check(not self.cancelled.is_set() and monotonic() < deadline, "cancelled")
+                        bundle = self.store.publish(identity, self.job["job_id"], artifact, fx)
+                        self.job.update(
+                            path=path,
+                            shadow_backend="cpu_fake" if path == "cpu" else "npu_context",
+                            fallback_reason="device context required" if path == "device" else None,
+                            bundles=[*self.job["bundles"], bundle],
+                        )
+            with self.lock:
+                check(not self.cancelled.is_set() and monotonic() < deadline, "cancelled")
+                self.job.update(state="READY", finished=monotonic())
+        except BaseException as exc:
+            with self.lock:
+                self._clear()
+                self.job.update(
+                    state="CANCELLED" if self.cancelled.is_set() else "FAILED",
+                    error=f"SHADOW_COMPILE_UNAVAILABLE: {exc}",
+                    bundles=[],
+                    finished=monotonic(),
+                )
+
+    def status(self):
+        with self.lock:
+            return dict(self.job or {"state": "EMPTY"})
+
+    def cancel(self):
+        self.cancelled.set()
+        if self.thread:
+            self.thread.join()
+        with self.lock:
+            self._clear()
+            if self.job:
+                self.job.update(state="CANCELLED", bundles=[])
+        return self.status()
+
+    def close(self):
+        self.cancel()
+        self.store.close()
+        atexit.unregister(self.close)
+
+    def seal(self, spec):
+        with self.lock:
+            check(
+                self.job and self.job["state"] == "READY" and self.job["key"] == digest(spec),
+                "shadow CAS failed",
+            )
+            return tuple(
+                self.store.open(key, dict(spec["identity"], clean_flag=bool(i)))
+                for i, key in enumerate(self.job["bundles"])
+            )
+
+
+def background(worker, action, request):
+    row = dict(
+        rank=worker.identity.rank,
+        incarnation=digest(worker.identity),
+        sync_compilations=worker.sync_compilations,
+    )
+    try:
+        return row | _background(worker, action, request)
+    except Exception as exc:
+        return row | dict(error=str(exc))
+
+
+def _background(worker, action, request):
+    check(
+        worker.fence.term == request["term"] and worker.fence.epoch == request["epoch"],
+        "stale job request",
+    )
+    if action == "preflight":
+        preflight(worker, parse_intent(request["intent"]))
+        return {"state": "VALID"}
+    jobs = getattr(worker, "jobs", None)
+    if not jobs:
+        device = None
+        if os.getenv("VAHS_SHADOW_DEVICE"):
+            device = int(os.environ["VAHS_SHADOW_DEVICE"])
+            check(
+                device in assigned_devices()
+                and (os.getenv("VAHS_ALLOWED_DEVICES") or os.getenv("RSI_ALLOWED_CARDS")),
+                "unauthorized shadow device",
+            )
+        worker.jobs = jobs = ShadowJobs(device)
+    if action == "prepare_next":
+        intent = parse_intent(request["intent"])
+        spec = specification(worker, intent, request["term"], request["epoch"])
+        return jobs.submit(spec)
+    if action == "cancel_prepare":
+        return jobs.cancel()
+    return jobs.status()

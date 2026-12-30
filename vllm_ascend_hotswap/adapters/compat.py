@@ -129,7 +129,12 @@ class RSIWorkerExtension(HybridRsiVllmExtension):
                 "dp_rank": int(getattr(getattr(self, "parallel_config", None), "data_parallel_rank", 0)),
             }
         if action == "operator_probe":
-            from orsi_operator_probe import execute_operator_probe
+            try:
+                from orsi_operator_probe import execute_operator_probe
+            except ModuleNotFoundError as error:
+                if error.name != "orsi_operator_probe":
+                    raise
+                return dict(ok=False, unsupported="operator_probe", rank=self.rank)
 
             result = execute_operator_probe(
                 command["spec"], str(self.device), pathlib.Path(root) / "operator_probe_sources"
@@ -194,7 +199,13 @@ class RSIWorkerExtension(HybridRsiVllmExtension):
             )
         if action == "verify_weight_content_digest":
             digest, ptrs = _sample_weights(self.model_runner.get_model(), sys.modules["torch"])
-            return dict(ok=bool(ptrs), rank=self.rank, param_count=len(ptrs), content_sha256=digest)
+            return dict(
+                ok=bool(ptrs),
+                rank=self.rank,
+                param_count=len(ptrs),
+                content_sha256=digest,
+                sample_scope="sampled_per_tensor",
+            )
         if action != "ping":
             raise ValueError(f"Unsupported worker control action: {action}")
 

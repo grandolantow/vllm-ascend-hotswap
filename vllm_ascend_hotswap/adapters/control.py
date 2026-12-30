@@ -69,7 +69,7 @@ class AdmissionMiddleware:
         g = self.gate
         if (
             scope["type"] not in ("http", "websocket")
-            or scope["path"] == "/orsi/control"
+            or scope["path"] in ("/orsi/control", "/vahs/v2/control")
             and scope["type"] == "http"
         ):
             return await self.app(scope, receive, send)
@@ -131,13 +131,24 @@ class AsyncVllmAscendHotSwapAdapter:
             rows = await self.hotswap_control(op, *args, **kwargs)
             if len(rows) != len(self.ranks):
                 raise RecoveryRequired("partial collective")
-            if op in ("pause", "resume", "install", "discard_shadow"):
+            if op in ("pause", "resume", "install", "discard_shadow", "strip_trial"):
                 if not all(map(strict_rpc_ok, rows)):
                     raise RecoveryRequired("negative worker acknowledgement")
                 return rows
             cls = (
                 RankWitness
-                if op in ("arm", "active", "restored", "post_apply", "restart")
+                if op
+                in (
+                    "arm",
+                    "active",
+                    "restored",
+                    "post_apply",
+                    "restart",
+                    "trial_open",
+                    "trial_check",
+                    "trial_start",
+                    "trial_stop",
+                )
                 else RankReceipt
             )
             return [from_wire(r, cls) for r in rows]
@@ -233,6 +244,31 @@ class AsyncVllmAscendHotSwapAdapter:
     async def prepare(self, env, *args):
         return await self.rpc("prepare", env, *args)
 
+    async def shadow_prepare(self, env, *args):
+        return await self.rpc("shadow_prepare", env, *args)
+
+    async def seal_shadow(self, env, base):
+        return await self.rpc("seal_shadow", env, base)
+
+    async def scheduler_evidence(self):
+        rows = await self.core.call_utility_all_async("orsi_get_sched")
+        if (
+            len(rows) != self.dp
+            or {r["dp_rank"] for r in rows} != set(range(self.dp))
+            or not all(map(strict_rpc_ok, rows))
+        ):
+            raise RecoveryRequired("incomplete scheduler sample")
+        return {r["dp_rank"]: r for r in rows}
+
+    async def background(self, action, request):
+        return await self.hotswap_control("background", action, request)
+
+    async def strip_trial(self, tx):
+        await self.rpc("strip_trial", tx)
+
+    async def discard_shadow(self, tx_id):
+        await self.rpc("discard_shadow", tx_id)
+
     async def materialize(self, env, *args):
         return await self.rpc("materialize", env, *args)
 
@@ -320,7 +356,15 @@ async def transaction(app, gate, client, command, path):
     action = command["action"]
     probes = command.get("probes", ())
     if action == "tx_status":
-        return dict(head=c.head, pending=bool(c.pending))
+        return c.status(command.get("tx_id"), detail=command.get("detail", False))
+    if action == "tx_prepare_next":
+        return await c.prepare_next(parse_intent(command["intent"]))
+    if action in ("tx_cancel_prepare", "tx_prepare_status"):
+        return await getattr(c, action[3:])()
+    if action == "tx_commit":
+        return await c.commit(command["tx_id"], evidence_ref=command["evidence_ref"])
+    if action in ("tx_abort", "tx_observe_start", "tx_observe_stop"):
+        return await getattr(c, action[3:])(command["tx_id"])
     if action == "tx_inspect":
         return to_wire(await c.inspect())
     if action == "tx_plan":
@@ -330,12 +374,22 @@ async def transaction(app, gate, client, command, path):
     if not probes:
         raise ConsistencyError("independent probe digests required")
     if action == "tx_confirm_restart":
-        result = await c.confirm_restart(probes=probes)
+        result = await c.confirm_restart(probes=probes, reset_to_base=command.get("reset_to_base", True))
         gate.failed = False
         return to_wire(result)
     restore = command.get("restore_probes", ())
     if not restore:
         raise ConsistencyError("restoration probes required")
+    if action == "tx_stage":
+        return to_wire(
+            await c.stage(
+                parse_intent(command["intent"]),
+                probes=probes,
+                restore_probes=restore,
+                ttl_s=command.get("ttl_s", 600),
+                tx_id=command.get("tx_id"),
+            )
+        )
     if action == "tx_rollback":
         return to_wire(await c.rollback(probes=probes, restore_probes=restore))
     if action != "tx_apply":

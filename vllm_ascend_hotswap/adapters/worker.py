@@ -52,6 +52,9 @@ class Worker:
         self.binder, self.stats = HotBinder(), CallCounters()
         self.replays = self.python_calls = self.materializations = 0
         self.evicted = None
+        self.sync_compilations = 0
+        self.sealed = ()
+        self.trial_hooks = None
         self.shadow = None
         self.plan = None
         self.runtime_history = {}
@@ -162,7 +165,11 @@ class Worker:
             self.banks.eviction_candidate(env.manifest_digest, prewarm=True)
         self.native_meta = ()
         if intent.native_artifacts:
-            if intent.modules or not getattr(self, "native_verifier", None):
+            if not getattr(self, "native_verifier", None) or any(
+                ref.target_symbol.partition(":")[0] == module.module_name
+                for module in intent.modules
+                for ref in intent.native_artifacts
+            ):
                 raise ConsistencyError(
                     "requires isolated native targets", server_untouched=True, needs_cold_restart=True
                 )
@@ -249,9 +256,13 @@ class Worker:
         if op == "shadow_prepare":
             import copy
 
-            if self.shadow or self._active_tx_id or plan.effective_tier > 2:
+            if self.shadow or self._active_tx_id or plan.effective_tier > 3:
                 raise ConsistencyError("transaction_already_pending")
             try:
+                if manifest.get("prepared") or manifest["kind"] == "stage":
+                    from .shadow_compiler import preflight
+
+                    preflight(self, parse_intent(manifest["intent"]))
                 vote = copy.copy(self).prepare(env, base, manifest, plan, shadow=True)
             except _PREPARE_ERRORS as exc:
                 return self._prepare_error(env, "prepare", exc, cpu_only=True)
@@ -278,17 +289,40 @@ class Worker:
             return snapshot
         if op == "inspect":
             return self.receipt(env, op)
-        if self.shadow and op in ("seal_shadow", "materialize", "abort"):
+        if self.shadow and op == "materialize":
+            raise FencedError("collective capture before seal")
+        if self.shadow and op in ("seal_shadow", "abort"):
             shadow_env, head, body, planned, vote = self.shadow
             if env.tx_id != shadow_env.tx_id:
                 raise FencedError("shadow owner changed")
             self.shadow = None
             if op != "abort":
-                if self.logical.version != head or self.banks.inventory() != vote.resident_banks:
+                if (
+                    self.logical.version != head
+                    or self.banks.inventory() != vote.resident_banks
+                    or self.caps != vote.capabilities
+                    or self.identity != vote.incarnation
+                    or self.logical != vote.logical_state
+                    or env.base_epoch != shadow_env.base_epoch
+                    or env.controller_term != shadow_env.controller_term
+                ):
                     return self.receipt(env, "materialize", error="shadow CAS failed")
                 try:
+                    if body.get("prepared"):
+                        from .shadow_compiler import specification
+
+                        spec = specification(
+                            self, parse_intent(body["intent"]), env.controller_term, env.base_epoch
+                        )
+                        self.sealed = self.jobs.seal(spec)
+                        self.jobs.cancel()
                     sealed = self.prepare(env, head, body, planned)
-                except _PREPARE_ERRORS as exc:
+                    if any(m["fx"].get("binding_digest") != self.binding_digest for m, _ in self.sealed):
+                        raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
+                except (*_PREPARE_ERRORS, OSError) as exc:
+                    self.sealed = ()
+                    if body.get("prepared"):
+                        self.jobs.cancel()
                     return self._prepare_error(env, "materialize", exc)
                 if op == "seal_shadow":
                     return self.receipt(env, "materialize", server_untouched=sealed.server_untouched)
@@ -300,14 +334,57 @@ class Worker:
                 return self.prepare(env, base, manifest, plan)
             except _PREPARE_ERRORS as exc:
                 return self._prepare_error(env, op, exc)
+        if op in ("abort", "commit"):
+            self.sealed = ()
+            if op == "commit" and getattr(self, "jobs", None):
+                self.jobs.cancelled.set()
+                if self.jobs.status()["state"] == "READY":
+                    self.jobs.cancel()
         if op == "abort" and not self._active_tx_id:
             return self.receipt(env, op)
         if (
             self._active_tx_id != env.tx_id
             or self.target != env.manifest_digest
-            or base != self.old[0].version
+            or (not op.startswith("trial_") and base != self.old[0].version)
         ):
             raise FencedError("wrong transaction")
+        if op in ("trial_open", "trial_start", "trial_stop", "trial_check"):
+            if not self.activated or self.manifest["kind"] != "stage":
+                raise FencedError("trial not active")
+            if op == "trial_open":
+                self.trial_hooks = (tuple(self.stats.bound), tuple(self.stats.instances))
+                self.strip()
+                if getattr(self, "recompiled", False) and hasattr(self.hook, "close_policy"):
+                    self.hook.close_policy()
+            if op == "trial_start":
+                from .hooks import observe
+
+                try:
+                    self.verify_stack = observe(self)
+                    for owner, key, wrapper, original in self.trial_hooks[0]:
+                        if vars(owner)[key] is not original:
+                            raise FencedError("host binding drift")
+                        setattr(owner, key, wrapper)
+                        self.stats.bound.append((owner, key, wrapper, original))
+                    for instance, key in self.trial_hooks[1]:
+                        instance._forward_method = getattr(instance, key)
+                        self.stats.instances.append((instance, key))
+                    if "policy" in self.plan.affected_slots:
+                        self.observe_policy()
+                except BaseException:
+                    self.strip()
+                    raise
+            try:
+                result = self.snapshot()
+            except BaseException:
+                self.strip()
+                raise
+            finally:
+                if op == "trial_stop":
+                    self.strip()
+            if op != "trial_check":
+                self.release()
+            return result
         if op == "clean":
             if not self.activated or not self.plan.recapture_clean_graph or self.clean:
                 raise FencedError("unexpected clean stage")
@@ -322,6 +399,8 @@ class Worker:
                 raise FencedError("materialize without matching vote")
             self.materializations += 1
             try:
+                if self.strategy == "recompile_and_recapture" and not self.sealed:
+                    self.sync_compilations += 1
                 self.build()
                 self.built = True
             except Exception as exc:
@@ -383,6 +462,7 @@ class Worker:
                     else None
                 )
                 self.evicted = self.banks.commit(env.tx_id, self.target, evict_version=evict)
+            self.trial_hooks = None
             self.finish(commit)
             self.old = self.target = self._active_tx_id = None
             if hasattr(self, "assert_post_tx_clean"):
@@ -428,6 +508,26 @@ class SerialAdapter:
 
     async def prepare(self, envelope, base_version, target_manifest, plan):
         return self.rpc(envelope, "prepare", base_version, target_manifest, plan)
+
+    async def background(self, action, request):
+        from .shadow_compiler import background
+
+        if hasattr(self, "workers"):
+            return [background(w, action, request) for w in self.workers]
+        return self._collect(self.route, "background", action, request)
+
+    async def strip_trial(self, tx):
+        if hasattr(self, "workers"):
+            for w in self.workers:
+                if w._active_tx_id == tx:
+                    w.strip()
+        else:
+            self.utility(self.route, "strip_trial", tx)
+
+    async def discard_shadow(self, tx_id):
+        for worker in self.workers:
+            if worker.shadow and worker.shadow[0].tx_id == tx_id:
+                worker.shadow = None
 
     async def seal_shadow(self, envelope, base_version):
         # Unanimous paused staging before any rank enters collective capture.

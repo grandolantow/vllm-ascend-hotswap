@@ -15,6 +15,31 @@ from .types import (
 )
 
 
+def valid_aot(w):
+    counts = (
+        w.boot_aot_loaded_delta,
+        w.verified_shadow_aot_loaded_delta,
+        w.unattributed_aot_loaded_delta,
+    )
+    if any(
+        type(n) is not int or n < 0
+        for n in (*counts, w.aot_artifacts_loaded_delta, w.expected_shadow_units)
+    ):
+        return False
+    if counts[0] or counts[2] or sum(counts) != w.aot_artifacts_loaded_delta:
+        return False
+    if w.compiler_source == "verified_shadow":
+        return bool(
+            counts[1] == w.expected_shadow_units > 0
+            and not w.backend_compilations_delta
+            and not w.dynamo_unique_graphs_delta
+            and not w.compile_cache_hit
+            and w.before_domain == w.region_domain == "fx_ir"
+            and re.fullmatch("[a-f0-9]{64}", w.shadow_artifact_sha256)
+        )
+    return not counts[1] and not w.expected_shadow_units and not w.shadow_artifact_sha256
+
+
 def index_ranks(rows, expected):
     indexed = {r.rank: r for r in rows}
     if not expected or len(rows) != len(indexed) or indexed.keys() != set(expected):
@@ -315,10 +340,7 @@ class WitnessGate:
                     compatible = False
             if plan.requires_compiler_invalidation:
                 cw = c.compiler_witness
-                if any(
-                    row.compiler_witness and row.compiler_witness.aot_artifacts_loaded_delta != 0
-                    for row in (b, c)
-                ):
+                if any(row.compiler_witness and not valid_aot(row.compiler_witness) for row in (b, c)):
                     errors.append("AOT_TIER2_STALE_RELOAD")
                 if (
                     not cw
@@ -326,7 +348,7 @@ class WitnessGate:
                     or not cw.compiler_artifact_digest_before
                     or cw.compiler_artifact_digest_after == cw.compiler_artifact_digest_before
                     or cw != b.compiler_witness
-                    or cw.compiler_source not in ("fresh_compile", "snapshot_restore")
+                    or cw.compiler_source not in ("fresh_compile", "snapshot_restore", "verified_shadow")
                     or (
                         cw.compiler_source == "snapshot_restore"
                         and (
@@ -580,20 +602,20 @@ class WitnessGate:
                         )
                     if (
                         y.marker_slots
-                        or y.compiler_source != "fresh_compile"
+                        or y.compiler_source not in ("fresh_compile", "verified_shadow")
                         or y.compilation_mode_before != y.compilation_mode_after
                         or (x and x.compilation_mode_after != y.compilation_mode_after)
                     ):
                         reasons.append("clean compiler identity or marker drift")
                     if not y.production_compatible:
                         reasons.append("production_compatible=False")
-                    if y.aot_artifacts_loaded_delta:
+                    if not valid_aot(y):
                         reasons.append(f"aot={y.aot_artifacts_loaded_delta}")
                     if y.dynamo_graph_breaks_delta:
                         reasons.append(f"breaks={y.dynamo_graph_breaks_delta}")
                     if y.compile_cache_hit:
                         reasons.append("compile_cache_hit=True")
-                    if y.backend_compilations_delta < 1:
+                    if y.compiler_source == "fresh_compile" and y.backend_compilations_delta < 1:
                         reasons.append(f"compilations={y.backend_compilations_delta}")
                     if x and (
                         not y.compiler_artifact_digest_after

@@ -212,6 +212,11 @@ class CompilerWitness:
     region_nodes: dict[str, list] = field(default_factory=dict)
     executable_sha256: str = ""
     marker_slots: tuple[int, ...] = ()
+    boot_aot_loaded_delta: int = 0
+    verified_shadow_aot_loaded_delta: int = 0
+    unattributed_aot_loaded_delta: int = 0
+    expected_shadow_units: int = 0
+    shadow_artifact_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -448,7 +453,17 @@ class ProbeOutcome:
 @dataclass(frozen=True)
 class WitnessReport:
     tx_id: str
-    stage: Literal["arm", "post_apply", "active", "restored", "restart"]
+    stage: Literal[
+        "arm",
+        "post_apply",
+        "active",
+        "restored",
+        "restart",
+        "trial_open",
+        "trial_start",
+        "trial_stop",
+        "trial_check",
+    ]
     expected_version: str
     effective_tier: HotSwapTier
     timestamp_ns: int
