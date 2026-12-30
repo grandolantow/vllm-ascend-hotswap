@@ -110,8 +110,9 @@ class Cold(HybridRsiVllmExtension):
             refs = json.loads((Path("/native/manifest.json") if Path("/native/manifest.json").exists() else Path("native/manifest.json")).read_text())
             ref = NativeArtifactRef(**next(x for x in refs if x["name"] == "v2_causal_scale"))
             verifier = NativeArtifactVerifier()
-            run = verifier.callable(verifier.verify_static(ref), False)
-            AscendSiluAndMul.forward_oot = lambda self, x: run(x, None)
+            compiled = bool(getattr(self.vllm_config.compilation_config, "mode", 0))
+            run = verifier.callable(verifier.verify_static(ref), compiled=compiled)
+            AscendSiluAndMul.forward_oot = lambda self, x: run(x, False if compiled else None)
         else:
             cls, method, _ = source(os.environ["VAHS_ARM"] == "cold_norm")
             if os.environ["VAHS_ARM"].startswith("cold_silu_"):
@@ -347,7 +348,7 @@ def probe(worker, op, value=None):
                 }
             )
         elif candidates := getattr(manager, "_candidates", None):
-            sizes = sorted({d.num_tokens for ds in candidates.values() for d in ds})
+            sizes = sorted({getattr(d, "num_reqs", None) or d.num_tokens for ds in candidates.values() for d in ds})
         else:
             sizes = list(getattr(manager, "capture_sizes", []))
         return {"cuda_graph_bs": sizes}
@@ -461,8 +462,10 @@ def probe(worker, op, value=None):
         del worker.vahs_original
         logits = torch.cat(worker.vahs_logits).float().cpu()
         del worker.vahs_logits
+        speculative = getattr(getattr(worker, "vllm_config", None), "speculative_config", None)
         require(
-            logits.ndim == 2 and logits.shape[0] == 4 and torch.isfinite(logits).all(), "invalid logits"
+            logits.ndim == 2 and (logits.shape[0] >= 4 if speculative else logits.shape[0] == 4)
+            and torch.isfinite(logits).all(), "invalid logits"
         )
         logits.numpy().tofile(value)
     return rank

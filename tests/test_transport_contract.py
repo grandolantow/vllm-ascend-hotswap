@@ -184,3 +184,16 @@ assert not any(m.split('.')[0] in ('torch','torch_npu','vllm') for m in sys.modu
             ],
             check=True,
         )
+
+    def test_int_enum_rejects_boolean(self):
+        for flag in (True, False):
+            with self.assertRaises(TypeError):
+                dto.from_wire(flag, dto.HotSwapTier)
+        self.assertIs(dto.from_wire(1, dto.HotSwapTier), dto.HotSwapTier.L1_HOT_FAST)
+
+    def test_single_fixed_tuple(self):
+        self.assertEqual(dto.from_wire([1], tuple[int]), (1,))
+        for data in ([], [1, 2]):
+            with self.assertRaises(ValueError):
+                dto.from_wire(data, tuple[int])
+        self.assertEqual(dto.from_wire([1, 2], tuple[int, ...]), (1, 2))

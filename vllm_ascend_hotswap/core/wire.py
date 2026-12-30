@@ -1,7 +1,7 @@
 """Engine-independent wire codec. Only the local schema chooses a payload type."""
 
 from dataclasses import asdict, fields, is_dataclass
-from enum import Enum
+from enum import Enum, IntEnum
 from functools import cache
 import hashlib
 import json
@@ -112,7 +112,7 @@ def from_wire(data, cls):
     if origin in (tuple, frozenset, list) or cls in (tuple, list):
         if not isinstance(data, (list, tuple)):
             raise TypeError("expected wire array")
-        if origin is tuple and len(args) > 1 and args[-1] is not Ellipsis:
+        if origin is tuple and args and args[-1] is not Ellipsis:
             return tuple(from_wire(v, t) for v, t in zip(data, args, strict=True))
         return (origin or cls)(from_wire(v, args[0] if args else Any) for v in data)
     if origin is dict:
@@ -137,6 +137,8 @@ def from_wire(data, cls):
                     raise ValueError(f"inconsistent {name}")
         return obj
     if isinstance(cls, type) and issubclass(cls, Enum):
+        if issubclass(cls, IntEnum) and isinstance(data, bool):
+            raise TypeError("boolean is not an integer enum value")
         return cls(data)
     if origin is Literal and data not in args:
         raise ValueError("unexpected wire literal")

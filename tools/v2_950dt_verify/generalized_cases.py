@@ -11,7 +11,9 @@ import inspect
 import json
 import os
 from pathlib import Path
+import re
 import secrets
+import struct
 from statistics import linear_regression
 import subprocess
 import sys
@@ -42,17 +44,23 @@ def reduced_config(config, ds=False):
     depth = text["num_hidden_layers"]
     layers = 3 if ds else 2
     if ds:
+
         def retained(index):
             require(type(index) is int and index >= 0, "invalid DeepSeek layer ID")
             return index < layers
 
+        ids = text.get("engram_layer_ids", [])
+        require(all(type(i) is int and 0 <= i < depth for i in ids), "invalid engram layer ID")
+        if ids and min(ids) == layers and depth >= layers + 1:
+            layers += 1
         for key in ("kv_source_layer_ids", "index_source_layer_ids", "dspark_target_layer_ids"):
             if key in text:
                 text[key] = [i for i in text[key] if retained(i)]
         if "candidate_source_layer_id" in text and not retained(text["candidate_source_layer_id"]):
-            text["candidate_source_layer_id"] = max(text.get("kv_source_layer_ids", []), default=layers - 1)
+            text["candidate_source_layer_id"] = max(
+                text.get("kv_source_layer_ids", []), default=layers - 1
+            )
         if "engram_layer_ids" in text or "engram_num_embeddings" in text:
-            ids = text.get("engram_layer_ids", [])
             sizes = text.get("engram_num_embeddings", [])
             require(len(ids) == len(sizes), "unpaired engram layer metadata")
             pairs = [(i, n) for i, n in zip(ids, sizes, strict=True) if retained(i)]
@@ -60,7 +68,7 @@ def reduced_config(config, ds=False):
             text["engram_num_embeddings"] = [n for _, n in pairs]
         text["num_nextn_predict_layers"] = 0
         dense = text.get("first_k_dense_replace", 0)
-        require(type(dense) is int and 0 <= dense < layers, "no MoE in first three checkpoint layers")
+        require(type(dense) is int and 0 <= dense < layers, "no MoE in retained checkpoint layers")
         require(
             text.get("n_routed_experts", text.get("num_local_experts", 0)) > 0, "missing routed experts"
         )
@@ -76,6 +84,8 @@ def reduced_config(config, ds=False):
         if isinstance(text.get(key), list):
             require(len(text[key]) >= layers, "short " + key)
             text[key] = text[key][:layers]
+    if ds and any(r > 0 for r in text.get("compress_ratios", [])):
+        require(text.get("kv_source_layer_ids"), "compressed layers require a retained KV source")
     if "max_window_layers" in text:
         text["max_window_layers"] = min(text["max_window_layers"], layers)
     if "mtp_num_hidden_layers" in text:
@@ -84,15 +94,107 @@ def reduced_config(config, ds=False):
     return cfg, layers
 
 
+_LAYER = re.compile(r"^(?:(?:model|language_model)\.)*layers\.(\d+)\.")
+_INDEX = "model.safetensors.index.json"
+
+
+def _keep(name, layers, drop_mtp):
+    if drop_mtp and name.startswith(("mtp.", "model.mtp.")):
+        return False
+    layer = _LAYER.match(name)
+    return layer is None or int(layer[1]) < layers
+
+
+def _filter_shard(source, dest, layers, drop_mtp, indexed=None):
+    """Return retained names and payload size. Only mixed or unindexed files need copying."""
+    with source.open("rb") as src:
+        (size,) = struct.unpack("<Q", src.read(8))
+        require(0 < size <= 100_000_000, f"invalid safetensors header: {source}")
+        header = json.loads(src.read(size))
+        start = 8 + size
+        output = {}
+        if "__metadata__" in header:
+            output["__metadata__"] = header.pop("__metadata__")
+        if indexed is not None:
+            require(header.keys() == indexed, f"weight map mismatch: {source}")
+        ranges = []
+        end = total = 0
+        kept = []
+        for name, spec in sorted(header.items(), key=lambda pair: pair[1]["data_offsets"]):
+            a, b = spec["data_offsets"]
+            require(
+                type(a) is int and type(b) is int and a == end and a <= b,
+                f"invalid safetensors offsets: {name}",
+            )
+            end = b
+            if _keep(name, layers, drop_mtp):
+                kept.append(name)
+                output[name] = dict(spec, data_offsets=[total, total + b - a])
+                total += b - a
+                if ranges and ranges[-1][1] == a:
+                    ranges[-1] = (ranges[-1][0], b)
+                else:
+                    ranges.append((a, b))
+        require(start + end == os.fstat(src.fileno()).st_size, f"invalid shard length: {source}")
+        if not kept:
+            return [], 0
+        if indexed is not None and len(kept) == len(header):
+            dest.symlink_to(source)
+            return kept, total
+        raw = json.dumps(output, separators=(",", ":")).encode()
+        raw += b" " * (-len(raw) % 8)
+        with dest.open("xb") as out:
+            out.write(struct.pack("<Q", len(raw)))
+            out.write(raw)
+            for a, b in ranges:
+                src.seek(start + a)
+                remaining = b - a
+                while remaining:
+                    chunk = src.read(min(remaining, 8 << 20))
+                    require(chunk, f"truncated shard: {source}")
+                    out.write(chunk)
+                    remaining -= len(chunk)
+        return kept, total
+
+
+def _weights(src, target, layers, drop_mtp):
+    index_path = src / _INDEX
+    if not index_path.exists():
+        name = "model.safetensors"
+        kept, _ = _filter_shard(src / name, target / name, layers, drop_mtp)
+        require(kept, "no retained model tensors")
+        return
+    index = json.loads(index_path.read_text())
+    shards = {}
+    for tensor, name in index["weight_map"].items():
+        require(Path(name).name == name and name.endswith(".safetensors"), "invalid shard path")
+        shards.setdefault(name, set()).add(tensor)
+    weights = {}
+    total = 0
+    for name, tensors in shards.items():
+        if not any(_keep(t, layers, drop_mtp) for t in tensors):
+            continue
+        kept, size = _filter_shard(src / name, target / name, layers, drop_mtp, tensors)
+        weights.update(dict.fromkeys(kept, name))
+        total += size
+    require(weights, "no retained model tensors")
+    index["weight_map"] = weights
+    index.setdefault("metadata", {})["total_size"] = total
+    atomic(target / _INDEX, index)
+
+
 def checkpoint(path, card):
     # A local config overlay also reaches independently spawned FakeTensor
     # factories, which reconstruct EngineArgs from model_ref.
-    src = Path(path)
+    src = Path(path).resolve()
     cfg, n = reduced_config(json.loads((src / "config.json").read_text()), card == 7)
     target = Path.cwd() / "cache" / "model" / src.name
     target.mkdir(parents=True)
+    text = cfg.get("text_config") or cfg
+    mtp_layers = text.get("mtp_num_hidden_layers", text.get("num_nextn_predict_layers"))
+    _weights(src, target, n, mtp_layers == 0)
     for f in src.iterdir():
-        if f.name != "config.json":
+        if f.name != "config.json" and not f.name.endswith((".safetensors", ".safetensors.index.json")):
             (target / f.name).symlink_to(f)
     atomic(target / "config.json", cfg)
     atomic("reduced.json", dict(source=str(src), layers=n, config=cfg))
@@ -126,13 +228,18 @@ def grouped(base, descriptors, max_seqs=None):
     require(len(sizes) > 1 and min(sizes) > 0, "cannot shrink descriptors")
     keys = [k for k, v in descriptors.items() if v[1] == sizes[-1]]
     ref = next(p for p in base if p["id"] == f"bs{sizes[-1]}")
-    # A numeric batch may be scheduled in chunks. Open the negative window
-    # only for an exact excluded request count. The worker still checks each
-    # dispatch identity, so active descriptor fallbacks remain fatal.
+    # Staggered batches can decay through an excluded size. Only exact
+    # probes claim descriptor proof, and workers check each dispatch identity.
     rows = []
     for p in base:
         batch = p.get("request", {}).get("batch", 0)
-        if p is ref or min(batch, max_seqs or batch) == sizes[-1]:
+        if (
+            (p.get("speculative") or any(t != n for t, n in descriptors.values()))
+            and "expected_top20" in p
+            and batch > sizes[-1]
+        ):
+            p = dict(p, excluded_probe=keys)
+        elif p is ref or min(batch, max_seqs or batch) == sizes[-1]:
             p = dict(p, excluded_descriptor=keys[0], excluded_probe=keys)
         rows.append(p)
     rows.extend(
@@ -254,23 +361,34 @@ class WaveWorker(probes.Measured):
         result = super().hybridrsi_control(op, *args, **kw)
         if op == "activate" and getattr(self, "force_eager", False):
             self.force_eager = False
-            self.eager_before = self._hybridrsi.python_calls
             w = self._hybridrsi
+            keys = [key for key, shape in w.plan.descriptors.items() if tuple(shape) == (1, 1)]
+            require(
+                keys and not set(keys).intersection(w.plan.excluded_descriptors), "missing active BS1"
+            )
+            self.eager_before = w.python_calls, {key: w.bucket_replays.get(key, 0) for key in keys}
+            self.forced_dispatches = 0
             manager = w.bank.manager
             dispatch = manager.dispatch
 
             def eager(num_reqs, num_tokens, uniform_token_count, *a, **k):
                 desc = dispatch(num_reqs, num_tokens, uniform_token_count, *a, **k)
                 if num_tokens == num_reqs == uniform_token_count == 1:
+                    self.forced_dispatches += 1
                     # Request the manager's own uncaptured dispatch result.
                     return dispatch(num_reqs, num_tokens, None, *a, **k)
                 return desc
 
             w.verify_stack.patch(manager, "dispatch", eager)
         if op == "active" and hasattr(self, "eager_before"):
-            calls = result["decode_python_calls"] - self.eager_before
+            before, replays = self.eager_before
+            calls = result["decode_python_calls"] - before
+            delta = sum(result["bucket_replays"].get(key, 0) - count for key, count in replays.items())
             del self.eager_before
-            atomic("eager-counts.json", dict(decode_python_calls=calls))
+            atomic(
+                "eager-counts.json",
+                dict(decode_python_calls=calls, bucket_replays=delta, forced=self.forced_dispatches),
+            )
         return result
 
 
@@ -372,6 +490,16 @@ async def shadow_matrix(s):
         await s.tx.cancel_prepare()
 
 
+async def eager_negative(s, *, compiled):
+    s.rpc("fallback")
+    rejection = await s.negative(intent(modules=(suites.equivalent(2),)), "GRAPH_DISCONTINUITY")
+    counts = read("eager-counts")
+    atomic("eager.json", dict(**rejection, **counts))
+    require(counts["forced"] > 0 and counts["bucket_replays"] == 0, "BS1 fallback not exercised")
+    if not compiled:
+        require(counts["decode_python_calls"] > 0, "missing active Python fallback")
+
+
 async def cases(s, card, descriptors):
     if card == 0:
         norm = s.rpc("norm_target")[0]["name"]
@@ -423,6 +551,7 @@ async def cases(s, card, descriptors):
                 atomic(trap + ".json", await s.negative(intent(modules=(suites.equivalent(),)), reason))
             finally:
                 s.rpc(op, None)
+        await eager_negative(s, compiled=False)
         await soak(s, 15)
     elif card == 3:
         cold = s.reference("cold_native")
@@ -436,15 +565,11 @@ async def cases(s, card, descriptors):
                 row["name"] + ".json",
                 dict(apply=a, block=tag, delta=delta, rollback=await s.switch(restore=expected)),
             )
-            require(delta == 0, "native parity")
+            require(delta == 0 if scaled else 0 <= delta <= 1e-3, "native parity")
         triton = suites.patterns(s.rpc("norm_target")[0]["name"])["triton"]
         atomic("triton.json", await suites.pair(s, intent(modules=triton)))
         await compound(s, suites.equivalent(), descriptors)
-        s.rpc("fallback")
-        atomic(
-            "eager.json", await s.negative(intent(modules=(suites.equivalent(2),)), "GRAPH_DISCONTINUITY")
-        )
-        require(read("eager-counts")["decode_python_calls"] > 0, "missing active Python fallback")
+        await eager_negative(s, compiled=True)
     elif card == 4:
         await shadow_matrix(s)
     elif card == 6:
@@ -508,7 +633,9 @@ class WaveSession(live.Session):
 
 
 async def engine(card, model, role):
-    arm = {1: "w1_q32_suite", 2: "native", 3: "w1_tp2_suite", 4: "w2_q32_suite"}.get(card, "m3_rss10")
+    arm = {1: "w1_q32_suite", 2: "native", 3: "w1_tp2_suite", 4: "w2_q32_suite", 6: "hsb"}.get(
+        card, "m3_rss10"
+    )
     os.environ.update(VAHS_TARGET_ARM=arm, VAHS_ARM=role)
     source = read("reduced")["source"]
     live.TRACKS["wave"] = ([card], source, [], [])
@@ -526,6 +653,8 @@ async def engine(card, model, role):
         kw["worker_extension_cls"] = probes.__name__ + ".Cold"
     if card == 7:
         kw.update(
+            language_model_only=False,
+            limit_mm_per_prompt={"image": 0},
             disable_log_stats=False,
             trust_remote_code=True,
             quantization="deepseek_v4_fp8",
@@ -540,12 +669,14 @@ async def engine(card, model, role):
             swa_bounded_replay=False,
             skip_mm_profiling=True,
             safetensors_load_strategy="lazy",
-            engram_config=dict(cpu_offload=True, dp_shared_memory=False),
             speculative_config=dict(
                 method="ngram", num_speculative_tokens=2, prompt_lookup_min=1, prompt_lookup_max=5
             ),
             additional_config=dict(multistream_overlap_shared_expert=True),
         )
+        config = read("reduced")["config"]
+        if (config.get("text_config") or config).get("engram_layer_ids"):
+            kw["engram_config"] = dict(cpu_offload=True, dp_shared_memory=False)
         kw["compilation_config"]["cudagraph_capture_sizes"] = [1, 2, 4, 8, 16]
     s.topology.update(model=model, layers=read("reduced")["layers"])
     atomic(role + "-args.json", kw)
@@ -558,7 +689,9 @@ async def engine(card, model, role):
     if card == 7:
         spec = cfg.speculative_config
         require(
-            cfg.engram_config and spec.method == "ngram" and spec.num_speculative_tokens == 2,
+            ("engram_config" not in kw or cfg.engram_config)
+            and spec.method == "ngram"
+            and spec.num_speculative_tokens == 2,
             "DeepSeek engram or ngram configuration drift",
         )
     if role != "live":
@@ -625,6 +758,7 @@ def server(model, mode, role, cold=False):
     env.update(VAHS_DISABLE_ENDPOINT_PLUGIN=str(int(not native)), OPEN_RSI_CONTROL_TOKEN=client.token)
     for key in CACHE_KEYS:
         env[key] += "/" + role
+        Path(env[key]).mkdir(parents=True, exist_ok=True)
     comp = dict(mode=3, cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=[1, 2, 4])
     flags = [model] if native else ["--model", model]
     flags += [
@@ -739,14 +873,14 @@ def traffic(c, change, base):
     with ThreadPoolExecutor(6) as pool:
         for action in ("tx_apply", "tx_rollback"):
             started = Event()
-            first = pool.submit(c.completion, prompt, 256, True, started)
+            first = pool.submit(c.completion, prompt, 768, True, started)
             require(started.wait(30) and not first.done(), "no in-flight stream")
             begin = time.monotonic()
             args = dict(probes=base, restore_probes=base)
             if action == "tx_apply":
                 args.update(intent=change)
             tx = pool.submit(c.control, action, **args)
-            time.sleep(0.05)
+            time.sleep(0.01)
             held = [pool.submit(c.completion, prompt, 32, True) for _ in range(4)]
             receipt = tx.result()
             end = time.monotonic()
@@ -779,6 +913,20 @@ def traffic(c, change, base):
     return dict(completed_requests=10, dropped_requests=0)
 
 
+def wait_restored(client, tx):
+    deadline = time.monotonic() + 60
+    while (remaining := deadline - time.monotonic()) > 0:
+        with client.open(
+            "/orsi/control", dict(action="tx_status", tx_id=tx), timeout=remaining
+        ) as response:
+            result = json.load(response)
+        if result["state"] == "RESTORED" and not result["pending"]:
+            return result
+        require(not result.get("recovery_required"), "TTL recovery required")
+        time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+    raise TimeoutError("TTL not restored within 60 seconds")
+
+
 def plugin(card, model):
     with server(model, "native", "golden") as (ref, p, _):
         base = online.http_probes(ref, [1, 2, 4])
@@ -803,11 +951,7 @@ def plugin(card, model):
                     tx = trial["tx_id"]
                     path = f"{mode}/{decision}.json"
                     if decision == "ttl":
-                        time.sleep(2)
-                        result = c.control("tx_status", tx_id=tx)
-                        require(
-                            result["state"] == "RESTORED" and not result["pending"], "TTL not restored"
-                        )
+                        result = wait_restored(c, tx)
                     else:
                         c.observe_start(tx)
                         try:

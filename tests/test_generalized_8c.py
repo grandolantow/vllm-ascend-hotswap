@@ -1,19 +1,35 @@
 """Offline Wave 0 plan, receipt and safety checks. No Docker daemon or lease."""
 
+import asyncio
 import contextlib
+import struct
+import sys
+from types import SimpleNamespace as NS
 import io
 import json
 from pathlib import Path
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from tools.v2_950dt_verify import generalized_cases as cases, run_generalized_8c as runner
 from vllm_ascend_hotswap import AdapterCapabilities, ModulePatch, plan_patch
 
 host = runner.host
 LABEL = "vahs-123456789abc"
+
+
+def write_shard(path, tensors):
+    header = {"__metadata__": {"format": "pt"}}
+    data = bytearray()
+    for name, blob in tensors.items():
+        start = len(data)
+        data.extend(blob)
+        header[name] = dict(dtype="U8", shape=[len(blob)], data_offsets=[start, len(data)])
+    raw = json.dumps(header, sort_keys=True).encode()
+    raw += b" " * (-len(raw) % 8)
+    path.write_bytes(struct.pack("<Q", len(raw)) + raw + data)
 
 
 class Wave(unittest.TestCase):
@@ -39,7 +55,9 @@ class Wave(unittest.TestCase):
                 [f"--device=/dev/davinci{i}"],
             )
             self.assertIn(s["cache"] + ":/cache", args)
-            self.assertEqual(s["mode"], 0 if i == 2 else 3)
+            self.assertEqual(s["mode"], 0 if i in (2, 6) else 3)
+            self.assertEqual(s["layers"], [4, 2, 4, 4, 2, 4, 4, 3][i])
+        self.assertEqual(slots[6]["plugin_mode"], 3)
 
     def test_dry_run(self):
         buf = io.StringIO()
@@ -84,6 +102,7 @@ class Wave(unittest.TestCase):
             first_k_dense_replace=1,
             n_routed_experts=256,
             compress_ratios=[0, 4, 128] * 16,
+            kv_source_layer_ids=[1],
         )
         reduced, n = cases.reduced_config(cfg, True)
         self.assertEqual((n, reduced["num_hidden_layers"], reduced["first_k_dense_replace"]), (3, 3, 1))
@@ -214,13 +233,23 @@ class Wave(unittest.TestCase):
         self.assertEqual(checks[2]["excluded_probe"], ["b", "c"])
         self.assertEqual(checks[2]["expected_top20"], numeric["expected_top20"])
         self.assertNotIn("excluded_probe", numeric)
-        self.assertNotIn("excluded_probe", cases.grouped(base, desc, 16)[1][2])
+        staggered = cases.grouped(base, desc, 16)[1][2]
+        self.assertNotIn("excluded_descriptor", staggered)
+        self.assertEqual(staggered["excluded_probe"], ["b", "c"])
+        from vllm_ascend_hotswap.adapters.vllm_ascend import excluded_window
+
+        self.assertEqual(excluded_window(staggered), ("b", "c"))
+        uniform = {"a": [1, 1], "b": [4, 4]}
+        self.assertNotIn("excluded_probe", cases.grouped(base, uniform, 16)[1][2])
+        base[2] = dict(numeric, speculative=True)
+        self.assertEqual(cases.grouped(base, uniform, 16)[1][2]["excluded_probe"], ["b"])
 
     def test_checkpoint_overlay_preserves_source(self):
         src = self.root.parent / "model"
         src.mkdir()
         config = dict(num_hidden_layers=64, first_k_dense_replace=1, n_routed_experts=128)
         host.atomic(src / "config.json", config)
+        write_shard(src / "model.safetensors", {"layers.1.weight": b"test"})
         (src / "weights").write_bytes(b"immutable")
         self.root.mkdir()
         with contextlib.chdir(self.root):
@@ -295,7 +324,197 @@ class Wave(unittest.TestCase):
         )
         self.assertEqual(len(text["compress_ratios"]), 43)
         for ids, expected in (([1, 8], 1), ([8], 2)):
-            subset, _ = cases.reduced_config(dict(text, kv_source_layer_ids=ids), True)
+            subset, _ = cases.reduced_config(
+                dict(text, kv_source_layer_ids=ids, compress_ratios=[0] * 40), True
+            )
             self.assertEqual(subset["candidate_source_layer_id"], expected)
         with self.assertRaisesRegex(RuntimeError, "unpaired"):
             cases.reduced_config(dict(text, engram_num_embeddings=[1]), True)
+
+    def test_engram_depth_and_kv_guard(self):
+        cfg = dict(
+            num_hidden_layers=40,
+            n_routed_experts=256,
+            engram_layer_ids=[3, 14],
+            engram_num_embeddings=[101, 202],
+            compress_ratios=[0, 0, 0, 2],
+            kv_source_layer_ids=[3],
+        )
+        reduced, n = cases.reduced_config(cfg, True)
+        self.assertEqual(
+            (n, reduced["engram_layer_ids"], reduced["engram_num_embeddings"]), (4, [3], [101])
+        )
+        reduced, n = cases.reduced_config(dict(cfg, engram_layer_ids=[5, 14]), True)
+        self.assertEqual((n, reduced["engram_layer_ids"], reduced["engram_num_embeddings"]), (3, [], []))
+        for sources in ([], [8]):
+            with self.assertRaisesRegex(RuntimeError, "KV source"):
+                cases.reduced_config(dict(cfg, kv_source_layer_ids=sources), True)
+
+    def check_shard(self, path, expected):
+        with path.open("rb") as f:
+            (size,) = struct.unpack("<Q", f.read(8))
+            self.assertEqual(size % 8, 0)
+            header = json.loads(f.read(size))
+            self.assertEqual(header.pop("__metadata__"), {"format": "pt"})
+            self.assertEqual(set(header), set(expected))
+            start = 0
+            for name, blob in expected.items():
+                end = start + len(blob)
+                self.assertEqual(
+                    header[name], dict(dtype="U8", shape=[len(blob)], data_offsets=[start, end])
+                )
+                self.assertEqual(f.read(len(blob)), blob)
+                start = end
+            self.assertEqual(f.read(), b"")
+
+    def test_single_file_binary_prefix(self):
+        src = self.root.parent / "single"
+        src.mkdir()
+        host.atomic(src / "config.json", dict(num_hidden_layers=8, mtp_num_hidden_layers=1))
+        name = "model.safetensors"
+        large = b"abcdefgh" * ((1 << 20) + 1)
+        tensors = {
+            "model.embed_tokens.weight": b"embed",
+            "model.layers.2.weight": b"remove",
+            "layers.1.engram.weight": large,
+            "language_model.model.layers.5.weight": b"reject",
+            "model.mtp.layers.0.weight": b"reject",
+            "mtp.weight": b"reject",
+            "model.language_model.layers.7.norm": b"reject",
+            "layers.10.weight": b"reject",
+            "language_model.model.layers.0.weight": b"first",
+            "lm_head.weight": b"head",
+        }
+        write_shard(src / name, tensors)
+        self.root.mkdir()
+        with contextlib.chdir(self.root):
+            target = Path(cases.checkpoint(src, 1))
+        self.assertFalse((target / name).is_symlink())
+        self.check_shard(
+            target / name,
+            {
+                "model.embed_tokens.weight": b"embed",
+                "layers.1.engram.weight": large,
+                "language_model.model.layers.0.weight": b"first",
+                "lm_head.weight": b"head",
+            },
+        )
+        self.check_shard(src / name, tensors)
+
+    def test_index_and_shard_selection(self):
+        src = self.root.parent / "multi"
+        src.mkdir()
+        host.atomic(
+            src / "config.json",
+            dict(
+                text_config=dict(
+                    num_hidden_layers=40,
+                    n_routed_experts=256,
+                    engram_layer_ids=[1, 14],
+                    engram_num_embeddings=[7, 9],
+                    mtp_num_hidden_layers=0,
+                )
+            ),
+        )
+        kept = {"model.layers.0.q": b"q", "layers.1.engram.weight": b"engram"}
+        boundary = {
+            "layers.20.weight": b"X",
+            "model.layers.2.k": b"key",
+            "layers.3.weight": b"Y",
+            "model.mtp.foo": b"Z",
+            "lm_head.weight": b"lm",
+        }
+        dropped = {"layers.4.o": b"no", "mtp.output": b"no"}
+        mapping = {}
+        for filename, tensors in (
+            ("keep.safetensors", kept),
+            ("mix.safetensors", boundary),
+            ("drop.safetensors", dropped),
+        ):
+            write_shard(src / filename, tensors)
+            mapping.update(dict.fromkeys(tensors, filename))
+        write_shard(src / "orphan.safetensors", dropped)
+        index = "model.safetensors.index.json"
+        host.atomic(src / index, dict(metadata=dict(total_size=999), weight_map=mapping))
+        self.root.mkdir()
+        with contextlib.chdir(self.root):
+            target = Path(cases.checkpoint(src, 7))
+        self.assertTrue((target / "keep.safetensors").is_symlink())
+        self.assertTrue((target / "keep.safetensors").samefile(src / "keep.safetensors"))
+        self.assertFalse((target / "mix.safetensors").is_symlink())
+        self.assertEqual(
+            {f.name for f in target.glob("*.safetensors")}, {"keep.safetensors", "mix.safetensors"}
+        )
+        self.check_shard(target / "keep.safetensors", kept)
+        subset = {"model.layers.2.k": b"key", "lm_head.weight": b"lm"}
+        self.check_shard(target / "mix.safetensors", subset)
+        self.assertEqual(
+            json.loads((target / index).read_text()),
+            dict(metadata=dict(total_size=12), weight_map={k: mapping[k] for k in kept | subset}),
+        )
+        self.assertEqual(json.loads((src / index).read_text())["weight_map"], mapping)
+
+    def test_malformed_shard_fails_closed(self):
+        file = self.root.parent / "short.safetensors"
+        write_shard(file, {"a": b"abc"})
+        with self.assertRaisesRegex(RuntimeError, "weight map mismatch"):
+            cases._filter_shard(file, self.root, 2, False, {"b"})
+        file.write_bytes(file.read_bytes()[:-1])
+        with self.assertRaisesRegex(RuntimeError, "shard length"):
+            cases._filter_shard(file, self.root, 2, False)
+        self.assertFalse(self.root.exists())
+
+    def test_runtime_sizes(self):
+        candidates = [NS(num_tokens=3 * n, num_reqs=n) for n in (1, 2, 3)] + [NS(num_tokens=1)]
+        runner = NS(get_model=lambda: None, cudagraph_manager=NS(_candidates={"full": candidates}))
+        with patch.dict(sys.modules, torch=NS()):
+            result = cases.probes.probe(NS(model_runner=runner, rank=0), "runtime")
+        self.assertEqual(result, dict(cuda_graph_bs=[1, 2, 3]))
+
+    def test_speculative_logits_only(self):
+        for spec, n, ok in ((None, 4, True), (None, 5, False), (True, 7, True), (True, 3, False)):
+            model = NS()
+            worker = NS(
+                model_runner=NS(get_model=lambda: model),
+                rank=0,
+                vahs_missing=False,
+                vahs_original=Mock(),
+                vahs_logits=[],
+                vllm_config=NS(speculative_config=spec),
+            )
+            logits = Mock(ndim=2, shape=(n, 42))
+            torch = Mock()
+            torch.cat.return_value.float.return_value.cpu.return_value = logits
+            with patch.dict(sys.modules, torch=torch), self.subTest(spec=spec, n=n):
+                with contextlib.nullcontext() if ok else self.assertRaises(RuntimeError):
+                    cases.probes.probe(worker, "logits_end", "test.bin")
+                self.assertEqual(logits.numpy.return_value.tofile.called, ok)
+
+    def test_eager_proof_by_mode(self):
+        session = NS(rpc=Mock(), negative=AsyncMock(return_value=dict(error="GRAPH_DISCONTINUITY")))
+        for compiled, calls, replays, ok in (
+            (True, 0, 0, True),
+            (False, 0, 0, False),
+            (False, 2, 0, True),
+            (True, 0, 1, False),
+        ):
+            counts = dict(forced=1, decode_python_calls=calls, bucket_replays=replays)
+            with (
+                patch.object(cases, "read", return_value=counts),
+                patch.object(cases, "atomic"),
+                patch.object(cases.suites, "equivalent"),
+            ):
+                with contextlib.nullcontext() if ok else self.assertRaises(RuntimeError):
+                    asyncio.run(cases.eager_negative(session, compiled=compiled))
+
+    def test_ttl_poll(self):
+        client = Mock()
+        client.open.side_effect = [
+            io.StringIO(json.dumps(dict(state=state, pending=pending)))
+            for state, pending in (("VERIFIED_TRIAL", True), ("RESTORED", True), ("RESTORED", False))
+        ]
+        with patch.object(cases.time, "sleep"):
+            self.assertFalse(cases.wait_restored(client, "tx")["pending"])
+        self.assertEqual(client.open.call_count, 3)
+        with patch.object(cases.time, "monotonic", side_effect=[0, 61]), self.assertRaises(TimeoutError):
+            cases.wait_restored(client, "tx")

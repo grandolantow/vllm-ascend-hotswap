@@ -294,7 +294,7 @@ class AsyncVllmAscendHotSwapAdapter:
                         raise ConsistencyError("incomplete canary")
                     return output.outputs[0]
 
-                excluded = stage == "active" and p.get("excluded_descriptor")
+                excluded = stage == "active" and (p.get("excluded_descriptor") or p.get("excluded_probe"))
                 if excluded:
                     await self.rpc("excluded_probe", env.tx_id, excluded_window(p))
                 try:

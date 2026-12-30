@@ -458,9 +458,15 @@ def _capture_model(
 
 
 def excluded_window(probe):
-    target = probe["excluded_descriptor"]
+    target = probe.get("excluded_descriptor")
     group = probe.get("excluded_probe", (target,))
-    if not isinstance(group, (list, tuple, set, frozenset)) or target not in group:
+    # A staggered numeric batch can visit an excluded shape without being
+    # the exact-size negative proof required by the witness gate.
+    if target is None and "expected_top20" not in probe:
+        raise ConsistencyError("missing excluded descriptor")
+    if not isinstance(group, (list, tuple, set, frozenset)) or not group or (
+        target is not None and target not in group
+    ):
         raise ConsistencyError("excluded probe group missing target")
     return tuple(group)
 
@@ -2011,7 +2017,7 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
         for p in probes:
             start = monotonic_ns()
             outputs = ()
-            excluded = stage == "active" and p.get("excluded_descriptor")
+            excluded = stage == "active" and (p.get("excluded_descriptor") or p.get("excluded_probe"))
             if excluded:
                 tx_id = self.last["activate"][0].tx_id
                 self.utility(self.route, "excluded_probe", tx_id, excluded_window(p))
