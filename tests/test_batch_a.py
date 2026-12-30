@@ -36,6 +36,7 @@ class StructuralIdentity(unittest.TestCase):
         subprocess.run([sys.executable, "-c", """
 import torch
 from vllm_ascend_hotswap.adapters.compiler_bank import executable
+settings = {"bias": 0}
 def run():
     scale = 1
     class Model(torch.nn.Module):
@@ -43,14 +44,22 @@ def run():
             super().__init__()
             self.weight = torch.nn.Parameter(torch.ones(2))
         def forward(self, x):
-            return x * self.weight * scale
+            return x * self.weight * scale + settings["bias"]
     model = Model()
     fn = torch.compile(model.forward, backend="eager")
     rows = [{"_compiled_callable": fn, "weight": model.weight}]
     x = torch.ones(2)
     assert torch.equal(fn(x), x)
     before = executable(rows)
+    torch._dynamo.reset()
+    candidate = torch.compile(Model().forward, backend="eager")
+    assert torch.equal(candidate(x), x)
+    assert executable(rows) == before
     assert torch.equal(fn(x), x) and executable(rows) == before
+    settings["bias"] = 1
+    assert executable(rows) != before
+    settings["bias"] = 0
+    assert executable(rows) == before
     scale = 5
     assert executable(rows) != before and torch.equal(fn(x), 5*x)
     current = executable(rows)

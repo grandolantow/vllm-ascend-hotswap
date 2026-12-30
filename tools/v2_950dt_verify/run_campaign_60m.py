@@ -128,7 +128,6 @@ def plan(root, campaign, *, wave_a_s=A_END, work_s=B_END, limit_s=LIMIT, min_lea
         if arm in ("w2_q32_suite", "w1_tp2_suite", "w2_redrsi_plugin"):
             env["VAHS_SHADOW_FACTORY"] = "tools.v2_950dt_verify.shadow_factory:build"
             env["VAHS_SHADOW_DEVICE"] = ",".join(map(str, cards))
-            env["VAHS_SHADOW_FALLBACK_TICKET"] = "/work/shadow-context.claim"
         key = next(k for k in TRACKS if k.startswith(f"t{track}_"))
         command = ["python3", "-m", MOD, key, "sequence", arm]
         if arm == "w2_redrsi_plugin":

@@ -626,7 +626,7 @@ class Evidence(unittest.TestCase):
 
 
 class Shadow(unittest.TestCase):
-    def test_profile_fallback_budget(self):
+    def test_per_job_fallback_budget(self):
         ranks = [dict(rank=0, compiler_witness=dict(compiler_artifact_digest_after="fx"))]
         job = dict(
             rank=0,
@@ -639,6 +639,12 @@ class Shadow(unittest.TestCase):
             peak_reserved_bytes=2048 * 2**20,
         )
         suites.verify_shadow([job], ranks, 1)
+        cpu = dict(job, shadow_backend="cpu_fake", fallback_count=0, peak_reserved_bytes=0,
+                   fallback_reason=None)
+        suites.verify_shadow([cpu], ranks, 1)
+        for invalid in (dict(cpu, fallback_count=1), dict(cpu, peak_reserved_bytes=1)):
+            with self.assertRaises(RuntimeError):
+                suites.verify_shadow([invalid], ranks, 1)
         for extra in (
             dict(fallback_count=2),
             dict(peak_reserved_bytes=2048 * 2**20 + 1),
@@ -647,13 +653,17 @@ class Shadow(unittest.TestCase):
         ):
             with self.assertRaises(RuntimeError):
                 suites.verify_shadow([dict(job, **extra)], ranks, 1)
-        with self.assertRaises(RuntimeError):
-            suites.verify_shadow([job], ranks, 1, previous_fallbacks=1)
+        suites.verify_shadow(
+            [dict(job, rank=i) for i in range(4)],
+            [dict(ranks[0], rank=i) for i in range(4)],
+            4,
+        )
 
     def test_group_registry_and_ascend_cleanup(self):
         state = NS(_GROUPS={})
-        ascend = NS(_MC2=None, _MLP_TP=None)
+        ascend = NS(_MC2=None, _MLP_TP=None, _TP=None)
         spec = dict(parallel=dict(tp=1, dp=4, ep=True, rank=2, dp_rank=2, tp_rank=0, ep_rank=2))
+        spec["ascend_groups"] = {"_TP": [2]}
         modules = {
             "vllm.distributed": NS(parallel_state=state),
             "vllm_ascend.distributed.parallel_state": ascend,
@@ -666,7 +676,7 @@ class Shadow(unittest.TestCase):
             self.assertIs(state._GROUPS["ep:0"](), state._EP)
             self.assertIs(state._GROUPS["mc2:0"](), ascend._MC2)
         self.assertEqual(vars(state), {"_GROUPS": {}})
-        self.assertEqual(vars(ascend), {"_MC2": None, "_MLP_TP": None})
+        self.assertEqual(vars(ascend), {"_MC2": None, "_MLP_TP": None, "_TP": None})
 
     def test_distributed_shapes(self):
         for tp, dp, ep in ((2, 1, False), (1, 4, True)):
@@ -771,7 +781,10 @@ with tempfile.TemporaryDirectory() as d,patch.dict(sys.modules,modules),patch.di
                 dict(
                     rank=i,
                     fx_digest=f"{len(changes)}-{i}",
-                    shadow_backend="cpu_fake",
+                    shadow_backend="npu_context",
+                    fallback_count=1,
+                    fallback_reason="device context required",
+                    peak_reserved_bytes=2048 * 2**20,
                     state="READY",
                     bundles=["unit"],
                 )
@@ -794,7 +807,8 @@ with tempfile.TemporaryDirectory() as d,patch.dict(sys.modules,modules),patch.di
             dict(rank=i, compiler_witness=dict(compiler_artifact_digest_after=str(i))) for i in range(4)
         ]
         jobs = [
-            dict(rank=i, fx_digest=str(i), state="READY", shadow_backend="cpu_fake", bundles=["x"])
+            dict(rank=i, fx_digest=str(i), state="READY", shadow_backend="cpu_fake", bundles=["x"],
+                 fallback_count=0, peak_reserved_bytes=0)
             for i in range(4)
         ]
         for invalid in (

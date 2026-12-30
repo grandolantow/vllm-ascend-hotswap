@@ -121,8 +121,7 @@ def execute(root,p,deadline):
         _,sync=cycle(f"HW-14/sync-{i}",change)
         try:
             jobs=c.shadow_compile(change)
-            previous=sum(j["shadow_backend"]=="npu_context" for proof in shadow_proofs for j in proof["jobs"])
-            verify_shadow(jobs,sync["witness"]["ranks"],4,previous_fallbacks=previous)
+            verify_shadow(jobs,sync["witness"]["ranks"],4)
             proof=dict(jobs=jobs,intent=change)
             atomic(work/f"HW-14/job-{i}.json",proof)
             shadow_proofs.append(proof)

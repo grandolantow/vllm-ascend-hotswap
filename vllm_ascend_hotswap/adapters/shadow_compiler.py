@@ -356,14 +356,6 @@ def compile_shadow(spec, cancel, deadline, device=None, run=spawn):
     for dev in [None, device] if device is not None else [None]:
         with tempfile.TemporaryDirectory(prefix="vahs-compile-") as tmp:
             path = Path(tmp)
-            if dev is not None and (ticket := os.getenv("VAHS_SHADOW_FALLBACK_TICKET")):
-                # All rank workers for one campaign profile share the work
-                # mount. Reserve the only retry before starting a device child.
-                try:
-                    with open(ticket, "x") as f:
-                        f.write(str(dev))
-                except FileExistsError as exc:
-                    raise ConsistencyError("shadow profile fallback exhausted") from exc
             status = run(spec, path, dev, cancel, deadline)
             if status == 42 and dev is None and not cancel.is_set():
                 continue

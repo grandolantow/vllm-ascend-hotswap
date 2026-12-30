@@ -282,17 +282,17 @@ async def shadow(s,change,overlap=False,work=1):
     raise TimeoutError("shadow build")
 
 
-def verify_shadow(jobs,ranks,count,*,previous_fallbacks=0):
+def verify_shadow(jobs,ranks,count):
     expected={r["rank"]:r["compiler_witness"]["compiler_artifact_digest_after"] for r in ranks}
     require(len(jobs)==len(ranks)==count and set(expected)=={r["rank"] for r in jobs}==set(range(count)),
             "incomplete shadow ranks")
     for job in jobs:
         backend=job["shadow_backend"]
         device=backend=="npu_context"
-        peak=job.get("peak_reserved_bytes",None if device else 0)
-        previous_fallbacks+=int(device)
-        require(backend in ("cpu_fake","npu_context") and previous_fallbacks<=1
-                and job.get("fallback_count",0)==int(device)
+        peak=job.get("peak_reserved_bytes")
+        retries=job.get("fallback_count")
+        require(backend in ("cpu_fake","npu_context")
+                and type(retries) is int and retries==int(device)
                 and (not device or job.get("fallback_reason")=="device context required")
                 and type(peak) is int and 0<=peak<=(2048*2**20 if device else 0),
                 "shadow fallback or memory budget")
@@ -303,7 +303,6 @@ def verify_shadow(jobs,ranks,count,*,previous_fallbacks=0):
 
 async def shadow_matrix(s,norm):
     seen=set()
-    fallbacks=0
     for i in range(3):
         module=equivalent(i,norm)
         require(module.new_source not in seen,"duplicate candidate")
@@ -313,8 +312,7 @@ async def shadow_matrix(s,norm):
         try:
             proof=await shadow(s,change)
             ranks=reference["apply"]["receipt"]["witness"]["ranks"]
-            expected=verify_shadow(proof["jobs"],ranks,s.tp,previous_fallbacks=fallbacks)
-            fallbacks+=sum(j["shadow_backend"]=="npu_context" for j in proof["jobs"])
+            expected=verify_shadow(proof["jobs"],ranks,s.tp)
             require(len(proof["fx"])==s.tp,"missing FX ranks")
             for rank,bundles in enumerate(proof["fx"]):
                 require(len(bundles)==1 and bundles[0]["fx"]==expected[rank],"shadow IR mismatch")

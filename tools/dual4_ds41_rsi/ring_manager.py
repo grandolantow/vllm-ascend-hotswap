@@ -116,7 +116,6 @@ def plan(
     if campaign:
         env.update(VAHS_SHADOW_FACTORY="tools.v2_950dt_verify.shadow_factory:build",
                    VAHS_SHADOW_DEVICE=",".join(map(str,cards)),
-                   VAHS_SHADOW_FALLBACK_TICKET="/work/shadow-context.claim",
                    VAHS_CANN_VERSION=os.environ["VAHS_CANN_VERSION"] if "VAHS_CANN_VERSION" in os.environ else "9.3")
     comp = {"cudagraph_mode": "FULL_DECODE_ONLY", "mode": 3}
     if not i:

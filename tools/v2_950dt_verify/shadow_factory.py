@@ -156,6 +156,8 @@ def install_parallel(spec, stack):
         "_MOE_EP",
     }
     for name in sorted((names & vars(ascend).keys()) | inventory.keys()):
+        if name in groups:
+            continue
         base = groups["_EP" if name in ("_MC2", "_MOE_EP") and spec["parallel"]["ep"] else "_TP"]
         ranks = inventory.get(name, base.ranks)
         require(

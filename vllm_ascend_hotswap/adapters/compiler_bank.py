@@ -115,8 +115,15 @@ def executable(rows):
             return [*resident, stamp(value.func), stamp(value.args), stamp(value.keywords)]
         if isinstance(value, FunctionType):
             code = value.__code__
-            bindings = [(name, stamp(value.__globals__.get(name, _MISSING)))
-                        for name in sorted(_global_names(code))]
+            # Dynamo wrappers inherit the user's __module__ via wraps. Their
+            # defining globals contain process-wide caches reset by other jobs.
+            namespace = value.__globals__
+            owner = namespace.get("__name__", "")
+            framework = owner.partition(".")[0] in ("torch", "torch_npu")
+            bindings = [] if framework else [
+                (name, stamp(namespace.get(name, _MISSING)))
+                for name in sorted(_global_names(code))
+            ]
             return [*resident, stamp(code), stamp(value.__defaults__), stamp(value.__kwdefaults__),
                     stamp(value.__closure__), bindings]
         call = getattr(cls, "__call__", None)
