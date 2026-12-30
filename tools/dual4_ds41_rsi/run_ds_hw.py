@@ -63,7 +63,7 @@ def execute(root,p,deadline):
     def verified(receipt):
         require(receipt.get("witness",{}).get("ok") and receipt["verdict"]=="RECOMPILED_VERIFIED" and
             {r["rank"] for r in receipt["witness"]["ranks"]}==set(range(4)),str(receipt.get("error",receipt.get("reasons"))))
-    def cycle(name,change,probes=base,warm=False):
+    def cycle(name,change,probes=base,warm=False,*,hw11=False):
         if warm:
             require(control("tx_prewarm",intent=change)["verdict"]=="PREWARMED","warm rejected")
         applied=control("tx_apply",intent=change,probes=probes,restore_probes=base)
@@ -78,7 +78,8 @@ def execute(root,p,deadline):
         verified(rb)
         score = rollback_metrics(rb, elapsed, base)
         atomic(path, dict(receipt=rb, scheduler=scheduler, **score))
-        require(score["hw11_ok"], f"HW-11 rollback failed {score}")
+        if not hw11:
+            require(score["rollback_correctness_ok"], f"rollback correctness failed {score}")
         require(rb["version"]=="Base","wrong rollback head")
         if warm:
             require(all(r["compiler_witness"]["compiler_source"]=="snapshot_restore" for r in applied["witness"]["ranks"]),"prewarm miss")
@@ -92,11 +93,17 @@ def execute(root,p,deadline):
     limit=2048 if p["ring"]=="ring0" else 1536
     active=sizes[:-1]
     update=dict(max_num_batched_tokens=limit,cuda_graph_bs=active)
+    # Keep every original request and the three separate proof IDs per
+    # descriptor. A single ngram request can visit several exact shapes.
+    excluded=tuple(k for k,d in descriptors.items() if d[1]==sizes[-1])
+    require(excluded,"missing excluded DS descriptors")
     ref=next(row for row in base if len(row["prompts"])==sizes[-1]*4)
-    negatives=[dict(ref,id=f"{k}-{j}",excluded_descriptor=k,dp_size=4)
-        for k,d in descriptors.items() if d[1]==sizes[-1] for j in range(3)]
+    compound=[dict(row,excluded_descriptor=excluded[0],excluded_probe=excluded) if row is ref
+              else row for row in base]
+    negatives=[dict(ref,id=f"{k}-{j}",excluded_descriptor=k,excluded_probe=excluded,dp_size=4)
+               for k in excluded for j in range(3)]
     for i in range(5):
-        cycle(f"HW-07/compound-{i}",intent(0,launch_updates=update),[*base,*negatives])
+        cycle(f"HW-07/compound-{i}",intent(0,launch_updates=update),[*compound,*negatives])
     for i in range(5):
         cycle(f"HW-08/clean-{i}",intent(0,recapture_clean_graph=True))
     for i in (2,3):
@@ -107,10 +114,6 @@ def execute(root,p,deadline):
         atomic(work/f"HW-08/negative-{i}.json",neg)
         require(expected_rejection(i,neg) and (neg.get("error") or neg.get("verdict")=="REJECTED") and
                 control("tx_status")==dict(head="Base",pending=False),"negative admitted or fenced")
-    scores = []
-    for i in range(10):
-        score,applied=cycle(f"HW-11/bank-{i}",intent(i%2),warm=i%2==0)
-        scores.append(score)
     shadow_proofs=[]
     for i,index in enumerate((0,1,4)):
         check()
@@ -118,13 +121,20 @@ def execute(root,p,deadline):
         _,sync=cycle(f"HW-14/sync-{i}",change)
         try:
             jobs=c.shadow_compile(change)
-            verify_shadow(jobs,sync["witness"]["ranks"],4)
+            previous=sum(j["shadow_backend"]=="npu_context" for proof in shadow_proofs for j in proof["jobs"])
+            verify_shadow(jobs,sync["witness"]["ranks"],4,previous_fallbacks=previous)
             proof=dict(jobs=jobs,intent=change)
             atomic(work/f"HW-14/job-{i}.json",proof)
             shadow_proofs.append(proof)
         finally:
             c.control("tx_cancel_prepare")
     require(len(shadow_proofs)==3,"incomplete DS shadow matrix")
+    scores = []
+    for i in range(10):
+        score,_=cycle(f"HW-11/bank-{i}",intent(i%2),warm=i%2==0,hw11=True)
+        scores.append(score)
+        atomic(work/"HW-11/scores.json",scores)
+    require(len(scores)==10 and all(r["hw11_ok"] for r in scores),f"HW-11 rollback failed {scores}")
     return dict(shadow=shadow_proofs,rollback_ms=[r["elapsed_ms"] for r in scores],
                 rollback_switch_ms=[r["switch_ms"] for r in scores], rollbacks=scores)
 

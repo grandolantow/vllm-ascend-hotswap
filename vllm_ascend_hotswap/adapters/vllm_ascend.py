@@ -459,6 +459,14 @@ def _capture_model(
     return times
 
 
+def excluded_window(probe):
+    target = probe["excluded_descriptor"]
+    group = probe.get("excluded_probe", (target,))
+    if not isinstance(group, (list, tuple, set, frozenset)) or target not in group:
+        raise ConsistencyError("excluded probe group missing target")
+    return tuple(group)
+
+
 def edited_fused_norm(patches):
     import ast
     def calls(src):
@@ -744,10 +752,22 @@ class VllmWorker(Worker):
     def set_excluded_probe(self, tx_id, key):
         if (
             tx_id != self._active_tx_id or not self.activated or not self.verify_stack
-            or (key is not None and key not in self.plan.excluded_descriptors)
             or (key is None) == (self.excluded_probe is None)
         ):
             raise ConsistencyError("invalid excluded probe window")
+        if key is not None:
+            if isinstance(key, str):
+                key = (key,)
+            if not isinstance(key, (tuple, list, set, frozenset)) or not key or not all(
+                isinstance(k, str) for k in key
+            ):
+                raise ConsistencyError("invalid excluded probe group")
+            key = frozenset(key)
+            descriptors = self.plan.descriptors
+            if (not key.issubset(self.plan.excluded_descriptors)
+                    or not key.issubset(descriptors)
+                    or len({descriptors[k][1] for k in key}) != 1):
+                raise ConsistencyError("invalid excluded probe descriptors")
         self.excluded_probe = key
         self.decode_descriptor = None
         return True
@@ -762,7 +782,7 @@ class VllmWorker(Worker):
                 if _decode_only():
                     key = getattr(self, "decode_descriptor", None)
                     if (
-                        key is not None and key == self.excluded_probe
+                        key is not None and self.excluded_probe and key in self.excluded_probe
                         and self.activated and key in self.plan.excluded_descriptors
                         and self.plan.descriptors[key][0] == n
                     ):
@@ -2029,7 +2049,7 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
             excluded = stage == "active" and p.get("excluded_descriptor")
             if excluded:
                 tx_id = self.last["activate"][0].tx_id
-                self.utility(self.route, "excluded_probe", tx_id, excluded)
+                self.utility(self.route, "excluded_probe", tx_id, excluded_window(p))
             try:
                 if "expected_top20" in p:
                     outputs = self.generate(dict(p["request"], logprobs=20))

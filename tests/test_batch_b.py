@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import chdir
 from dataclasses import replace
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,37 @@ from vllm_ascend_hotswap.adapters.hooks import HookStack
 
 
 class Campaign(unittest.TestCase):
+    def test_shadow_device_per_rank(self):
+        from vllm_ascend_hotswap.adapters.shadow_compiler import shadow_device
+
+        plan = self.dry()
+        for slot in (plan["wave_a"]["w1_tp2_suite"], *plan["wave_b"]):
+            devices = ",".join(map(str, slot["cards"]))
+            self.assertIn("VAHS_SHADOW_DEVICE=" + devices, slot["docker"])
+            with patch.dict(
+                os.environ,
+                VAHS_SHADOW_DEVICE=devices,
+                VAHS_ALLOWED_DEVICES=devices,
+                ASCEND_RT_VISIBLE_DEVICES=devices,
+            ):
+                self.assertEqual([shadow_device(r) for r in range(len(slot["cards"]))], slot["cards"])
+                with self.assertRaises(ConsistencyError):
+                    shadow_device(len(slot["cards"]))
+                os.environ["VAHS_SHADOW_DEVICE"] = "99"
+                with self.assertRaises((ValueError, ConsistencyError)):
+                    shadow_device(0)
+
+    def test_stock_default_plugins(self):
+        with (
+            patch.dict(os.environ, VLLM_PLUGINS="ascend", VAHS_ENABLED="1", PYTHONPATH="suite"),
+            patch.object(subprocess, "Popen", side_effect=InterruptedError) as popen,
+        ):
+            with self.assertRaises(InterruptedError):
+                live.stock(None)
+            env = popen.call_args.kwargs["env"]
+            self.assertFalse({"VLLM_PLUGINS", "VAHS_ENABLED", "PYTHONPATH"}.intersection(env))
+            self.assertIn("-I", popen.call_args.args[0])
+
     def dry(self, *args):
         return json.loads(
             subprocess.check_output([sys.executable, campaign.__file__, "--dry-run", *args])
@@ -292,6 +324,125 @@ class Norm(unittest.TestCase):
 
 
 class Evidence(unittest.TestCase):
+    def test_non_hw11_switch_keeps_slow_verified_rollback(self):
+        row = NS(
+            verdict=live.Verdict.RECOMPILED_VERIFIED,
+            witness=NS(ok=True, ranks=[0]),
+            phase_timings=NS(switch_ms=140),
+            tx_id="slow",
+            reasons=[],
+        )
+        s = NS(
+            arm="w2_q32_suite",
+            base=[{"id": "full"}],
+            tp=1,
+            check_cleanliness=Mock(),
+            tx=NS(rollback=AsyncMock(return_value=row), head="Base", pending=False),
+        )
+        score = dict(
+            rollback_correctness_ok=True,
+            rollback_sla_600ms_ok=False,
+            hw11_ok=False,
+            elapsed_ms=3200,
+            switch_ms=140,
+            witness_ms=3000,
+        )
+        with (
+            patch.object(live, "atomic"),
+            patch.object(live, "to_wire", return_value={"capture_profile_ms": [{}]}),
+            patch.object(metrics, "rollback_metrics", return_value=score) as measured,
+        ):
+            rb = asyncio.run(live.Session.switch(s))
+            self.assertEqual({k: rb[k] for k in score}, score)
+            self.assertEqual(measured.call_args.args[2], s.base)
+            measured.return_value = dict(score, rollback_correctness_ok=False)
+            with self.assertRaisesRegex(RuntimeError, "correctness"):
+                asyncio.run(live.Session.switch(s))
+
+    def test_bank_persists_ten_before_sla_failure(self):
+        slow = dict(hw11_ok=False, rollback_sla_600ms_ok=False, rollback_correctness_ok=True)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            chdir(tmp),
+            patch.object(suites, "equivalent", return_value=BAD),
+            patch.object(
+                suites,
+                "pair",
+                AsyncMock(return_value={"rollback": dict(receipt={}, elapsed_ms=3200, **slow)}),
+            ) as pair,
+            patch.object(metrics, "rollback_metrics", return_value=slow),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "HW-11"):
+                asyncio.run(suites.bank(NS(base=[])))
+            self.assertEqual(pair.await_count, 10)
+            for name in ("scores", "receipts"):
+                self.assertEqual(len(json.loads(Path("HW-11/" + name + ".json").read_text())), 10)
+
+    def test_ds_sla_failure_runs_last_and_preserves_grouped_probes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            common.atomic(work / "cold_reference.json", {})
+            common.atomic(work / "candidates.json", [dict(new_source=str(i)) for i in range(5)])
+            ranks = [
+                dict(rank=i, compiler_witness=dict(compiler_source="snapshot_restore")) for i in range(4)
+            ]
+            receipt = dict(
+                verdict="RECOMPILED_VERIFIED",
+                version="Base",
+                witness=dict(ok=True, ranks=ranks, plan_b_ir_equivalent=True, clean_graph_verified=True),
+            )
+            base = [dict(id="bs8", prompts=["p"] * 8)]
+            calls = []
+
+            def control(action, **kw):
+                if action == "tx_apply":
+                    source = kw["intent"]["modules"][0]["new_source"]
+                    if source in ("2", "3"):
+                        return dict(error="logit drift" if source == "2" else "invalid recompile")
+                    if kw["intent"].get("launch_updates"):
+                        probes = kw["probes"]
+                        self.assertEqual(len(probes), 7)
+                        self.assertTrue(all(p["excluded_probe"] == ("a", "b") for p in probes))
+                    calls.append("apply")
+                if action == "tx_status":
+                    return dict(head="Base", pending=False)
+                if action == "tx_rollback":
+                    calls.append("rollback")
+                if action == "tx_prewarm":
+                    return dict(verdict="PREWARMED")
+                if action == "get_sched":
+                    n = 2048 if calls[-1] == "apply" else 4096
+                    return dict(results=[dict(dp_rank=i, max_num_batched_tokens=n) for i in range(4)])
+                return receipt
+
+            def compile_next(change):
+                calls.append("shadow")
+                return []
+
+            server = NS(control=control, shadow_compile=compile_next)
+            with (
+                patch.object(run_ds_hw.rings, "client", return_value=server),
+                patch.object(
+                    run_ds_hw, "independent_base", return_value=({"a": [2, 2], "b": [6, 2]}, [1, 2], base)
+                ),
+                patch.object(suites, "verify_shadow"),
+                patch.object(
+                    run_ds_hw,
+                    "rollback_metrics",
+                    return_value=dict(
+                        rollback_correctness_ok=True,
+                        rollback_sla_600ms_ok=False,
+                        hw11_ok=False,
+                        elapsed_ms=3200,
+                    ),
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "HW-11"):
+                    run_ds_hw.execute(work, dict(work=tmp, ring="ring0"), float("inf"))
+            self.assertEqual(calls.count("shadow"), 3)
+            self.assertEqual(calls[-21:], ["shadow"] + ["apply", "rollback"] * 10)
+            self.assertEqual(len(list((work / "HW-11").glob("*-rollback.json"))), 10)
+
     def test_top20_round_trip_and_each_contamination_restore(self):
         ranked = tuple(
             tuple(tuple((i, -float(i)) for i in range(20)) for _ in range(16)) for _ in range(16)
@@ -475,6 +626,48 @@ class Evidence(unittest.TestCase):
 
 
 class Shadow(unittest.TestCase):
+    def test_profile_fallback_budget(self):
+        ranks = [dict(rank=0, compiler_witness=dict(compiler_artifact_digest_after="fx"))]
+        job = dict(
+            rank=0,
+            fx_digest="fx",
+            state="READY",
+            shadow_backend="npu_context",
+            bundles=["a"],
+            fallback_count=1,
+            fallback_reason="device context required",
+            peak_reserved_bytes=2048 * 2**20,
+        )
+        suites.verify_shadow([job], ranks, 1)
+        for extra in (
+            dict(fallback_count=2),
+            dict(peak_reserved_bytes=2048 * 2**20 + 1),
+            dict(fallback_reason="syntax error"),
+            dict(shadow_backend="sync"),
+        ):
+            with self.assertRaises(RuntimeError):
+                suites.verify_shadow([dict(job, **extra)], ranks, 1)
+        with self.assertRaises(RuntimeError):
+            suites.verify_shadow([job], ranks, 1, previous_fallbacks=1)
+
+    def test_group_registry_and_ascend_cleanup(self):
+        state = NS(_GROUPS={})
+        ascend = NS(_MC2=None, _MLP_TP=None)
+        spec = dict(parallel=dict(tp=1, dp=4, ep=True, rank=2, dp_rank=2, tp_rank=0, ep_rank=2))
+        modules = {
+            "vllm.distributed": NS(parallel_state=state),
+            "vllm_ascend.distributed.parallel_state": ascend,
+        }
+        with patch.dict(sys.modules, modules), HookStack() as stack:
+            shadow_factory.install_parallel(spec, stack)
+            self.assertEqual(len(state._GROUPS), 9)
+            self.assertEqual(ascend._MC2.device_group.size(), 4)
+            self.assertEqual(ascend._MLP_TP.cpu_group.size(), 1)
+            self.assertIs(state._GROUPS["ep:0"](), state._EP)
+            self.assertIs(state._GROUPS["mc2:0"](), ascend._MC2)
+        self.assertEqual(vars(state), {"_GROUPS": {}})
+        self.assertEqual(vars(ascend), {"_MC2": None, "_MLP_TP": None})
+
     def test_distributed_shapes(self):
         for tp, dp, ep in ((2, 1, False), (1, 4, True)):
             for rank in range(tp * dp):
@@ -495,6 +688,7 @@ class Shadow(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     shadow_factory.rank_groups(dict(spec, tp_rank=tp))
 
+    @unittest.skipUnless(find_spec("torch"), "requires CPU PyTorch")
     def test_fake_parameter_shapes_without_groups_or_weights(self):
         # Real CPU FakeTensorMode with an in-memory distributed model constructor.
         subprocess.run(
@@ -514,8 +708,14 @@ state=NS()
 def model(vllm_config):
     p=vllm_config.parallel_config
     assert p.rank==state._WORLD.rank_in_group and p.data_parallel_size==state._DP.world_size
-    return torch.nn.Linear(32,32//state._TP.world_size,bias=False)
+    layer=torch.nn.Linear(32,32//state._TP.world_size,bias=False)
+    def post():
+        layer.weight=torch.nn.Parameter(layer.weight.t())
+    layer.process_weights_after_loading=post
+    return layer
 def engine(**kw):
+    assert kw["data_parallel_rank"]==state._DP.rank_in_group
+    assert kw["data_parallel_size_local"]==state._DP.world_size
     return NS(create_engine_config=lambda:NS(parallel_config=NS(),model_config=NS(
         hf_config=NS(to_dict=lambda:{}),dtype=torch.float32)))
 modules={"vllm.engine.arg_utils":NS(EngineArgs=engine),"vllm.distributed":NS(parallel_state=state),
@@ -534,6 +734,13 @@ with tempfile.TemporaryDirectory() as d,patch.dict(sys.modules,modules),patch.di
                 fn,args,_,backend=factory.build(spec,fake)
                 assert fn.__self__.weight.fake_mode is fake and args[0].fake_mode is fake
                 assert not torch.distributed.is_initialized()
+                comm=state._EP.device_communicator
+                assert comm.combine(comm.dispatch(*args)[0]) is args[0]
+                assert state._TP.broadcast(comm.all_to_all(args[0])) is args[0]
+                spec["factory_config"]["quantization"]="ascend" if tp==2 else "deepseek_v4_fp8"
+                spec["parameters"]["weight"].update(shape=[32,32//tp],stride=[1,32])
+                fn,_,_,_=factory.build(spec,fake)
+                assert fn.__self__.weight.fake_mode is fake and fn.__self__.weight.stride()==(1,32)
                 spec["parameters"]["weight"]["shape"]=[33,32]
                 try: factory.build(spec,fake)
                 except RuntimeError as exc: assert "parameter mismatch" in str(exc)
@@ -617,7 +824,7 @@ class Server:
     ticks = 0
 
     def completion(self, prompt, n):
-        self.ticks += 1
+        self.ticks += 98 if self.staged else 100
         return [7] * n
 
     def ranks(self, **extra):
@@ -758,7 +965,7 @@ class RedRSI(unittest.TestCase):
         self.assertEqual(source.count("npu_swiglu"), 1)
         self.assertNotIn(" * ", source)
         calls = []
-        ns = dict(torch_npu=NS(npu_swiglu=lambda x, dim: calls.append(dim)))
+        ns = dict(torch_npu=NS(npu_swiglu=lambda x, dim=-1, /: calls.append(dim)))
         exec(source, ns)
         for ndim in (2, 3):
             ns["AscendSiluAndMul"]().forward_oot(NS(ndim=ndim))
@@ -786,8 +993,9 @@ class RedRSI(unittest.TestCase):
             self.assertEqual(cold, [7, 1])
             rows = {i: json.loads(Path(f"HW-19/R{i}.json").read_text()) for i in range(1, 9)}
             self.assertEqual(len({r["tx_id"] for r in rows.values()}), 8)
-            self.assertEqual(rows[1]["matched"], [1000] * 3)
-            self.assertEqual(rows[1]["full"], [1000] * 5)
+            self.assertEqual(rows[1]["minimum_gain_pct"], 1.2)
+            self.assertEqual(rows[1]["matched"], [98000] * 3)
+            self.assertEqual(rows[1]["full"], [98000] * 5)
             self.assertNotIn("baseline_injection", rows[1])
             self.assertEqual(rows[4]["decision"], "Full Benchmark")
             self.assertEqual(rows[5]["intent"]["launch_updates"], {"max_num_batched_tokens": 512})
@@ -800,6 +1008,32 @@ class RedRSI(unittest.TestCase):
             for i in (1, 4, 5, 6, 7, 8):
                 self.assertEqual(rows[i]["calls"].count("tx_observe_stop"), 1)
                 self.assertFalse(rows[i]["tx_observe_stop"]["observing"])
+
+    def test_honest_r1_miss_preserves_r2_to_r8(self):
+        server = Server()
+
+        def no_gain(*args):
+            server.ticks += 100
+            return [7] * 64
+
+        server.completion = no_gain
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            chdir(tmp),
+            patch.object(cases, "policy", return_value=lambda root: 1.2),
+            patch.object(cases.probes, "source", return_value=(None, None, BAD)),
+            patch.object(cases, "equivalent", return_value=BAD),
+            patch.object(cases, "time", NS(monotonic=lambda: server.ticks, sleep=Mock())),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "R1 failed: Full Benchmark"):
+                cases.run(lambda: server, [dict(prompts=["golden"])], [7] * 64, lambda i: True)
+            for i in range(1, 9):
+                row = json.loads(Path(f"HW-19/R{i}.json").read_text())
+                self.assertTrue(row["tx_id"] and row["decision"])
+                if i == 1:
+                    self.assertEqual(row["baseline"], row["full"])
+                    self.assertNotIn("tx_commit", row)
+                    self.assertEqual(row["tx_abort"]["state"], "RESTORED")
 
     def test_resident_hook_blocks_timing(self):
         consumer = object.__new__(cases.Consumer)

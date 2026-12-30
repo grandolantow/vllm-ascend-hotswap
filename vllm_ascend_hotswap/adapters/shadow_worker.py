@@ -104,11 +104,13 @@ def compile_unit(spec, device):
         if not fx.regions:
             raise RuntimeError("missing VllmBackend FX evidence")
         unit.save_compiled_function("clean-unit.aot" if spec["identity"]["clean_flag"] else "unit.aot")
-        if device and torch.npu.max_memory_reserved() > 2048 * 2**20:
+        peak_reserved_bytes = torch.npu.max_memory_reserved() if device else 0
+        if peak_reserved_bytes > 2048 * 2**20:
             raise RuntimeError("shadow memory budget exceeded")
         if not device and getattr(getattr(torch, "npu", None), "is_initialized", lambda: False)():
             raise RuntimeError("CPU shadow opened device")
         return dict(
+            peak_reserved_bytes=peak_reserved_bytes,
             binding_digest=binding,
             regions=fx.regions,
             matches=fx.matches,
@@ -147,6 +149,6 @@ if __name__ == "__main__":
             Path("clean-fx.json").write_text(json.dumps(result))
     except Exception as exc:
         if needs_context(exc):
-            Path("context-required").write_text(type(exc).__name__)
+            Path("context-required").write_text(str(exc))
             sys.exit(42)
         raise

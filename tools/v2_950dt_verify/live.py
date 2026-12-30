@@ -258,7 +258,7 @@ class Session:
         )
         return dict(adapter=raw, identities=self.rpc("clean", stage))
 
-    async def switch(self, change=None, expected=None, restore=None):
+    async def switch(self, change=None, expected=None, restore=None, *, hw11=False):
         args = dict(probes=expected or self.base, restore_probes=restore or self.base)
         started = time.perf_counter_ns()
         receipt = await (self.tx.apply(change, **args) if change else self.tx.rollback(**args))
@@ -277,9 +277,9 @@ class Session:
             self.arm in ("silu", "norm", "soak3") or receipt.verdict == Verdict.RECOMPILED_VERIFIED
         ):
             timing = metrics.rollback_metrics(wire, elapsed_ms, args["probes"])
-            if not timing["hw11_ok"]:
-                atomic(f"HW-11/failed-{receipt.tx_id}.json", dict(receipt=wire, **timing))
-            require(timing["hw11_ok"], f"HW-11 rollback failed {timing}")
+            if not hw11:
+                atomic(f"rollbacks/{receipt.tx_id}.json", dict(receipt=wire, **timing))
+                require(timing["rollback_correctness_ok"], f"rollback correctness failed {timing}")
         clean = self.check_cleanliness(self.arm if (change and self.arm != "lazy") else None)
         return dict(
             receipt=wire,
@@ -719,7 +719,7 @@ def sequence(track,target):
 
 def stock(session):
     env={k:v for k,v in os.environ.items() if not k.startswith(("VAHS_","OPEN_RSI","PYTHONPATH"))}
-    env["VLLM_PLUGINS"]="ascend"
+    env.pop("VLLM_PLUGINS", None)
     cmd=[sys.executable,"-I",str(Path(__file__).with_name("stock.py"))]
     traces=[]
     with subprocess.Popen(cmd,env=env,text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE) as child:

@@ -32,12 +32,12 @@ def equivalent(index=0,norm=False):
     return replace(patch,new_source=src)
 
 
-async def pair(s,change,expected=None,warm=False):
+async def pair(s,change,expected=None,warm=False,*,hw11=False):
     if warm:
         receipt=await s.tx.prewarm(change)
         require(receipt.verdict==Verdict.PREWARMED,"prewarm failed")
     a=await s.switch(change,expected)
-    rb=await s.switch(restore=expected)
+    rb=await s.switch(restore=expected,hw11=hw11)
     if warm:
         require(receipt.staged_version==a["receipt"]["version"] and
                 all(r["compiler_witness"]["compiler_source"]=="snapshot_restore" for r in a["receipt"]["witness"]["ranks"]),"prewarm miss")
@@ -48,12 +48,13 @@ async def bank(s,norm=False):
     rows=[]
     for i in range(5):
         for j in range(2):
-            row=await pair(s,intent(modules=(equivalent(2*i+j,norm),)),warm=j==0)
+            row=await pair(s,intent(modules=(equivalent(2*i+j,norm),)),warm=j==0,hw11=True)
             rows.append(row)
             atomic("HW-11/receipts.json",rows)
     rollbacks = [row["rollback"] for row in rows]
     scores = [metrics.rollback_metrics(r["receipt"], r["elapsed_ms"], s.base) for r in rollbacks]
-    require(all(r["hw11_ok"] for r in scores), f"HW-11 rollback failed {scores}")
+    atomic("HW-11/scores.json",scores)
+    require(len(scores)==10 and all(r["hw11_ok"] for r in scores), f"HW-11 rollback failed {scores}")
     return dict(
         rollback_ms=[r["elapsed_ms"] for r in scores],
         rollback_switch_ms=[r["switch_ms"] for r in scores],
@@ -244,7 +245,7 @@ async def m3_rss10(s):
         points.append(sample())
         rb=await s.switch()
         atomic(f"HW-12A/rollback-{i+1}.json", rb)
-        metrics.snapshot_switch_ms(rb["receipt"], rb["elapsed_ms"])
+        require(rb["rollback_correctness_ok"], "HW-12A rollback correctness failed")
         points.append(sample())
         delta=metrics.difference(s.logits("reclaimed"),s.original)
         s.rpc("trim")
@@ -281,18 +282,28 @@ async def shadow(s,change,overlap=False,work=1):
     raise TimeoutError("shadow build")
 
 
-def verify_shadow(jobs,ranks,count):
+def verify_shadow(jobs,ranks,count,*,previous_fallbacks=0):
     expected={r["rank"]:r["compiler_witness"]["compiler_artifact_digest_after"] for r in ranks}
     require(len(jobs)==len(ranks)==count and set(expected)=={r["rank"] for r in jobs}==set(range(count)),
             "incomplete shadow ranks")
     for job in jobs:
-        require(job["state"]=="READY" and job["shadow_backend"]=="cpu_fake" and job["bundles"]
+        backend=job["shadow_backend"]
+        device=backend=="npu_context"
+        peak=job.get("peak_reserved_bytes",None if device else 0)
+        previous_fallbacks+=int(device)
+        require(backend in ("cpu_fake","npu_context") and previous_fallbacks<=1
+                and job.get("fallback_count",0)==int(device)
+                and (not device or job.get("fallback_reason")=="device context required")
+                and type(peak) is int and 0<=peak<=(2048*2**20 if device else 0),
+                "shadow fallback or memory budget")
+        require(job["state"]=="READY" and job["bundles"]
                 and job["fx_digest"] and job["fx_digest"]==expected[job["rank"]],"shadow FX mismatch")
     return expected
 
 
 async def shadow_matrix(s,norm):
     seen=set()
+    fallbacks=0
     for i in range(3):
         module=equivalent(i,norm)
         require(module.new_source not in seen,"duplicate candidate")
@@ -302,7 +313,8 @@ async def shadow_matrix(s,norm):
         try:
             proof=await shadow(s,change)
             ranks=reference["apply"]["receipt"]["witness"]["ranks"]
-            expected=verify_shadow(proof["jobs"],ranks,s.tp)
+            expected=verify_shadow(proof["jobs"],ranks,s.tp,previous_fallbacks=fallbacks)
+            fallbacks+=sum(j["shadow_backend"]=="npu_context" for j in proof["jobs"])
             require(len(proof["fx"])==s.tp,"missing FX ranks")
             for rank,bundles in enumerate(proof["fx"]):
                 require(len(bundles)==1 and bundles[0]["fx"]==expected[rank],"shadow IR mismatch")

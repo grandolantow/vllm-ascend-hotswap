@@ -2,6 +2,9 @@
 
 from collections import Counter
 from dataclasses import replace
+from importlib.util import find_spec
+import subprocess
+import sys
 from pathlib import PurePath
 import re
 import tempfile
@@ -28,6 +31,52 @@ else:
 
 
 class StructuralIdentity(unittest.TestCase):
+    @unittest.skipUnless(find_spec("torch"), "requires CPU PyTorch")
+    def test_compiled_module_resident_closure(self):
+        subprocess.run([sys.executable, "-c", """
+import torch
+from vllm_ascend_hotswap.adapters.compiler_bank import executable
+def run():
+    scale = 1
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(2))
+        def forward(self, x):
+            return x * self.weight * scale
+    model = Model()
+    fn = torch.compile(model.forward, backend="eager")
+    rows = [{"_compiled_callable": fn, "weight": model.weight}]
+    x = torch.ones(2)
+    assert torch.equal(fn(x), x)
+    before = executable(rows)
+    assert torch.equal(fn(x), x) and executable(rows) == before
+    scale = 5
+    assert executable(rows) != before and torch.equal(fn(x), 5*x)
+    current = executable(rows)
+    model.weight.data = model.weight.detach().clone()
+    assert executable(rows) != current
+run()
+"""], check=True)
+
+    def test_callable_and_nested_mutable_globals(self):
+        env = {"settings": {"scale": [1], "labels": {1}}}
+        exec("class Op:\n def __call__(self): return settings, self.bias", env)
+        op = env["Op"]()
+        op.bias = 1
+        rows = [{"aot_compiled_fn": op}]
+        env["settings"]["cycle"] = rows
+        for mutate in (lambda: setattr(op, "bias", 5),
+                       lambda: env["settings"]["labels"].add(5),
+                       lambda: env["settings"]["scale"].append(5),
+                       lambda: env["settings"].update(new=5),
+                       lambda: setattr(type(op), "__call__", lambda self: 5)):
+            before = executable(rows)
+            self.assertEqual(before, executable(rows))
+            mutate()
+            self.assertNotEqual(before, executable(rows))
+
+
     def test_typing_and_stdlib(self):
         def hint(bound):
             return typing.Annotated[list[typing.TypeVar("T", bound=bound)], object()]
@@ -98,6 +147,32 @@ class StructuralIdentity(unittest.TestCase):
 
 
 class DescriptorFallback(unittest.TestCase):
+    def test_ngram_window_rejects_active_and_mixed_request_counts(self):
+        w=object.__new__(va.VllmWorker)
+        w._active_tx_id="tx"
+        w.activated=w.verify_stack=True
+        w.excluded_probe=None
+        w.capture_window=False
+        w.excluded_probe_calls=Counter()
+        w.python_calls=0
+        w.caps=NS(captured_buckets=(2,4,6))
+        w.plan=NS(excluded_descriptors=("k1","k3","other"),
+                  descriptors={"k1":[2,2],"k3":[6,2],"other":[4,4],"active":[6,6]})
+        for group in ((),("k1","active"),("other","k3"),("unknown",)):
+            with self.assertRaises(ConsistencyError):
+                w.set_excluded_probe("tx",group)
+        with self.assertRaises(ConsistencyError):
+            va.excluded_window(dict(excluded_descriptor="k1",excluded_probe=["k3"]))
+        with patch.object(va,"_decode_only",return_value=True):
+            for group in (("k1","k3"),{"k1","k3"},["k1","k3"]):
+                w.set_excluded_probe("tx",group)
+                for key in ("k1","k3","active"):
+                    w.decode_descriptor=key
+                    w.wrap(lambda:NS(shape=w.plan.descriptors[key]))()
+                w.set_excluded_probe("tx",None)
+        self.assertEqual(w.excluded_probe_calls,{"k1":3,"k3":3})
+        self.assertEqual(w.python_calls,3)
+
     def test_shared_token_count(self):
         from types import ModuleType
         import sys

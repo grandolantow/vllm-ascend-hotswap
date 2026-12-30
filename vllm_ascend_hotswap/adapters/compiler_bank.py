@@ -1,7 +1,9 @@
 """A snapshot lives on its graph bank. There is no independent version cache."""
 
 from dataclasses import dataclass, replace
-from types import CodeType, FunctionType, MethodType
+from types import CellType, CodeType, FunctionType, MethodType, MemberDescriptorType
+import dis
+import marshal
 from functools import partial
 from collections import Counter
 import copy
@@ -56,26 +58,86 @@ def state(modules):
     )
 
 
+def _global_names(code):
+    names = {op.argval for op in dis.get_instructions(code)
+             if op.opname in ("LOAD_GLOBAL", "LOAD_NAME")}
+    for const in code.co_consts:
+        if isinstance(const, CodeType):
+            names.update(_global_names(const))
+    return names
+
+
 def executable(rows):
-    semantic = Semantic()
+    """Seal resident executables, including mutable Python inputs to their code.
+
+    Unlike portable FX fingerprints, a bank can only be restored into its
+    original process. Opaque handles and module owners must stay resident.
+    """
+    torch = sys.modules.get("torch")
+    tensor = getattr(torch, "Tensor", ())
+    module = getattr(getattr(torch, "nn", None), "Module", ())
+    seen = {}
 
     def stamp(value):
         if value is _MISSING:
             return ["missing"]
+        cls = type(value)
+        if cls in (str, int, bool, type(None)):
+            return [cls.__name__, value]
+        if cls in (float, complex, bytes, CodeType):
+            # Marshal v2 has no reference-count dependent sharing flags.
+            return [cls.__name__, digest(marshal.dumps(value, 2).hex())]
+        key = id(value)
+        if key in seen:
+            return ["ref", seen[key]]
+        seen[key] = len(seen)
+        kind = (cls.__module__, cls.__qualname__)
+        resident = ["resident", kind, key]
+        if isinstance(value, tensor):
+            return [*resident, value.data_ptr(), list(value.shape), list(value.stride()), str(value.dtype)]
+        if isinstance(value, (type, module)) or cls.__module__.startswith(("torch.", "torch_npu.")):
+            return resident
+        if isinstance(value, CellType):
+            try:
+                item = value.cell_contents
+            except ValueError:
+                return ["empty_cell"]
+            return ["cell", stamp(item)]
         if isinstance(value, (tuple, list)):
-            return [stamp(v) for v in value]
+            return [kind, [stamp(item) for item in value]]
         if isinstance(value, dict):
-            return [(stamp(k), stamp(v)) for k, v in value.items()]
-        if isinstance(value, (FunctionType, MethodType, partial)):
-            # Keep the resident callable identity guard as well as hashing
-            # defaults, closure cells and referenced globals (including cycles).
-            return [id(value), semantic(value)]
-        if value is None or isinstance(value, (int, float, str, bool, bytes, CodeType, set)):
-            return semantic(value)
-        code = getattr(value, "__code__", None)
-        return [id(value), Semantic()(code)]
+            return [kind, [(stamp(k), stamp(v)) for k, v in value.items()]]
+        if isinstance(value, (set, frozenset)):
+            return [kind, [stamp(item) for item in sorted(value, key=id)]]
+        if isinstance(value, MethodType):
+            return [*resident, stamp(value.__func__), stamp(value.__self__)]
+        if isinstance(value, partial):
+            return [*resident, stamp(value.func), stamp(value.args), stamp(value.keywords)]
+        if isinstance(value, FunctionType):
+            code = value.__code__
+            bindings = [(name, stamp(value.__globals__.get(name, _MISSING)))
+                        for name in sorted(_global_names(code))]
+            return [*resident, stamp(code), stamp(value.__defaults__), stamp(value.__kwdefaults__),
+                    stamp(value.__closure__), bindings]
+        call = getattr(cls, "__call__", None)
+        if isinstance(call, FunctionType):
+            # Seal inputs actually read by the implementation. Runtime
+            # bookkeeping (for example, call logs) can change on every replay.
+            fields = getattr(value, "__dict__", {})
+            inputs = []
+            for name in sorted(set(call.__code__.co_names)):
+                if name in fields:
+                    inputs.append((name, stamp(fields[name])))
+                elif name == "__dict__":
+                    inputs.append((name, stamp(fields)))
+                else:
+                    field = vars(cls).get(name)
+                    if isinstance(field, MemberDescriptorType):
+                        inputs.append((name, stamp(getattr(value, name, _MISSING))))
+            return [*resident, stamp(call), inputs]
+        return resident
 
-    return digest([{k: stamp(v) for k, v in row.items()} for row in rows])
+    return digest([stamp(row) for row in rows])
 
 
 def configuration(worker):

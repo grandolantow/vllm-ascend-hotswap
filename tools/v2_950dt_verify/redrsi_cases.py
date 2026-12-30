@@ -83,11 +83,11 @@ def same_kernel(module):
     source = module.original_source
     call = "torch_npu.npu_swiglu(x)"
     require(source.count(call) == 1, "ambiguous SwiGLU")
-    return replace(module, new_source=source.replace(call, "torch_npu.npu_swiglu(x, dim=x.ndim - 1)"))
+    return replace(module, new_source=source.replace(call, "torch_npu.npu_swiglu(x, x.ndim - 1)"))
 
 
 class Consumer:
-    requested_min_gain_pct = 0.0
+    requested_min_gain_pct = 1.2
 
     def __init__(self, root, index, c, golden, ids, verify, floor):
         self.run_dir = root
@@ -313,7 +313,7 @@ def run(current, golden, ids, verify):
             root / "baseline_measurements.json",
             {f"full_{i}": dict(latency_ms=t) for i, t in enumerate(row["baseline"])},
         )
-        row["minimum_gain_pct"] = floor(root)
+        row["minimum_gain_pct"] = max(consumer.requested_min_gain_pct, floor(root))
         row["full_limit_ms"] = consumer.current_best_ms / (1 + row["minimum_gain_pct"] / 100)
         row["matched_limit_ms"] = consumer.best_wave_ms * 1.012
         try:

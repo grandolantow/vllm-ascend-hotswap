@@ -260,12 +260,26 @@ def specification(worker, intent, term, epoch):
             value=getattr(owner,key,None)
             if type(value) in (int,str):
                 limits[key]=value
+    engram = getattr(worker.cfg, "engram_config", None)
+    if engram is not None:
+        if hasattr(engram, "model_dump"):
+            engram = engram.model_dump(mode="json")
+        limits["engram_config"] = to_wire(engram)
     speculative=getattr(worker.cfg,"speculative_config",None)
     if getattr(speculative,"method",None)=="ngram":
         limits["speculative_config"]={key:getattr(speculative,key) for key in (
             "method","num_speculative_tokens","prompt_lookup_min","prompt_lookup_max"
         ) if getattr(speculative,key,None) is not None}
+    ascend_state = sys.modules.get("vllm_ascend.distributed.parallel_state")
+    ascend_groups = {}
+    if ascend_state is not None:
+        for name, group in vars(ascend_state).items():
+            if name.startswith("_") and name.isupper() and hasattr(group, "rank_in_group"):
+                ranks = getattr(group, "ranks", None)
+                if isinstance(ranks, (tuple, list)) and all(type(r) is int for r in ranks):
+                    ascend_groups[name] = list(ranks)
     return dict(
+        ascend_groups=ascend_groups,
         identity=identity,
         targets=list(plan.executable_targets),
         parallel=dict(tp=getattr(base,"tp_size",1),dp=getattr(base,"dp_size",1),
@@ -324,8 +338,11 @@ def spawn(spec, path, device, cancel, deadline):
         got, status = os.waitpid(pid, os.WNOHANG)
         if got:
             code = os.waitstatus_to_exitcode(status)
-            if code == 42 and not (path / "context-required").is_file():
-                raise ConsistencyError("unexpected compiler exit")
+            if code == 42:
+                from .shadow_worker import needs_context
+                reason = path / "context-required"
+                check(reason.is_file() and needs_context(RuntimeError(reason.read_text())),
+                      "unexpected compiler exit")
             return code
         if cancel.wait(0.05) or monotonic() >= deadline:
             try:
@@ -339,6 +356,14 @@ def compile_shadow(spec, cancel, deadline, device=None, run=spawn):
     for dev in [None, device] if device is not None else [None]:
         with tempfile.TemporaryDirectory(prefix="vahs-compile-") as tmp:
             path = Path(tmp)
+            if dev is not None and (ticket := os.getenv("VAHS_SHADOW_FALLBACK_TICKET")):
+                # All rank workers for one campaign profile share the work
+                # mount. Reserve the only retry before starting a device child.
+                try:
+                    with open(ticket, "x") as f:
+                        f.write(str(dev))
+                except FileExistsError as exc:
+                    raise ConsistencyError("shadow profile fallback exhausted") from exc
             status = run(spec, path, dev, cancel, deadline)
             if status == 42 and dev is None and not cancel.is_set():
                 continue
@@ -392,6 +417,10 @@ class ShadowJobs:
             else:
                 units, path = self.compiler(spec, self.cancelled, deadline, self.device)
                 check(len(units) == 1 + int(spec["clean_pair"]), "incomplete compilation")
+                check(path in ("cpu", "device"), "unknown shadow backend")
+                peaks = [fx.get("peak_reserved_bytes", 0 if path == "cpu" else None) for _,fx in units]
+                cap = 2048 * 2**20 if path == "device" else 0
+                check(all(type(n) is int and 0 <= n <= cap for n in peaks), "shadow memory budget missing or exceeded")
                 for i, (artifact, fx) in enumerate(units):
                     identity = dict(spec["identity"], clean_flag=bool(i))
                     with self.lock:
@@ -400,6 +429,8 @@ class ShadowJobs:
                         self.job.update(
                             path=path,
                             fx_digest=digest(fx["regions"]),
+                            peak_reserved_bytes=max(peaks),
+                            fallback_count=int(path == "device"),
                             shadow_backend="cpu_fake" if path == "cpu" else "npu_context",
                             fallback_reason="device context required" if path == "device" else None,
                             bundles=[*self.job["bundles"], bundle],
@@ -460,6 +491,18 @@ def background(worker, action, request):
         return row | dict(error=str(exc))
 
 
+def shadow_device(rank):
+    raw = os.getenv("VAHS_SHADOW_DEVICE")
+    if not raw:
+        return None
+    devices = assigned_devices(raw)
+    check(bool(os.getenv("VAHS_ALLOWED_DEVICES") or os.getenv("RSI_ALLOWED_CARDS"))
+          and (len(devices) == 1 or 0 <= rank < len(devices)), "unauthorized shadow rank")
+    device = devices[rank] if len(devices)>1 else devices[0]
+    check(device in assigned_devices(), "unauthorized shadow device")
+    return device
+
+
 def _background(worker, action, request):
     check(
         worker.fence.term == request["term"] and worker.fence.epoch == request["epoch"],
@@ -470,14 +513,7 @@ def _background(worker, action, request):
         return {"state": "VALID"}
     jobs = getattr(worker, "jobs", None)
     if not jobs:
-        device = None
-        if os.getenv("VAHS_SHADOW_DEVICE"):
-            device = int(os.environ["VAHS_SHADOW_DEVICE"])
-            check(
-                device in assigned_devices()
-                and (os.getenv("VAHS_ALLOWED_DEVICES") or os.getenv("RSI_ALLOWED_CARDS")),
-                "unauthorized shadow device",
-            )
+        device = shadow_device(worker.identity.rank)
         worker.jobs = jobs = ShadowJobs(device)
     if action == "prepare_next":
         intent = parse_intent(request["intent"])

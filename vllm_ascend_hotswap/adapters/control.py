@@ -21,7 +21,7 @@ from ..core.witness import parity
 from .numeric import numeric, with_steps, speculation, spec_totals, with_spec
 from inspect import isawaitable
 from .runtime import SCHEDULER_KEYS
-from .vllm_ascend import to_wire, from_wire, assigned_devices
+from .vllm_ascend import to_wire, from_wire, assigned_devices, excluded_window
 
 
 class Admission:
@@ -309,7 +309,7 @@ class AsyncVllmAscendHotSwapAdapter:
 
                 excluded = stage == "active" and p.get("excluded_descriptor")
                 if excluded:
-                    await self.rpc("excluded_probe", env.tx_id, excluded)
+                    await self.rpc("excluded_probe", env.tx_id, excluded_window(p))
                 try:
                     outputs = await asyncio.gather(*(generate(q) for q in p["prompts"]))
                 finally:

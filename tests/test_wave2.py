@@ -362,7 +362,11 @@ class Trials(unittest.IsolatedAsyncioTestCase):
             )
         )
         fx = dict(FX, binding_digest=digest([]), regions={"0": region("fx_ir", "0", "b" * 64)})
-        f.w.jobs = ShadowJobs(compiler=lambda *args: ([(b"authorized", fx)], "cpu"))
+        f.cfg.engram_config={"cpu_offload":True,"dp_shared_memory":True}
+        def compile_unit(spec,*args):
+            self.assertEqual(spec["factory_config"]["engram_config"],f.cfg.engram_config)
+            return [(b"authorized", fx)], "cpu"
+        f.w.jobs = ShadowJobs(compiler=compile_unit)
         self.addCleanup(f.w.jobs.close)
         self.worker.hook.observe.regions = {"0": region("fx_ir", "0", "a" * 64)}
         await self.tx.prepare_next(self.intent)
@@ -650,7 +654,7 @@ class Pipeline(unittest.TestCase):
                 return 42
             for prefix in ("", "clean-"):
                 (path / (prefix + "unit.aot")).write_bytes((prefix + "compiled").encode())
-                (path / (prefix + "fx.json")).write_text(json.dumps(FX))
+                (path / (prefix + "fx.json")).write_text(json.dumps(dict(FX, peak_reserved_bytes=1024)))
             return 0
 
         spec = dict(SPEC, clean_pair=True)
@@ -663,6 +667,8 @@ class Pipeline(unittest.TestCase):
         jobs.submit(spec)
         jobs.thread.join()
         self.assertEqual(calls, [None, 2])
+        self.assertEqual(jobs.status()["peak_reserved_bytes"],1024)
+        self.assertEqual(jobs.status()["fallback_count"],1)
         marked, clean = jobs.seal(spec)
         self.assertEqual((marked[1], clean[1]), (b"compiled", b"clean-compiled"))
         self.assertFalse(marked[0]["clean_flag"])

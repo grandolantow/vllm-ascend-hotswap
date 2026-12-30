@@ -1,8 +1,46 @@
 """Metadata-only construction inside shadow_worker.compile_unit's FakeTensorMode."""
 
+import dataclasses
+from importlib import import_module
+import inspect
 import os
+import weakref
 from pathlib import Path
 from .common import require
+
+
+class ShapeProcessGroup:
+    def __init__(self, group):
+        self._rank, self._size = group.rank_in_group, group.world_size
+
+    def rank(self):
+        return self._rank
+
+    def size(self):
+        return self._size
+
+
+def _fake_only(value):
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    require(isinstance(value, FakeTensor), "real tensor in shadow collective")
+    return value
+
+
+class ShapeCommunicator:
+    """Shape-preserving dispatch for a balanced, weightless MoE trace."""
+
+    def all_to_all(self, x, *args, **kwargs):
+        return _fake_only(x)
+
+    def dispatch(self, hidden_states, router_logits, is_sequence_parallel=False, extra_tensors=None):
+        pair = (_fake_only(hidden_states), _fake_only(router_logits))
+        if extra_tensors is None:
+            return pair
+        return (*pair, [_fake_only(t) for t in extra_tensors])
+
+    def combine(self, hidden_states, *args, **kwargs):
+        return _fake_only(hidden_states)
 
 
 class ShapeGroup:
@@ -19,6 +57,13 @@ class ShapeGroup:
         self.first_rank = self.ranks[0]
         self.last_rank = self.ranks[-1]
         self.unique_name = name + ":0"
+        self.device_group = ShapeProcessGroup(self)
+        self.cpu_group = ShapeProcessGroup(self)
+        self.device_communicator = ShapeCommunicator()
+
+    def broadcast(self, input_, src=0):
+        require(0 <= src < self.world_size, "invalid shadow broadcast rank")
+        return _fake_only(input_)
 
     def all_reduce(self, x):
         if self.world_size == 1:
@@ -68,9 +113,124 @@ def rank_groups(p):
 def install_parallel(spec, stack):
     from vllm.distributed import parallel_state
 
-    for name, group in rank_groups(spec["parallel"]).items():
-        require(getattr(parallel_state, name, None) is None, "live distributed group in shadow")
-        stack.patch(parallel_state, name, group)
+    def register(state, name, group):
+        require(getattr(state, name, None) is None, "live distributed group in shadow")
+        stack.patch(state, name, group)
+        registered = set()
+        for owner in (parallel_state, state):
+            for attr in ("_GROUPS", "_groups"):
+                registry = getattr(owner, attr, None)
+                if registry is None or id(registry) in registered:
+                    continue
+                registered.add(id(registry))
+                require(group.unique_name not in registry, "shadow group name collision")
+                registry[group.unique_name] = (
+                    group if isinstance(registry, weakref.WeakValueDictionary) else weakref.ref(group)
+                )
+                stack.callback(registry.pop, group.unique_name, None)
+
+    groups = rank_groups(spec["parallel"])
+    for name, group in groups.items():
+        register(parallel_state, name, group)
+
+    module = "vllm_ascend.distributed.parallel_state"
+    try:
+        ascend = import_module(module)
+    except ModuleNotFoundError as exc:
+        if exc.name and (module == exc.name or module.startswith(exc.name + ".")):
+            return
+        raise
+    # Prefer actual rank inventories. Older versions expose only the
+    # uninitialized module globals for the optional Ascend subgroups.
+    inventory = spec.get("ascend_groups", {})
+    names = {
+        "_MC2",
+        "_MLP_TP",
+        "_ATTN_TP",
+        "_EMBED_TP",
+        "_LMHEAD_TP",
+        "_OTP",
+        "_FLASHCOMM2_OTP",
+        "_FLASHCOMM2_ODP",
+        "_MOE_TP",
+        "_MOE_EP",
+    }
+    for name in sorted((names & vars(ascend).keys()) | inventory.keys()):
+        base = groups["_EP" if name in ("_MC2", "_MOE_EP") and spec["parallel"]["ep"] else "_TP"]
+        ranks = inventory.get(name, base.ranks)
+        require(
+            len(set(ranks)) == len(ranks)
+            and set(ranks) <= set(groups["_WORLD"].ranks)
+            and base.rank in ranks,
+            "invalid Ascend group inventory",
+        )
+        register(ascend, name, ShapeGroup(name[1:].lower(), ranks, base.rank))
+
+
+def _parallel_config(args_cls, config, p):
+    fields = dict(
+        data_parallel_size=p["dp"],
+        data_parallel_size_local=p["dp"],
+        data_parallel_rank=p["dp_rank"],
+        data_parallel_rank_local=p["dp_rank"],
+        rank=p["rank"],
+    )
+    signature = inspect.signature(args_cls).parameters
+    variadic = any(param.kind == param.VAR_KEYWORD for param in signature.values())
+    flags = {k: v for k, v in fields.items() if k in signature or variadic}
+    args = args_cls(**config, load_format="dummy", **flags)
+    cfg = args.create_engine_config()
+    pc = cfg.parallel_config
+    # Some EngineArgs versions defer the local rank to the worker. Rebuild
+    # dataclass-derived fields before constructing any rank-local layers.
+    if dataclasses.is_dataclass(pc):
+        overrides = {
+            f.name: fields[f.name]
+            for f in dataclasses.fields(pc)
+            if f.init and f.name in fields and getattr(pc, f.name) != fields[f.name]
+        }
+        if overrides:
+            pc = cfg.parallel_config = dataclasses.replace(pc, **overrides)
+    else:
+        for key, value in fields.items():
+            setattr(pc, key, value)
+    require(
+        all(getattr(pc, k, v) == v for k, v in fields.items())
+        and getattr(pc, "tensor_parallel_size", p["tp"]) == p["tp"]
+        and getattr(pc, "world_size_across_dp", p["dp"] * p["tp"]) == p["dp"] * p["tp"],
+        "derived parallel config drift",
+    )
+    return cfg
+
+
+def _post_load(model, cfg, fake, device):
+    """Run quantizer layout transforms on metadata only. Never call load_weights."""
+    import torch
+
+    def check_fake():
+        require(
+            all(getattr(t, "fake_mode", None) is fake for t in (*model.parameters(), *model.buffers())),
+            "real quantized tensor in shadow",
+        )
+
+    check_fake()
+    with torch.no_grad():
+        hook = getattr(model, "process_weights_after_loading", None)
+        if callable(hook):
+            hook()
+        else:
+            utils = import_module("vllm.model_executor.model_loader.utils")
+            process = getattr(utils, "process_weights_after_loading", None)
+            if callable(process):
+                process(model, cfg.model_config, torch.device(device))
+            else:
+                for layer in model.modules():
+                    process = getattr(
+                        getattr(layer, "quant_method", None), "process_weights_after_loading", None
+                    )
+                    if callable(process):
+                        process(layer)
+    check_fake()
 
 
 def build(spec, fake):
@@ -91,14 +251,7 @@ def build(spec, fake):
         "parallel config drift",
     )
     # No model loader, checkpoints, KV allocation or device process group.
-    args = EngineArgs(**config, load_format="dummy", data_parallel_size=parallel["dp"])
-    cfg = args.create_engine_config()
-    pc = cfg.parallel_config
-    pc.data_parallel_size = parallel["dp"]
-    pc.data_parallel_size_local = parallel["dp"]
-    pc.data_parallel_rank = parallel["dp_rank"]
-    pc.data_parallel_rank_local = parallel["dp_rank"]
-    pc.rank = parallel["rank"]
+    cfg = _parallel_config(EngineArgs, config, parallel)
     require(digest(cfg.model_config.hf_config.to_dict()) == digest(spec["model"]), "model config drift")
     device = "npu" if os.getenv("ASCEND_RT_VISIBLE_DEVICES") else "cpu"
     with set_current_vllm_config(cfg), torch.device(device):
@@ -109,6 +262,8 @@ def build(spec, fake):
         finally:
             torch.set_default_dtype(old)
         model.vllm_config = cfg
+        if config.get("quantization") in ("ascend", "deepseek_v4_fp8"):
+            _post_load(model, cfg, fake, device)
         params = dict(model.named_parameters())
         require(params.keys() == spec["parameters"].keys(), "weightless parameter inventory mismatch")
         for key, tensor in params.items():
