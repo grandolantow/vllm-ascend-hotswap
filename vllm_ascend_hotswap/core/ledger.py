@@ -105,6 +105,9 @@ class TxLedger:
     def _put_meta(self, key, value):
         self.db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (key, str(value)))
 
+    def pending_operation(self):
+        return self.db.execute("SELECT tx, kind FROM pending").fetchone()
+
     @property
     def pending(self):
         return self.db.execute("SELECT tx FROM pending").fetchone()

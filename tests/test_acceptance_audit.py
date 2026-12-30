@@ -1,5 +1,6 @@
 """Independent acceptance audit fault injection, without an accelerator."""
 
+import asyncio
 from dataclasses import replace
 import sqlite3
 from pathlib import Path
@@ -96,6 +97,72 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         tx = HotSwapTransactionController(adapter, path)
         self.addCleanup(tx.close)
         return tx, adapter
+
+    async def test_infer_between_stage_begin_and_pause_does_not_latch_fence(self):
+        tx, adapter = self.serial()
+        entered, proceed = asyncio.Event(), asyncio.Event()
+        pause = adapter.pause
+
+        async def hold_pause(env, **kwargs):
+            entered.set()
+            await proceed.wait()
+            return await pause(env, **kwargs)
+
+        with patch.object(adapter, "pause", hold_pause):
+            task = asyncio.create_task(tx.stage(self.f.intent, tx_id="live-stage"))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                self.assertEqual(tx.pending, ("live-stage",))
+                self.assertEqual(adapter.infer({}), "ok")
+                self.assertFalse(tx.recovery_required)
+                self.assertFalse(adapter.fenced)
+            finally:
+                proceed.set()
+                receipt = await task
+
+        self.assertEqual(receipt["state"], "VERIFIED_TRIAL")
+        self.assertFalse(tx.recovery_required)
+        self.assertIsNone(tx._in_flight_tx)
+        self.assertEqual(adapter.infer({}), "ok")
+        await tx.observe_start(receipt["tx_id"])
+        self.assertEqual(adapter.infer({}), "ok")
+        await tx.abort(receipt["tx_id"])
+
+    async def test_failed_stage_after_begin_cannot_keep_live_ownership(self):
+        tx, adapter = self.serial()
+        begin = tx.ledger.begin
+
+        def fail_after_begin(*args):
+            begin(*args)
+            raise sqlite3.OperationalError("interrupted after begin")
+
+        with patch.object(tx.ledger, "begin", fail_after_begin), self.assertRaises(sqlite3.OperationalError):
+            await tx.stage(self.f.intent)
+        self.assertIsNone(tx._in_flight_tx)
+        self.assertTrue(tx.pending)
+        self.assertTrue(tx.recovery_required)
+        with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+            adapter.infer({})
+
+    async def test_takeover_during_owned_stage_still_fences_before_pause(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "takeover.db"
+        tx, adapter = self.serial(path=path)
+        begin = tx.ledger.begin
+
+        def takeover(*args):
+            begin(*args)
+            self.assertFalse(tx.recovery_required)
+            _, inherited = self.serial(path=path)
+            for link in (adapter, inherited):
+                with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+                    link.infer({})
+                self.assertTrue(link.fenced)
+            self.assertTrue(tx.recovery_required)
+
+        with patch.object(tx.ledger, "begin", takeover), self.assertRaises(FencedError):
+            await tx.stage(self.f.intent)
+        self.assertIsNone(tx._in_flight_tx)
+        self.assertTrue(tx.pending)
 
     async def test_infer_detects_takeover_before_any_trial_control(self):
         path = Path(self.enterContext(TemporaryDirectory())) / "trial.db"
@@ -256,6 +323,8 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         async def check(env):
             await resume(env)
             seen.append(reader.execute("SELECT tx,kind FROM pending").fetchone())
+            self.assertTrue(tx.recovery_required)
+            self.assertIsNone(tx._in_flight_tx)
             with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
                 adapter.infer({})
 

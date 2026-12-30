@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from time import monotonic_ns, time
 
 from .recovery import RestorationMode
-from .types import ConsistencyError, PhaseTimings, RecoveryRequired, digest, to_wire
+from .types import ConsistencyError, FencedError, PhaseTimings, RecoveryRequired, digest, to_wire
 from .witness import index_ranks
 
 
@@ -57,15 +57,28 @@ def identity(r):
 class TrialLifecycle:
     trial = timer = None
 
+    def _unresolved_pending(self):
+        """After the term check, only a local operation or verified trial owns a live row."""
+        pending = self.ledger.pending_operation()
+        if pending is None:
+            return False
+        tx, kind = pending
+        if kind == "resume_pending":
+            return True
+        if self.trial is not None:
+            return kind != "stage" or tx != self.trial.tx
+        return tx != self._in_flight_tx
+
     @property
     def recovery_required(self):
-        pending = self.pending
-        if self.trial is None:
-            return bool(pending)
-        if pending != (self.trial.tx,) or self._meta("controller_term") != str(self.term):
-            self._fence_admission()
+        try:
+            self._check_term()
+        except FencedError:
             return True
-        return False
+        unresolved = self._unresolved_pending()
+        if unresolved and self.trial is not None:
+            self._fence_admission()
+        return unresolved
 
     def _record(self, tx):
         return self.ledger.record(tx)

@@ -69,6 +69,7 @@ class HotSwapTransactionController(TrialLifecycle):
     def __init__(
         self, adapter, db_path=":memory:", *, base_version="Base", timeout=90, max_events_rows=2000
     ):
+        self._in_flight_tx = None
         self.next_key = None
         self.adapter, self.timeout = adapter, timeout
         self.ranks = frozenset(adapter.ranks)
@@ -90,9 +91,9 @@ class HotSwapTransactionController(TrialLifecycle):
             bind(self._check_admission_fence)
 
     def _verify_admission(self):
-        if self.recovery_required:
-            raise RecoveryRequired("unresolved transaction")
         self.ledger.check_term()
+        if self._unresolved_pending():
+            raise RecoveryRequired("unresolved transaction")
 
     def _check_admission_fence(self):
         """Check ownership on SQLite's thread, including for synchronous clients."""
@@ -380,16 +381,21 @@ class HotSwapTransactionController(TrialLifecycle):
 
     async def _run(self, intent, kind, probes, restore_probes, target=None, *, ttl=None, request_id=None):
         async with self.lock:
-            ctx = await self._preflight(intent, kind, probes, restore_probes, target, ttl, request_id)
-            if not isinstance(ctx, TxContext):
-                return ctx  # idempotent stage replay or rejected plan
+            ctx = None
             try:
+                ctx = await self._preflight(intent, kind, probes, restore_probes, target, ttl, request_id)
+                if not isinstance(ctx, TxContext):
+                    return ctx  # idempotent stage replay or rejected plan
                 await self._pause_and_arm(ctx)
                 material = await self._stage_and_materialize(ctx)
                 return await self._complete(ctx, material, ttl)
             except BaseException as exc:
-                await self._recover_failure(ctx, exc)
+                self._in_flight_tx = None
+                if ctx is not None:
+                    await self._recover_failure(ctx, exc)
                 raise
+            finally:
+                self._in_flight_tx = None
 
     async def _preflight(self, intent, kind, probes, restore_probes, target, ttl, request_id):
         start = monotonic_ns()
@@ -498,6 +504,8 @@ class HotSwapTransactionController(TrialLifecycle):
         )
 
         ctx.plan, ctx.manifest = plan, manifest
+        # Admission may still serve the incumbent until the adapter pauses.
+        self._in_flight_tx = tx
         self.ledger.begin(tx, kind, target, manifest, request)
         ctx.shadow = prepared or (
             caps.supports_online_shadow_prepare
@@ -702,6 +710,7 @@ class HotSwapTransactionController(TrialLifecycle):
         )
 
     async def _finish_and_resume(self, ctx, phase, detail, **trial):
+        self._in_flight_tx = None
         try:
             self.ledger.finish(ctx.tx, phase, detail, keep_pending=True, **trial)
             await self._call(ctx, self.adapter.resume)
