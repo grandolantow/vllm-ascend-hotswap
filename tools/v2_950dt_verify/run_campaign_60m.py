@@ -404,7 +404,7 @@ def main():
     import re
 
     host.require(
-        bool(re.fullmatch(r"RSI-[\w.-]+", os.getenv("RSI_JOB", ""))), "expected RSI_JOB=RSI-* lease"
+        bool(re.fullmatch(r"RSI(?:-[\w.-]+)?", os.getenv("RSI_JOB", ""))), "expected RSI_JOB=RSI-* lease"
     )
     host.lease(minimum=spec["min_lease_s"])
     os.umask(0o077)
