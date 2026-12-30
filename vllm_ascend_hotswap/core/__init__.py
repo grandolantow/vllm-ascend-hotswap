@@ -1,6 +1,9 @@
 """Public engine-independent transaction API."""
 
 from .protocol import (
+    EngineAdapter,
+    TrialAdapter,
+    ProbeDefaultsProvider,
     EngineHotSwapAdapter,
     CompilerCacheHook,
     GenerationSwapHook,
@@ -33,7 +36,16 @@ from .types import (
     WitnessRejectedError,
     WitnessReport,
 )
-from .wire import to_wire, from_wire, _unpack_row, _unpack_plan, canonical, digest, parse_intent, strict_rpc_ok
+from .wire import (
+    to_wire,
+    from_wire,
+    _unpack_row,
+    _unpack_plan,
+    canonical,
+    digest,
+    parse_intent,
+    strict_rpc_ok,
+)
 from .witness import WitnessGate
 
 __all__ = [
@@ -42,6 +54,9 @@ __all__ = [
     "CompiledOpBypassError",
     "CompilerCacheHook",
     "ConsistencyError",
+    "EngineAdapter",
+    "TrialAdapter",
+    "ProbeDefaultsProvider",
     "EngineHotSwapAdapter",
     "FencedError",
     "GenerationSwapHook",

@@ -1,21 +1,24 @@
 """Engine boundary. Only CPU compilation may be performed before pause."""
 
-from typing import Protocol, runtime_checkable, Any, Literal, Sequence, get_args
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol, Sequence, get_args, runtime_checkable
+
 from .types import (
-    TxEnvelope,
+    CompilerWitness,
+    FencedError,
     PauseReceipt,
     PlanResult,
     RankReceipt,
+    TxEnvelope,
     WitnessReport,
-    CompilerWitness,
-    FencedError,
     digest,
 )
-from dataclasses import dataclass
 
 TargetedTransition = Literal["activate", "commit", "clean"]
 TransitionOp = Literal["inspect", TargetedTransition, "abort"]
 GraphWitnessStage = Literal["arm", "post_apply", "active", "restored", "restart"]
+ShadowJobAction = Literal["prepare_next", "cancel_prepare", "prepare_status", "preflight"]
 TrialOp = Literal["trial_open", "trial_start", "trial_stop", "trial_check"]
 WitnessStage = Literal[GraphWitnessStage, TrialOp]
 
@@ -26,7 +29,7 @@ TARGETED_TRANSITIONS = frozenset(get_args(TargetedTransition))
 
 
 @runtime_checkable
-class EngineHotSwapAdapter(Protocol):
+class EngineAdapter(Protocol):
     @property
     def ranks(self) -> frozenset[int]:
         """Immutable expected rank set for this replica group (e.g., {0} or {0, 1})."""
@@ -104,7 +107,7 @@ class EngineHotSwapAdapter(Protocol):
         expected_version: str,
         plan: PlanResult,
         *,
-        probes: Sequence[dict[str, Any]] = (),
+        probes: Sequence[dict[str, Any]] | None = (),
     ) -> WitnessReport:
         """5. Collect independent per-rank telemetry (MemorySnapshot, CompilerWitness, split counters,
         device markers, graph replays, decode_python_calls) and execute bounded canary probes inside
@@ -119,6 +122,10 @@ class EngineHotSwapAdapter(Protocol):
         ...
 
 
+EngineHotSwapAdapter = EngineAdapter
+
+
+@runtime_checkable
 class ShadowPreparableAdapter(Protocol):
     async def shadow_prepare(
         self, envelope: TxEnvelope, base_version: str, target_manifest: dict[str, Any], plan: PlanResult
@@ -126,14 +133,114 @@ class ShadowPreparableAdapter(Protocol):
     async def seal_shadow(self, envelope: TxEnvelope, base_version: str) -> list[RankReceipt]: ...
     async def discard_shadow(self, tx_id: str) -> None: ...
 
+    async def background(
+        self, action: ShadowJobAction, request: dict[str, Any]
+    ) -> list[dict[str, Any]]: ...
 
+
+@runtime_checkable
+class TrialAdapter(Protocol):
+    async def trial_control(
+        self, envelope: TxEnvelope, op: TrialOp, expected_version: str, plan: PlanResult
+    ) -> WitnessReport: ...
+    async def strip_trial(self, tx_id: str) -> None: ...
+    async def scheduler_evidence(self) -> dict[int, dict[str, Any]]: ...
+    async def run_serialized_expiry(self, abort_fn: Callable[[], Awaitable[None]]) -> None: ...
+
+
+@runtime_checkable
+class ProbeDefaultsProvider(Protocol):
+    @property
+    def default_probes(self) -> Sequence[dict[str, Any]]: ...
+
+
+class AdapterCompat:
+    """Optional operations on pre-protocol adapters, including partial test doubles."""
+
+    def __init__(self, adapter):
+        self.adapter = adapter
+        self.trial = adapter if isinstance(adapter, TrialAdapter) else None
+        self.shadow = adapter if isinstance(adapter, ShadowPreparableAdapter) else None
+
+    @property
+    def background(self):
+        if self.shadow is not None:
+            return self.shadow.background
+        return getattr(self.adapter, "background", None)
+
+    def fused(self, caps):
+        return caps.supports_fused_post_apply_witness or getattr(self.adapter, "fuse_witness", False)
+
+    def defaults(self):
+        if isinstance(self.adapter, ProbeDefaultsProvider):
+            return self.adapter.default_probes
+        return getattr(self.adapter, "probes", ())
+
+    @property
+    def trial_control(self):
+        if self.trial is not None:
+            return self.trial.trial_control
+        return getattr(self.adapter, "trial_control", None)
+
+    @property
+    def strip_trial(self):
+        if self.trial is not None:
+            return self.trial.strip_trial
+        return getattr(self.adapter, "strip_trial", None)
+
+    @property
+    def scheduler_evidence(self):
+        if self.trial is not None:
+            return self.trial.scheduler_evidence
+        return getattr(self.adapter, "scheduler_evidence", None)
+
+    def scheduler_schema(self):
+        schema = getattr(self.adapter, "scheduler_evidence_schema", None)
+        if schema:
+            return schema()
+        return (
+            ("max_num_seqs", "max_num_batched_tokens", "max_num_scheduled_tokens", "pid"),
+            ("c4_ok", "c8_err", "num_requests", "scheduled_tokens"),
+        )
+
+    async def expire(self, abort_fn):
+        if self.trial is not None:
+            return await self.trial.run_serialized_expiry(abort_fn)
+        guard = getattr(self.adapter, "run_serialized_expiry", None)
+        if guard:
+            return await guard(abort_fn)
+        gate = getattr(self.adapter, "gate", None)
+        if gate is None:
+            await abort_fn()
+            return
+        # Deprecated gate-only adapters. A superseded timer must not reopen admission.
+        async with gate.serial:
+            try:
+                if await abort_fn() is False:
+                    return
+            except BaseException:
+                gate.failed = True
+            gate.open.set()
+
+
+@runtime_checkable
 class CompilerCacheHook(Protocol):
-    def fingerprint_regions(self) -> dict[str, str]: ...
+    def fingerprint_regions(self) -> dict[str, dict[str, Any]]: ...
     def detect_lowered_ops(self, symbols: Sequence[str]) -> list[str]: ...
     def invalidate_regions(
-        self, affected_modules: Sequence[str], affected_symbols: Sequence[str]
+        self,
+        affected_modules: Sequence[str],
+        affected_symbols: Sequence[str],
+        *,
+        clean: bool = False,
+        after_reset: Callable[[], None] | None = None,
+        sealed: Sequence[Any] | None = None,
     ) -> dict[str, Any]: ...
-    def verify_recompiled(self, before_fingerprints: dict[str, str]) -> tuple[bool, CompilerWitness]: ...
+    def verify_recompiled(self, before_fingerprints: dict[str, Any]) -> tuple[bool, CompilerWitness]: ...
+    def restore(self) -> None: ...
+    def commit(self, version: str, evict: str | None = None) -> None: ...
+    def close_policy(self) -> None: ...
+    def assert_no_aot_bypass(self) -> None: ...
 
 
 @dataclass(frozen=True)

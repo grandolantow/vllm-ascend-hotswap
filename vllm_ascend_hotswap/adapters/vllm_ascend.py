@@ -569,6 +569,7 @@ class VllmWorker(Worker):
                     )
                 )
             ),
+            supports_fused_post_apply_witness=self.fuse_witness,
             supports_compiler_invalidation=compiler is not None,
             compiled_lowered_ops=ops,
             max_banks=max_banks,

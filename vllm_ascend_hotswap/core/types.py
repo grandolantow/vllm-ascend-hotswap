@@ -317,6 +317,7 @@ class AdapterCapabilities:
     descriptors: dict[str, list[int]] = field(default_factory=dict)
     draft_classes: tuple[str, ...] = ()
     prefix_cache: bool = False
+    supports_fused_post_apply_witness: bool = False
 
     def __post_init__(self):
         if (

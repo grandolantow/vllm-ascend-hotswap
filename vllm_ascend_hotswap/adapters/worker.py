@@ -523,6 +523,19 @@ class SerialAdapter:
             return [background(w, action, request) for w in self.workers]
         return self._collect(self.route, "background", action, request)
 
+    async def trial_control(self, envelope, op, expected_version, plan):
+        return await self.witness(envelope, op, expected_version, plan, probes=())
+
+    @property
+    def default_probes(self):
+        return getattr(self, "probes", ())
+
+    async def scheduler_evidence(self):
+        return {}
+
+    async def run_serialized_expiry(self, abort_fn):
+        await abort_fn()
+
     async def strip_trial(self, tx):
         if hasattr(self, "workers"):
             for w in self.workers:

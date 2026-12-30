@@ -59,14 +59,12 @@ def attach_control(app: Any, *, native=False) -> Any:
 
     gate = Admission()
     # A process restart cannot silently reopen a durable pending transaction.
-    import sqlite3
+    from .core.ledger import TxLedger
 
     root = setting("CMD_DIR")
     ledger = root and os.path.join(root, "vahs.sqlite")
-    if ledger and os.path.isfile(ledger) and os.path.getsize(ledger) > 0:
-        with sqlite3.connect(ledger) as db:
-            gate.failed = bool(db.execute("SELECT 1 FROM pending").fetchone())
-        db.close()
+    if ledger:
+        gate.failed = TxLedger.has_pending(ledger)
     if hasattr(app, "add_middleware"):
         built = getattr(app, "middleware_stack", None) is not None
         if built and native:

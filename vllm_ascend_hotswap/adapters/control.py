@@ -250,6 +250,20 @@ class AsyncVllmAscendHotSwapAdapter:
     async def background(self, action, request):
         return await self.hotswap_control("background", action, request)
 
+    async def trial_control(self, envelope, op, expected_version, plan):
+        return await self.witness(envelope, op, expected_version, plan, probes=())
+
+    default_probes = ()
+
+    async def run_serialized_expiry(self, abort_fn):
+        async with self.gate.serial:
+            try:
+                if await abort_fn() is False:
+                    return
+            except BaseException:
+                self.gate.failed = True
+            self.gate.open.set()
+
     async def strip_trial(self, tx):
         await self.rpc("strip_trial", tx)
 
@@ -343,8 +357,7 @@ async def transaction(app, gate, client, command, path):
         adapter = AsyncVllmAscendHotSwapAdapter(client, gate)
         controller = HotSwapTransactionController(adapter, path, timeout=240)
         try:
-            saved = controller._identities()
-            epoch = max((r.incarnation_epoch for r in saved.values()), default=-1) + 1
+            epoch = controller.ledger.next_incarnation_epoch()
             await adapter.rpc("install", engine_flush=True, incarnation_epoch=epoch)
         except BaseException:
             controller.close()

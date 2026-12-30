@@ -18,6 +18,7 @@ import sys
 
 from ..core.graph_bank import reclaim_memory
 from ..core.tiering import plan_patch
+from ..core.ledger import set_controller_meta
 from ..core.tx import HotSwapTransactionController
 from ..core.types import (
     ConsistencyError,
@@ -672,22 +673,21 @@ def engine(model, db, *, recover=False, preserve_boot_freeze: bool = True):
             raise RecoveryRequired(
                 "managed recovery requires pending Base, otherwise restore committed manifest externally"
             )
-        epochs = {p.incarnation_epoch for p in controller._identities().values()}
-        if len(epochs) != 1 or not controller._meta("base_probes"):
+        epochs = {p.incarnation_epoch for p in controller.ledger.saved_identities().values()}
+        if len(epochs) != 1 or not controller.ledger.get_meta("base_probes"):
             raise RecoveryRequired("missing recovery evidence")
         link.install(
             baseline_mode="marked_on_first_attach",
             incarnation_epoch=epochs.pop() + 1,
             evict_on_rollback=True,
         )
-        link.probes = json.loads(controller._meta("base_probes"))
+        link.probes = json.loads(controller.ledger.get_meta("base_probes"))
         host = HsbControlHost(controller)
         host.model, host.devices = model, devices
         return host
     link.install(baseline_mode="marked_on_first_attach", evict_on_rollback=True)
     link.probes = base_canaries(generate)
-    with controller.db:
-        controller._set("base_probes", canonical(link.probes))
+    set_controller_meta(controller, "base_probes", canonical(link.probes))
     # Complete the one-time marked capture before the observer samples baseline RSS.
     link.utility(link.route, "observe_open")
     link.utility(link.route, "observe_close")

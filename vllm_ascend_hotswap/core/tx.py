@@ -1,141 +1,155 @@
 """Durable two-phase coordinator. A missing acknowledgement is never an abort vote."""
 
 import asyncio
-from dataclasses import replace
 import json
-import sqlite3
-from time import monotonic_ns, time, time_ns
+from dataclasses import dataclass, field, replace
+from time import monotonic_ns, time_ns
 from uuid import uuid4
 
-from .trial import TrialLifecycle
-from .graph_bank import _malloc_trim
+from .ledger import LedgerError, TxLedger
+from .protocol import TRIAL_OPS, AdapterCompat
+from .recovery import RestorationMode, abort_mode, verify_restart_identity, verify_restoration
 from .tiering import plan_patch, reverse_intent
+from .trial import TrialLifecycle
 from .types import (
-    to_wire,
-    TxEnvelope,
-    PhaseTimings,
-    TxReceipt,
-    WitnessReport,
+    AdapterCapabilities,
     CompiledOpBypassError,
-    HotSwapTier,
-    Verdict,
-    PhysicalIncarnation,
     ConsistencyError,
     FencedError,
+    HotSwapTier,
+    PhaseTimings,
+    PlanResult,
     RecoveryRequired,
+    TxEnvelope,
+    TxReceipt,
+    Verdict,
+    WitnessReport,
     canonical,
     digest,
     parse_intent,
     strict_rpc_ok,
+    to_wire,
 )
-from .witness import WitnessGate, index_ranks, fresh, parity
+from .witness import WitnessGate, index_ranks
 
-# Index the terminal flag so reclaim never reparses thousands of Top-20
-# receipts on the timed rollback path. Existing two-column ledgers still work.
-_TERMINAL = "json_extract(body, '$.state') IN ('COMMITTED','RESTORED','REJECTED','RESTARTED')"
-_SCHEMA = f"""
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=FULL;
-CREATE TABLE IF NOT EXISTS trials(tx TEXT PRIMARY KEY, body TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS terminal_trials ON trials(({_TERMINAL}));
-CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- controller_term, current_epoch
-CREATE TABLE IF NOT EXISTS versions(id TEXT PRIMARY KEY, body TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS head(singleton INTEGER PRIMARY KEY CHECK(singleton=1), version TEXT NOT NULL, epoch INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS pending(singleton INTEGER PRIMARY KEY CHECK(singleton=1), tx TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, started_ts REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS logical_state(version TEXT PRIMARY KEY, body TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS incarnation(rank INTEGER PRIMARY KEY, body TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS witnesses(seq INTEGER PRIMARY KEY AUTOINCREMENT, tx TEXT NOT NULL, stage TEXT NOT NULL, body TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, tx TEXT NOT NULL, phase TEXT NOT NULL, detail TEXT NOT NULL);
-"""
+
+@dataclass
+class TxContext:
+    env: TxEnvelope
+    base: str
+    kind: str = "inspect"
+    plan: PlanResult | None = None
+    caps: AdapterCapabilities | None = None
+    body: dict = field(default_factory=dict)
+    manifest: dict = field(default_factory=dict)
+    probes: tuple = ()
+    restore: tuple = ()
+    start: int = 0
+    pause: int | None = None
+    timings: dict = field(default_factory=dict)
+    shadow: bool = False
+    prepared: bool = False
+    staging: bool = False
+    materialized: bool = False
+    decided: bool = False
+    arm: WitnessReport | None = None
+    votes: list = field(default_factory=list)
+
+    @property
+    def target(self):
+        return self.env.manifest_digest
+
+    @property
+    def tx(self):
+        return self.env.tx_id
 
 
 class HotSwapTransactionController(TrialLifecycle):
     def __init__(
         self, adapter, db_path=":memory:", *, base_version="Base", timeout=90, max_events_rows=2000
     ):
-        if type(max_events_rows) is not int or max_events_rows < 1:
-            raise ValueError("invalid retention")
-        self.max_events_rows = max_events_rows
         self.next_key = None
         self.adapter, self.timeout = adapter, timeout
         self.ranks = frozenset(adapter.ranks)
         self.participants = digest(sorted((0, r) for r in self.ranks))
         self.lock = asyncio.Lock()
-        self.db = sqlite3.connect(db_path)
-        self.db.executescript(_SCHEMA)
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            self.term = int(self._meta("controller_term") or 0) + 1
-            self._set("controller_term", self.term)
+
         self.base_version = base_version
-        self.head, self.epoch = self.db.execute("SELECT version,epoch FROM head").fetchone() or (
-            base_version,
-            0,
-        )
+        self.ledger = TxLedger(db_path, base_version=base_version, max_events_rows=max_events_rows)
+        self.compat = AdapterCompat(adapter)
 
     def close(self):
         self._forget()
-        self.db.close()
+        self.ledger.close()
 
-    def _reclaim_database(self):
-        with self.db:
-            for table in ("events", "witnesses"):
-                self.db.execute(
-                    f"DELETE FROM {table} WHERE seq <= (SELECT seq FROM {table} ORDER BY seq DESC LIMIT 1 OFFSET ?)",
-                    (self.max_events_rows,),
-                )
-            # INSERT OR REPLACE gives each decision a fresh rowid. Only
-            # completed decisions count toward the retention limit.
-            self.db.execute(
-                f"""DELETE FROM trials WHERE rowid IN (
-                    SELECT rowid FROM trials
-                    WHERE ({_TERMINAL}) = 1
-                      AND tx NOT IN (SELECT tx FROM pending)
-                    ORDER BY rowid DESC LIMIT -1 OFFSET ?
-                )""",
-                (self.max_events_rows,),
-            )
-        # Checkpoint only after the pending-row deletion has committed.
-        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-        self.db.execute("PRAGMA shrink_memory")
-        _malloc_trim()
+    @property
+    def env(self):
+        """Last envelope for legacy diagnostics only. RPCs always use their own context."""
+        return self._last_env
 
-    def _meta(self, key):
-        row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
-        return row and row[0]
+    @env.setter
+    def env(self, value):
+        self._last_env = value
 
-    def _set(self, key, value):
-        self.db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (key, str(value)))
+    def _start(self, target, **kwargs):
+        env = TxEnvelope(self.term, uuid4().hex, self.epoch, self.epoch + 1, self.participants, target, 0)
+        ctx = TxContext(env, self.head, **kwargs)
+        self._last_env = env
+        return ctx
+
+    @property
+    def head(self):
+        return self.ledger.head
+
+    @property
+    def epoch(self):
+        return self.ledger.epoch
+
+    @property
+    def db(self):
+        return self.ledger.db
+
+    @property
+    def term(self):
+        return self.ledger.term
 
     @property
     def pending(self):
-        return self.db.execute("SELECT tx FROM pending").fetchone()
+        return self.ledger.pending
 
-    def _event(self, phase, detail=None):
-        self.db.execute(
-            "INSERT INTO events(ts,tx,phase,detail) VALUES(?,?,?,?)",
-            (time(), self.env.tx_id, phase, canonical(detail)),
-        )
+    @property
+    def max_events_rows(self):
+        return self.ledger.max_events_rows
 
-    def _start(self, target):
-        self.env = TxEnvelope(
-            self.term, uuid4().hex, self.epoch, self.epoch + 1, self.participants, target, 0
-        )
+    def _meta(self, key):
+        return self.ledger.get_meta(key)
+
+    def _set(self, key, value):
+        return self.ledger.set_meta(key, value)
+
+    def _identities(self):
+        return self.ledger.saved_identities()
 
     def _check_term(self):
-        if int(self._meta("controller_term")) != self.term:
-            raise FencedError("stale controller term")
+        return self.ledger.check_term()
 
-    async def _call(self, method, *args, **kwargs):
+    def _reclaim_database(self):
+        return self.ledger.reclaim()
+
+    def version(self, key):
+        return self.ledger.version(key)
+
+    async def _call(self, ctx, method, *args, **kwargs):
         self._check_term()
-        self.env = replace(self.env, cmd_seq=self.env.cmd_seq + 1)
-        reply = await asyncio.wait_for(method(self.env, *args, **kwargs), self.timeout)
+        ctx.env = replace(ctx.env, cmd_seq=ctx.env.cmd_seq + 1)
+        self._last_env = ctx.env
+        reply = await asyncio.wait_for(method(ctx.env, *args, **kwargs), self.timeout)
         self._check_term()
         if isinstance(reply, (dict, bool)) and not strict_rpc_ok(reply):
             raise ConsistencyError("negative utility acknowledgement")
         return reply
 
-    def _rows(self, rows, op, version):
+    def _rows(self, ctx, rows, op, version):
         if len(rows) != len(self.ranks):
             raise RecoveryRequired("missing worker receipt")
         if any(row.fatal for row in rows):
@@ -154,7 +168,7 @@ class HotSwapTransactionController(TrialLifecycle):
             if (
                 r.controller_term != self.term
                 or r.op != op
-                or r.tx_id != self.env.tx_id
+                or r.tx_id != ctx.env.tx_id
                 or r.version != version
                 or r.logical_state.version != version
                 or r.logical_state.manifest_digest != version
@@ -163,45 +177,20 @@ class HotSwapTransactionController(TrialLifecycle):
             if op in ("abort", "commit", "inspect") and r.pending_tx is not None:
                 raise ConsistencyError("uncleared transaction")
             if op in ("prepare", "materialize", "activate") and (
-                r.pending_tx != self.env.tx_id or r.prepared_version != self.env.manifest_digest
+                r.pending_tx != ctx.env.tx_id or r.prepared_version != ctx.env.manifest_digest
             ):
                 raise ConsistencyError("wrong staged transaction")
         return indexed
-
-    def _save(self, rows, *, head=None, epoch=None):
-        head = self.head if head is None else head
-        epoch = self.epoch if epoch is None else epoch
-        self.db.execute("INSERT OR REPLACE INTO head VALUES(1,?,?)", (head, epoch))
-        self._set("current_epoch", epoch)
-        self.db.execute(
-            "INSERT OR REPLACE INTO logical_state VALUES(?,?)",
-            (head, canonical({r.rank: r.logical_state for r in rows})),
-        )
-        self.db.executemany(
-            "INSERT OR REPLACE INTO incarnation VALUES(?,?)",
-            [(r.rank, canonical(r.incarnation)) for r in rows],
-        )
-
-    def _identities(self):
-        return {
-            k: PhysicalIncarnation(**json.loads(v))
-            for k, v in self.db.execute("SELECT rank,body FROM incarnation")
-        }
 
     def _compare(self, rows, restart=False, expected_version=None):
         current = {r.rank: r.incarnation for r in rows}
         saved = self._identities()
         if restart:
-            if current.keys() != saved.keys():
-                raise RecoveryRequired("restart rank set changed")
-            fresh(saved.values(), current.values())
-            if any(p.incarnation_epoch != saved[k].incarnation_epoch + 1 for k, p in current.items()):
-                raise RecoveryRequired("incarnation epoch not incremented")
+            verify_restart_identity(saved, current)
         elif saved != current:
             raise FencedError("worker incarnation changed")
         version = self.head if expected_version is None else expected_version
-        row = self.db.execute("SELECT body FROM logical_state WHERE version=?", (version,)).fetchone()
-        if row is None or row[0] != canonical({r.rank: r.logical_state for r in rows}):
+        if self.ledger.logical_state(version) != canonical({r.rank: r.logical_state for r in rows}):
             raise ConsistencyError("logical state changed")
 
     async def inspect(self):
@@ -211,30 +200,19 @@ class HotSwapTransactionController(TrialLifecycle):
     async def _inspect(self):
         if self.pending:
             raise RecoveryRequired("pending decision requires restart")
-        self._start(self.head)
-        rows = await self._call(self.adapter.transition, "inspect", self.head)
-        self._rows(rows, "inspect", self.head)
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
+        ctx = self._start(self.head)
+        rows = await self._call(ctx, self.adapter.transition, "inspect", self.head)
+        self._rows(ctx, rows, "inspect", self.head)
+        if self._identities():
+            self._compare(rows)
             self._check_term()
-            if self._identities():
-                self._compare(rows)
-            else:
-                self._save(rows)
-                self.db.execute("INSERT INTO versions VALUES(?,?)", (self.head, "{}"))
-                self._event("bootstrap")
-
+        else:
+            self.ledger.bootstrap(ctx.tx, rows)
         return rows
 
     async def bootstrap(self):
         async with self.lock:
             return await self._inspect()
-
-    def version(self, key):
-        row = self.db.execute("SELECT body FROM versions WHERE id=?", (key,)).fetchone()
-        if not row:
-            raise ConsistencyError("unknown version")
-        return json.loads(row[0])
 
     def _with_parents(self, intent):
         base = self.head
@@ -272,7 +250,12 @@ class HotSwapTransactionController(TrialLifecycle):
 
     async def _jobs(self, action, **kwargs):
         self._check_term()
-        rows = await self.adapter.background(action, dict(term=self.term, epoch=self.epoch, **kwargs))
+        background = self.compat.background
+        if not background:
+            raise ConsistencyError("background preparation unsupported")
+        rows = await asyncio.wait_for(
+            background(action, dict(term=self.term, epoch=self.epoch, **kwargs)), self.timeout
+        )
         self._check_term()
         saved = self._identities()
         if (
@@ -314,11 +297,14 @@ class HotSwapTransactionController(TrialLifecycle):
         intent = reverse_intent(self.head, body)
         return await self._run(intent, "rollback", probes, restore_probes, previous.base_version)
 
-    async def _witness(self, stage, version, plan, probes=()):
-        w = await self._call(self.adapter.witness, stage, version, plan, probes=probes)
+    async def _witness(self, stage, version, plan, probes=(), *, ctx):
+        if stage in TRIAL_OPS and self.compat.trial_control:
+            w = await self._call(ctx, self.compat.trial_control, stage, version, plan)
+        else:
+            w = await self._call(ctx, self.adapter.witness, stage, version, plan, probes=probes)
         if (
             w.stage != stage
-            or w.tx_id != self.env.tx_id
+            or w.tx_id != ctx.env.tx_id
             or w.expected_version != version
             or w.effective_tier != plan.effective_tier
         ):
@@ -328,7 +314,8 @@ class HotSwapTransactionController(TrialLifecycle):
             raise ConsistencyError("wrong witness version")
         return w
 
-    def _vote(self, rows, plan):
+    def _vote(self, rows, plan, ctx=None):
+        target = ctx.target if ctx else self.env.manifest_digest
         votes = {(r.strategy, r.recaptured_buckets, tuple(r.resident_banks.items())) for r in rows}
         if len(votes) != 1:
             raise ConsistencyError("non-unanimous prepare vote")
@@ -339,7 +326,7 @@ class HotSwapTransactionController(TrialLifecycle):
             3: {"runtime_reconfig"},
             4: {"generation_swap"},
         }
-        if plan.effective_tier == 3 and self.env.manifest_digest in rows[0].resident_banks:
+        if plan.effective_tier == 3 and target in rows[0].resident_banks:
             valid[3].add("reuse")
         if plan.effective_tier == 3 and plan.requires_compiler_invalidation:
             valid[3].add("recompile_and_recapture")
@@ -356,456 +343,415 @@ class HotSwapTransactionController(TrialLifecycle):
 
     async def _run(self, intent, kind, probes, restore_probes, target=None, *, ttl=None, request_id=None):
         async with self.lock:
-            start = monotonic_ns()
-            probes = tuple(probes)
-            self._check_term()
-            request = digest([intent, probes, restore_probes, ttl]) if kind == "stage" else None
-            if request_id and (prior := self._record(request_id)):
-                if (
-                    prior.get("state") != "VERIFIED_TRIAL"
-                    or not self.trial
-                    or self.trial.tx != request_id
-                    or prior["request"] != request
-                    or not prior.get("stage_receipt")
-                    or self.recovery_required
-                ):
-                    raise ConsistencyError("trial request conflict or unresolved")
-                return prior["stage_receipt"]
-            if self.trial:
-                raise ConsistencyError("trial already pending")
-            rows = await self._inspect()
-            prepared = self.next_key is not None and self.next_key == digest(intent)
-            if prepared:
-                ready = await self.prepare_status()
-                if any(r["state"] != "READY" for r in ready):
-                    raise ConsistencyError("shadow not ready: " + str(ready))
-            base = self.head
-            caps = rows[0].capabilities
-            if any(r.capabilities != caps for r in rows):
-                raise ConsistencyError("capabilities differ across ranks")
-            if kind != "rollback":
-                intent = self._with_parents(intent)
-            body = json.loads(
-                canonical(
-                    {"intent": intent, "slots": {**self.version(base).get("slots", {}), **intent.slots}}
-                )
-            )
-            target = target or digest(body)
-            self._start(target)
-            if request_id:
-                self.env = replace(self.env, tx_id=request_id)
-            tx = self.env.tx_id
+            ctx = await self._preflight(intent, kind, probes, restore_probes, target, ttl, request_id)
+            if not isinstance(ctx, TxContext):
+                return ctx  # idempotent stage replay or rejected plan
             try:
-                if not (
-                    intent.slots
-                    or intent.modules
-                    or intent.launch_updates
-                    or intent.env_updates
-                    or intent.native_artifacts
-                    or (kind == "rollback" and intent.parent_native_artifacts)
-                ):
-                    raise ConsistencyError("empty patch")
-                if intent.base_version != base or intent.expected_ranks not in (None, self.ranks):
-                    raise ConsistencyError("base or participant mismatch")
-                rollback_of = self.version(base) if kind == "rollback" else None
-                plan = plan_patch(intent, caps, rollback_of=rollback_of)
-                if plan.recapture_clean_graph and (
-                    kind not in ("apply", "stage")
-                    or not plan.recapture_decode_graph
-                    or any(any(key != base and state != "prewarmed" for key,state in r.resident_banks.items())
-                           or r.resident_banks.get(target) not in (None,"prewarmed") for r in rows)
-                ):
-                    raise ConsistencyError(
-                        "clean recapture requires a single incumbent pool and a fresh graph"
-                    )
-                if (
-                    (kind == "stage" and plan.effective_tier >= 4)
-                    or plan.effective_tier == HotSwapTier.REJECT
-                    or (plan.effective_tier == 4 and not caps.supports_l4_generation_swap)
-                    or (kind == "prewarm" and plan.effective_tier != 2)
-                ):
-                    raise ConsistencyError("unsupported tier")
-            except (ConsistencyError, ValueError, SyntaxError, KeyError) as exc:
-                return TxReceipt(
-                    tx,
-                    Verdict.REJECTED,
-                    base,
-                    self.epoch,
-                    HotSwapTier.REJECT,
-                    PhaseTimings(),
-                    None,
-                    (str(exc),),
-                )
-            if kind == "stage" and not prepared and hasattr(self.adapter, "background"):
-                await self._jobs("preflight", intent=to_wire(intent))
-            manifest = dict(
-                body,
-                kind=kind,
-                prepared=prepared,
-                version=target,
-                restore=self.version(target) if kind == "rollback" else None,
-                rollback_of=rollback_of,
-            )
-            with self.db:
-                self.db.execute("BEGIN IMMEDIATE")
-                self._check_term()
-                self.db.execute("INSERT INTO pending VALUES(1,?,?,?,?)", (tx, kind, target, time()))
-                if kind == "stage":
-                    self._write_trial(
-                        tx,
-                        state="PREPARING",
-                        parent=base,
-                        candidate=target,
-                        epoch=self.epoch,
-                        controller_term=self.term,
-                        manifest_digest=digest(manifest),
-                        request=request,
-                    )
-                self._event("begin", manifest)
-            pause = None
-            phase = {}
-            arm = None
-            staging = False
-            materialized = False
-            votes = ()
-            decided = False
-            shadow = prepared or (
-                caps.supports_online_shadow_prepare
-                and plan.effective_tier <= 2
-                and kind in ("apply", "stage")
-            )
-            if prepared:
-                self.next_key = None
-
-            async def active_witness(plan):
-                # Time the controller's actual active witness window, once per pass.
-                # Concurrent ranks and batched probes must not be summed.
-                begin = monotonic_ns()
-                result = await self._witness("active", target, plan, probes)
-                phase["witness_ms"] = phase.get("witness_ms", 0.0) + (monotonic_ns() - begin) / 1e6
-                return result
-
-            async def timed(name, method, *args, **kw):
-                t = monotonic_ns()
-                result = await self._call(method, *args, **kw)
-                phase[name] = (monotonic_ns() - t) / 1e6
-                return result
-
-            try:
-                if shadow:
-                    votes = await timed("compile_ms", self.adapter.shadow_prepare, base, manifest, plan)
-                    self._rows(votes, "prepare", base)
-                    self._vote(votes, plan)
-                pause = monotonic_ns()
-                fence = await timed("drain_ms", self.adapter.pause)
-                if (
-                    fence.tx_id != tx
-                    or not fence.fence_token
-                    or fence.running_after_drain
-                    or fence.waiting_after_drain
-                ):
-                    raise RecoveryRequired("not drained")
-                current = await self._call(self.adapter.transition, "inspect", base)
-                self._rows(current, "inspect", base)
-                self._compare(current)
-                arm = await self._witness("arm", base, plan)
-                self._compare(arm.ranks)
-                if any(r.pending_tx for r in arm.ranks):
-                    raise RecoveryRequired("arm identity mismatch")
-                staging = True
-                if shadow:
-                    sealed = await self._call(self.adapter.seal_shadow, base)
-                    self._rows(sealed, "materialize", base)
-                    self._compare(sealed)
-                    # Lazy stock adoption registers the exact already-serving Base
-                    # under pause. No new graph or dispatch change is permitted.
-                    initial = index_ranks(arm.ranks, self.ranks)
-                    if (
-                        plan.recapture_decode_graph
-                        and base == self.base_version
-                        and all(not v.resident_banks for v in votes)
-                        and all(
-                            r.resident_banks == initial[r.rank].bank_states == {base: "active"}
-                            and r.graph_map == initial[r.rank].graph_map
-                            for r in sealed
-                        )
-                    ):
-                        votes = [replace(r, resident_banks={base: "active"}) for r in votes]
-                    if self._vote(sealed, plan) != self._vote(votes, plan):
-                        raise ConsistencyError("shadow vote changed")
-                if not shadow:
-                    votes = await timed("compile_ms", self.adapter.prepare, base, manifest, plan)
-                self._rows(votes, "prepare", base)
-                self._compare(votes)
-                vote = self._vote(votes, plan)
-                # Even a failed RPC may already have built on some ranks.
-                materialized = True
-                material = await timed("capture_ms", self.adapter.materialize, base, manifest, plan)
-                self._rows(material, "materialize", base)
-                self._compare(material)
-                slowest = max(material, key=lambda r: r.invalidate_ms + r.recompile_ms)
-                for key in ("invalidate_ms", "recompile_ms"):
-                    phase[key] = getattr(slowest, key)
-                    phase["capture_ms"] -= phase[key]
-                if phase["capture_ms"] < 0 or min(phase.values()) < 0:
-                    raise ConsistencyError("contradictory worker timings")
-                if self._vote(material, plan) != vote:
-                    raise ConsistencyError("capture disagrees with vote")
-                if kind == "prewarm":
-                    done = await self._call(self.adapter.transition, "abort", base, preserve_prewarm=True)
-                    self._rows(done, "abort", base)
-                    self._compare(done)
-                    report = None
-                    verdict = Verdict.PREWARMED
-                    decided = True
-                else:
-                    activated = await timed(
-                        "rollback_ms" if kind == "rollback" else "activate_ms",
-                        self.adapter.transition,
-                        "activate",
-                        base,
-                        target,
-                    )
-                    activated = self._rows(activated, "activate", target)
-                    verify = monotonic_ns()
-                    if getattr(self.adapter, "fuse_witness", False):
-                        ranks = tuple(r.post_apply_witness for r in activated.values())
-                        if any(
-                            r is None
-                            or r.rank != receipt.rank
-                            or r.pending_tx != tx
-                            or r.logical_state != receipt.logical_state
-                            or r.incarnation != receipt.incarnation
-                            or r.version != target
-                            for r, receipt in zip(ranks, activated.values())
-                        ):
-                            raise ConsistencyError("missing or inconsistent activation witness")
-                        post = WitnessReport(
-                            tx, "post_apply", target, plan.effective_tier, time_ns(), ranks
-                        )
-                    else:
-                        post = await self._witness("post_apply", target, plan)
-                    defaults = probes or getattr(self.adapter, "probes", ())
-                    minimum = max((p.get("min_replays", 2) for p in defaults), default=2)
-                    if minimum > plan.min_replays:
-                        plan = replace(plan, min_replays=minimum)
-                    active = await active_witness(plan)
-                    report = WitnessGate(self.ranks).evaluate(plan, arm, post, active)
-                    for r in report.ranks:
-                        if (r.incarnation, r.logical_state) != (
-                            activated[r.rank].incarnation,
-                            activated[r.rank].logical_state,
-                        ):
-                            raise ConsistencyError("activation/witness mismatch")
-                    phase["verify_ms"] = (monotonic_ns() - verify) / 1e6
-                    if plan.recapture_clean_graph:
-                        marked = report
-                        clean = await timed(
-                            "clean_recapture_ms", self.adapter.transition, "clean", base, target
-                        )
-                        self._rows(clean, "clean", target)
-                        start_clean = monotonic_ns()
-                        clean_post = await self._witness("post_apply", target, plan)
-                        served = await active_witness(plan)
-                        report = WitnessGate(self.ranks).evaluate_clean(
-                            plan, arm, report, clean_post, served
-                        )
-                        phase["clean_verify_ms"] = (monotonic_ns() - start_clean) / 1e6
-                    if kind == "rollback":
-                        (saved,) = self.db.execute(
-                            "SELECT body FROM logical_state WHERE version=?", (target,)
-                        ).fetchone()
-                        if saved != canonical({r.rank: r.logical_state for r in report.ranks}):
-                            raise ConsistencyError("rollback logical identity mismatch")
-                    verdict = report.verdict
-                    decided = True
-                    if kind == "stage":
-                        return await self._open_trial(
-                            body,
-                            plan,
-                            arm,
-                            report,
-                            restore_probes,
-                            ttl,
-                            start,
-                            pause,
-                            phase,
-                            marked if plan.recapture_clean_graph else None,
-                        )
-                    commit_start = monotonic_ns()
-                    await self._commit_verified(
-                        body, report, plan, kind, marked=marked if plan.recapture_clean_graph else None
-                    )
-                    phase["commit_ms"] = (monotonic_ns() - commit_start) / 1e6
-                await self._call(self.adapter.resume)
-                with self.db:
-                    self._event(
-                        "committed" if report else "prewarmed",
-                        dict(
-                            verdict=verdict.value,
-                            version=self.head,
-                            staged_version=target if not report else None,
-                        ),
-                    )
-                    self.db.execute("DELETE FROM pending")
-                self._reclaim_database()
-                end = monotonic_ns()
-                timings = PhaseTimings(
-                    **phase, pause_to_resume_ms=(end - pause) / 1e6, wall_ms=(end - start) / 1e6
-                )
-                return TxReceipt(
-                    tx,
-                    verdict,
-                    self.head,
-                    self.epoch,
-                    plan.effective_tier,
-                    timings,
-                    report,
-                    staged_version=target if kind == "prewarm" else None,
-                    capture_profile_ms=tuple(r.capture_profile_ms for r in material),
-                )
+                await self._pause_and_arm(ctx)
+                material = await self._stage_and_materialize(ctx)
+                return await self._complete(ctx, material, ttl)
             except BaseException as exc:
-                uncertain = (
-                    TimeoutError,
-                    asyncio.TimeoutError,
-                    ConnectionError,
-                    OSError,
-                    EOFError,
-                    RecoveryRequired,
-                    FencedError,
-                    asyncio.CancelledError,
-                    sqlite3.Error,
-                )
-                # A transport failure can hide a partial pause even before prepare.
-                if prepared and not materialized:
-                    try:
-                        await self._cancel_prepare()
-                    except BaseException as failure:
-                        raise RecoveryRequired("shadow cleanup uncertain") from failure
-                if not staging and isinstance(exc, uncertain):
-                    with self.db:
-                        self._event("recovery_required", str(exc))
-                    raise RecoveryRequired(str(exc)) from exc
-                if not staging:
-                    try:
-                        try:
-                            if shadow:
-                                await self.adapter.discard_shadow(tx)
-                        finally:
-                            if shadow or pause is not None:
-                                await self._call(self.adapter.resume)
-                    except BaseException as failure:
-                        with self.db:
-                            self._event("recovery_required", str(failure))
-                        raise RecoveryRequired(str(failure)) from failure
-                    with self.db:
-                        self._event("aborted_before_staging", str(exc))
-                        if kind == "stage":
-                            self._write_trial(tx, state="REJECTED", decision="abort")
-                        self.db.execute("DELETE FROM pending")
-                    self._reclaim_database()
-                    raise
-                if shadow:
-                    try:
-                        await self.adapter.discard_shadow(tx)
-                    except Exception as failure:
-                        # A confirmed abort also clears worker-side shadows.
-                        if isinstance(exc, uncertain) or decided:
-                            raise RecoveryRequired(str(failure)) from failure
-                if not decided and arm is not None and not isinstance(exc, uncertain):
-                    try:
-                        with self.db:
-                            report = getattr(exc, "report", None)
-                            self._event(
-                                "decide_abort",
-                                {"error": str(exc), "probes": to_wire(report.probes) if report else []},
-                            )
-                        restored = await self._call(self.adapter.transition, "abort", base)
-                        self._rows(restored, "abort", base)
-                        self._compare(restored)
-                        untouched = (
-                            not materialized
-                            and not shadow
-                            and len(votes) == len(self.ranks)
-                            and {r.rank for r in votes} == set(self.ranks)
-                            and any(r.error for r in votes)
-                            and all(
-                                r.server_untouched is True
-                                and r.op == "prepare"
-                                and r.tx_id == self.env.tx_id
-                                and r.controller_term == self.term
-                                and r.version == base
-                                for r in votes
-                            )
-                        )
-                        rst = await self._witness(
-                            "restored", base, plan, None if untouched else restore_probes
-                        )
-                        old = index_ranks(arm.ranks, self.ranks)
-                        reasons = []
-                        if not untouched:
-                            if not rst.probes:
-                                reasons.append("missing restore probes")
-                            for p in rst.probes:
-                                if not parity((p,)):
-                                    reasons.append(
-                                        f"probe {p.probe_id} actual={p.output_digest} "
-                                        f"expected={p.expected_digest}"
-                                    )
-                            if not rst.restore_accuracy_passed:
-                                reasons.append("restore_accuracy_passed=False")
-                        for r in rst.ranks:
-                            for field in ("bank_states", "graph_map", "incarnation", "logical_state"):
-                                actual, expected = getattr(r, field), getattr(old[r.rank], field)
-                                if actual != expected:
-                                    reasons.append(
-                                        f"rank {r.rank} {field} actual={actual!r} expected={expected!r}"
-                                    )
-                            if r.pending_tx is not None:
-                                reasons.append(f"rank {r.rank} pending_tx={r.pending_tx!r} expected=None")
-                        if reasons:
-                            with self.db:
-                                self._event("abort_verify_failed", {"reasons": reasons, "witness": rst})
-                            raise RecoveryRequired("rollback not clean: " + "; ".join(reasons))
-                        await self._call(self.adapter.resume)
-                        with self.db:
-                            self._event("aborted", rst)
-                            if kind == "stage":
-                                self._write_trial(tx, state="RESTORED", decision="abort", restored=rst)
-                            self.db.execute("DELETE FROM pending")
-                        self._reclaim_database()
-                    except BaseException as failure:
-                        with self.db:
-                            self._event("recovery_required", str(failure))
-                        raise RecoveryRequired(str(failure)) from failure
-                    raise
-                with self.db:
-                    self._event("recovery_required", str(exc))
-                raise RecoveryRequired(str(exc)) from exc
+                await self._recover_failure(ctx, exc)
+                raise
 
-    async def _commit_verified(self, body, report, plan, kind, evidence=None, marked=None):
-        tx, target, base = self.env.tx_id, self.env.manifest_digest, self.head
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            self._check_term()
-            self.head, self.epoch = target, self.env.target_epoch
-            if kind != "rollback":
-                self.db.execute("INSERT OR IGNORE INTO versions VALUES(?,?)", (target, canonical(body)))
-            self._save(report.ranks)
-            if kind == "stage":
-                self._write_trial(tx, decision="commit", evidence_ref=evidence)
-            if marked is not None:
-                self.db.execute(
-                    "INSERT INTO witnesses(tx,stage,body) VALUES(?,?,?)",
-                    (tx, "marked", canonical(marked)),
-                )
-            self.db.execute(
-                "INSERT INTO witnesses(tx,stage,body) VALUES(?,?,?)",
-                (tx, "active", canonical(report)),
+    async def _preflight(self, intent, kind, probes, restore_probes, target, ttl, request_id):
+        start = monotonic_ns()
+        probes = tuple(probes)
+        self._check_term()
+        request = digest([intent, probes, restore_probes, ttl]) if kind == "stage" else None
+        if request_id and (prior := self._record(request_id)):
+            if (
+                prior.get("state") != "VERIFIED_TRIAL"
+                or not self.trial
+                or self.trial.tx != request_id
+                or prior["request"] != request
+                or not prior.get("stage_receipt")
+                or self.recovery_required
+            ):
+                raise ConsistencyError("trial request conflict or unresolved")
+            return prior["stage_receipt"]
+        if self.trial:
+            raise ConsistencyError("trial already pending")
+        rows = await self._inspect()
+        prepared = self.next_key is not None and self.next_key == digest(intent)
+        if prepared:
+            ready = await self.prepare_status()
+            if any(r["state"] != "READY" for r in ready):
+                raise ConsistencyError("shadow not ready: " + str(ready))
+        base = self.head
+        caps = rows[0].capabilities
+        if any(r.capabilities != caps for r in rows):
+            raise ConsistencyError("capabilities differ across ranks")
+        if kind != "rollback":
+            intent = self._with_parents(intent)
+        body = json.loads(
+            canonical(
+                {"intent": intent, "slots": {**self.version(base).get("slots", {}), **intent.slots}}
             )
-            self._event("decide_commit")
-        done = await self._call(self.adapter.transition, "commit", base, target)
-        self._rows(done, "commit", target)
+        )
+        target = target or digest(body)
+
+        ctx = self._start(
+            target,
+            kind=kind,
+            body=body,
+            caps=caps,
+            probes=probes,
+            restore=restore_probes,
+            start=start,
+            prepared=prepared,
+        )
+        if request_id:
+            ctx.env = replace(ctx.env, tx_id=request_id)
+            self._last_env = ctx.env
+        tx = ctx.tx
+        try:
+            if not (
+                intent.slots
+                or intent.modules
+                or intent.launch_updates
+                or intent.env_updates
+                or intent.native_artifacts
+                or (kind == "rollback" and intent.parent_native_artifacts)
+            ):
+                raise ConsistencyError("empty patch")
+            if intent.base_version != base or intent.expected_ranks not in (None, self.ranks):
+                raise ConsistencyError("base or participant mismatch")
+            rollback_of = self.version(base) if kind == "rollback" else None
+            plan = plan_patch(intent, caps, rollback_of=rollback_of)
+            if plan.recapture_clean_graph and (
+                kind not in ("apply", "stage")
+                or not plan.recapture_decode_graph
+                or any(
+                    any(key != base and state != "prewarmed" for key, state in r.resident_banks.items())
+                    or r.resident_banks.get(target) not in (None, "prewarmed")
+                    for r in rows
+                )
+            ):
+                raise ConsistencyError(
+                    "clean recapture requires a single incumbent pool and a fresh graph"
+                )
+            if (
+                (kind == "stage" and plan.effective_tier >= 4)
+                or plan.effective_tier == HotSwapTier.REJECT
+                or (plan.effective_tier == 4 and not caps.supports_l4_generation_swap)
+                or (kind == "prewarm" and plan.effective_tier != 2)
+            ):
+                raise ConsistencyError("unsupported tier")
+        except (ConsistencyError, ValueError, SyntaxError, KeyError) as exc:
+            return TxReceipt(
+                tx,
+                Verdict.REJECTED,
+                base,
+                self.epoch,
+                HotSwapTier.REJECT,
+                PhaseTimings(),
+                None,
+                (str(exc),),
+            )
+        if kind == "stage" and not prepared and self.compat.background:
+            await self._jobs("preflight", intent=to_wire(intent))
+        manifest = dict(
+            body,
+            kind=kind,
+            prepared=prepared,
+            version=target,
+            restore=self.version(target) if kind == "rollback" else None,
+            rollback_of=rollback_of,
+        )
+
+        ctx.plan, ctx.manifest = plan, manifest
+        self.ledger.begin(tx, kind, target, manifest, request)
+        ctx.shadow = prepared or (
+            caps.supports_online_shadow_prepare
+            and plan.effective_tier <= 2
+            and kind in ("apply", "stage")
+        )
+        if prepared:
+            self.next_key = None
+
+        return ctx
+
+    async def _active_witness(self, ctx, plan):
+        begin = monotonic_ns()
+        result = await self._witness("active", ctx.target, plan, ctx.probes, ctx=ctx)
+        ctx.timings["witness_ms"] = ctx.timings.get("witness_ms", 0.0) + (monotonic_ns() - begin) / 1e6
+        return result
+
+    async def _timed(self, ctx, name, method, *args, **kw):
+        start = monotonic_ns()
+        result = await self._call(ctx, method, *args, **kw)
+        ctx.timings[name] = (monotonic_ns() - start) / 1e6
+        return result
+
+    async def _pause_and_verify_drain(self, ctx):
+        fence = await self._timed(ctx, "drain_ms", self.adapter.pause)
+        if (
+            fence.tx_id != ctx.tx
+            or not fence.fence_token
+            or fence.running_after_drain
+            or fence.waiting_after_drain
+        ):
+            raise RecoveryRequired("not drained")
+
+    async def _pause_and_arm(self, ctx):
+        if ctx.shadow:
+            ctx.votes = await self._timed(
+                ctx, "compile_ms", self.adapter.shadow_prepare, ctx.base, ctx.manifest, ctx.plan
+            )
+            self._rows(ctx, ctx.votes, "prepare", ctx.base)
+            self._vote(ctx.votes, ctx.plan, ctx)
+        ctx.pause = monotonic_ns()
+        await self._pause_and_verify_drain(ctx)
+        current = await self._call(ctx, self.adapter.transition, "inspect", ctx.base)
+        self._rows(ctx, current, "inspect", ctx.base)
+        self._compare(current)
+        ctx.arm = await self._witness("arm", ctx.base, ctx.plan, ctx=ctx)
+        self._compare(ctx.arm.ranks)
+        if any(r.pending_tx for r in ctx.arm.ranks):
+            raise RecoveryRequired("arm identity mismatch")
+        ctx.staging = True
+
+    def _normalize_lazy_stock_adoption(self, ctx, sealed):
+        base, plan, votes, arm = ctx.base, ctx.plan, ctx.votes, ctx.arm
+        # Lazy stock adoption registers the exact already-serving Base
+        # under pause. No new graph or dispatch change is permitted.
+        initial = index_ranks(arm.ranks, self.ranks)
+        if (
+            plan.recapture_decode_graph
+            and base == self.base_version
+            and all(not v.resident_banks for v in votes)
+            and all(
+                r.resident_banks == initial[r.rank].bank_states == {base: "active"}
+                and r.graph_map == initial[r.rank].graph_map
+                for r in sealed
+            )
+        ):
+            votes = [replace(r, resident_banks={base: "active"}) for r in votes]
+
+        return votes
+
+    async def _stage_and_materialize(self, ctx):
+        base, manifest, plan, phase = ctx.base, ctx.manifest, ctx.plan, ctx.timings
+        if ctx.shadow:
+            sealed = await self._call(ctx, self.adapter.seal_shadow, base)
+            self._rows(ctx, sealed, "materialize", base)
+            self._compare(sealed)
+            ctx.votes = self._normalize_lazy_stock_adoption(ctx, sealed)
+            if self._vote(sealed, plan, ctx) != self._vote(ctx.votes, plan, ctx):
+                raise ConsistencyError("shadow vote changed")
+        else:
+            ctx.votes = await self._timed(ctx, "compile_ms", self.adapter.prepare, base, manifest, plan)
+        votes = ctx.votes
+        self._rows(ctx, votes, "prepare", base)
+        self._compare(votes)
+        vote = self._vote(votes, plan, ctx)
+        # Even a failed RPC may already have built on some ranks.
+        ctx.materialized = True
+        material = await self._timed(ctx, "capture_ms", self.adapter.materialize, base, manifest, plan)
+        self._rows(ctx, material, "materialize", base)
+        self._compare(material)
+        slowest = max(material, key=lambda r: r.invalidate_ms + r.recompile_ms)
+        for key in ("invalidate_ms", "recompile_ms"):
+            phase[key] = getattr(slowest, key)
+            phase["capture_ms"] -= phase[key]
+        if phase["capture_ms"] < 0 or min(phase.values()) < 0:
+            raise ConsistencyError("contradictory worker timings")
+        if self._vote(material, plan, ctx) != vote:
+            raise ConsistencyError("capture disagrees with vote")
+
+        return material
+
+    async def _activate_and_verify(self, ctx):
+        kind, base, target, tx = ctx.kind, ctx.base, ctx.target, ctx.tx
+        plan, arm, phase, probes = ctx.plan, ctx.arm, ctx.timings, ctx.probes
+        marked = None
+        activated = await self._timed(
+            ctx,
+            "rollback_ms" if kind == "rollback" else "activate_ms",
+            self.adapter.transition,
+            "activate",
+            base,
+            target,
+        )
+        activated = self._rows(ctx, activated, "activate", target)
+        verify = monotonic_ns()
+        if self.compat.fused(ctx.caps):
+            ranks = tuple(r.post_apply_witness for r in activated.values())
+            if any(
+                r is None
+                or r.rank != receipt.rank
+                or r.pending_tx != tx
+                or r.logical_state != receipt.logical_state
+                or r.incarnation != receipt.incarnation
+                or r.version != target
+                for r, receipt in zip(ranks, activated.values())
+            ):
+                raise ConsistencyError("missing or inconsistent activation witness")
+            post = WitnessReport(tx, "post_apply", target, plan.effective_tier, time_ns(), ranks)
+        else:
+            post = await self._witness("post_apply", target, plan, ctx=ctx)
+        defaults = probes or self.compat.defaults()
+        minimum = max((p.get("min_replays", 2) for p in defaults), default=2)
+        if minimum > plan.min_replays:
+            plan = replace(plan, min_replays=minimum)
+        active = await self._active_witness(ctx, plan)
+        report = WitnessGate(self.ranks).evaluate(plan, arm, post, active)
+        for r in report.ranks:
+            if (r.incarnation, r.logical_state) != (
+                activated[r.rank].incarnation,
+                activated[r.rank].logical_state,
+            ):
+                raise ConsistencyError("activation/witness mismatch")
+        phase["verify_ms"] = (monotonic_ns() - verify) / 1e6
+        if plan.recapture_clean_graph:
+            marked = report
+            clean = await self._timed(
+                ctx, "clean_recapture_ms", self.adapter.transition, "clean", base, target
+            )
+            self._rows(ctx, clean, "clean", target)
+            start_clean = monotonic_ns()
+            clean_post = await self._witness("post_apply", target, plan, ctx=ctx)
+            served = await self._active_witness(ctx, plan)
+            report = WitnessGate(self.ranks).evaluate_clean(plan, arm, report, clean_post, served)
+            phase["clean_verify_ms"] = (monotonic_ns() - start_clean) / 1e6
+
+        if kind == "rollback" and self.ledger.logical_state(target) != canonical(
+            {r.rank: r.logical_state for r in report.ranks}
+        ):
+            raise ConsistencyError("rollback logical identity mismatch")
+        ctx.plan = plan
+        return report, marked
+
+    async def _complete(self, ctx, material, ttl):
+        if ctx.kind == "prewarm":
+            done = await self._call(
+                ctx, self.adapter.transition, "abort", ctx.base, preserve_prewarm=True
+            )
+            self._rows(ctx, done, "abort", ctx.base)
+            self._compare(done)
+            report, verdict = None, Verdict.PREWARMED
+            ctx.decided = True
+        else:
+            report, marked = await self._activate_and_verify(ctx)
+            verdict = report.verdict
+            ctx.decided = True
+            if ctx.kind == "stage":
+                return await self._open_trial(ctx, report, ttl, marked)
+            start = monotonic_ns()
+            await self._commit_verified(ctx, report, marked=marked)
+            ctx.timings["commit_ms"] = (monotonic_ns() - start) / 1e6
+        await self._call(ctx, self.adapter.resume)
+        staged = ctx.target if not report else None
+        self.ledger.finish(
+            ctx.tx,
+            "committed" if report else "prewarmed",
+            dict(verdict=verdict.value, version=self.head, staged_version=staged),
+        )
+        self._reclaim_database()
+        end = monotonic_ns()
+        timings = PhaseTimings(
+            **ctx.timings, pause_to_resume_ms=(end - ctx.pause) / 1e6, wall_ms=(end - ctx.start) / 1e6
+        )
+        return TxReceipt(
+            ctx.tx,
+            verdict,
+            self.head,
+            self.epoch,
+            ctx.plan.effective_tier,
+            timings,
+            report,
+            staged_version=staged,
+            capture_profile_ms=tuple(r.capture_profile_ms for r in material),
+        )
+
+    async def _discard_shadow(self, ctx):
+        await asyncio.wait_for(self.adapter.discard_shadow(ctx.tx), self.timeout)
+
+    async def _recover_failure(self, ctx, exc):
+        uncertain = isinstance(
+            exc,
+            (
+                TimeoutError,
+                asyncio.TimeoutError,
+                ConnectionError,
+                OSError,
+                EOFError,
+                RecoveryRequired,
+                FencedError,
+                asyncio.CancelledError,
+                LedgerError,
+            ),
+        )
+        if ctx.prepared and not ctx.materialized:
+            try:
+                await self._cancel_prepare()
+            except BaseException as failure:
+                raise RecoveryRequired("shadow cleanup uncertain") from failure
+        try:
+            if not ctx.staging:
+                if uncertain:
+                    raise exc
+                try:
+                    if ctx.shadow:
+                        await self._discard_shadow(ctx)
+                finally:
+                    if ctx.shadow or ctx.pause is not None:
+                        await self._call(ctx, self.adapter.resume)
+                trial = dict(state="REJECTED", decision="abort") if ctx.kind == "stage" else {}
+                self.ledger.finish(ctx.tx, "aborted_before_staging", str(exc), **trial)
+            else:
+                if ctx.shadow:
+                    try:
+                        await self._discard_shadow(ctx)
+                    except Exception:
+                        # A confirmed worker abort also clears shadows.
+                        if uncertain or ctx.decided:
+                            raise
+                if ctx.decided or ctx.arm is None or uncertain:
+                    raise exc
+                report = getattr(exc, "report", None)
+                self.ledger.event(
+                    ctx.tx,
+                    "decide_abort",
+                    dict(error=str(exc), probes=to_wire(report.probes) if report else []),
+                )
+                rst = await self._abort_and_verify_restore(ctx, abort_mode(ctx, self.ranks))
+                await self._call(ctx, self.adapter.resume)
+                trial = (
+                    dict(state="RESTORED", decision="abort", restored=rst) if ctx.kind == "stage" else {}
+                )
+                self.ledger.finish(ctx.tx, "aborted", rst, **trial)
+            self._reclaim_database()
+        except BaseException as failure:
+            self.ledger.event(ctx.tx, "recovery_required", str(failure))
+            raise RecoveryRequired(str(failure)) from failure
+
+    async def _abort_and_verify_restore(self, ctx, mode):
+        rows = await self._call(ctx, self.adapter.transition, "abort", ctx.base)
+        self._rows(ctx, rows, "abort", ctx.base)
+        self._compare(rows)
+        probes = None if mode == RestorationMode.UNTOUCHED else ctx.restore
+        rst = await self._witness("restored", ctx.base, ctx.plan, probes, ctx=ctx)
+        mismatches = verify_restoration(
+            ctx.arm.ranks, rst, mode, probes=probes, numeric=ctx.plan.recapture_decode_graph
+        )
+        if mismatches:
+            reasons = [m.message for m in mismatches]
+            self.ledger.event(ctx.tx, "abort_verify_failed", dict(reasons=reasons, witness=rst))
+            label = (
+                "trial restore failed" if mode == RestorationMode.TRIAL_ABORT else "rollback not clean"
+            )
+            raise RecoveryRequired(label + ": " + "; ".join(reasons))
+        if mode == RestorationMode.TRIAL_ABORT:
+            return replace(rst, verdict=Verdict.RESTORE_VERIFIED, ok=True)
+        return rst
+
+    async def _commit_verified(self, ctx, report, evidence=None, marked=None):
+        base, target, plan = ctx.base, ctx.target, ctx.plan
+        self.ledger.decide_commit(ctx.env, ctx.body, report, ctx.kind, evidence, marked)
+        done = await self._call(ctx, self.adapter.transition, "commit", base, target)
+        self._rows(ctx, done, "commit", target)
         self.next_key = None
         self._compare(done)
         if plan.recapture_decode_graph:
@@ -815,11 +761,12 @@ class HotSwapTransactionController(TrialLifecycle):
 
     async def confirm_restart(self, *, probes=(), reset_to_base=True):
         async with self.lock:
-            if self.trial or not self.pending:
+            pending = self.pending
+            if self.trial or not pending:
                 raise ConsistencyError("no pending transaction")
-            self._start(self.head)
+            ctx = self._start(self.head)
             rows = await self._call(
-                self.adapter.transition, "inspect", self.head, self.head, replace=True
+                ctx, self.adapter.transition, "inspect", self.head, self.head, replace=True
             )
             index_ranks(rows, self.ranks)
             recovery_version = self.head
@@ -830,19 +777,24 @@ class HotSwapTransactionController(TrialLifecycle):
             ):
                 recovery_version = self.base_version
             self._compare(rows, restart=True, expected_version=recovery_version)
-            self._rows(rows, "inspect", recovery_version)
+            self._rows(ctx, rows, "inspect", recovery_version)
             by_rank = {r.rank: r for r in rows}
             reset = recovery_version != self.head
             epoch = self.epoch + int(reset)
             if reset:
                 # Replacement inspect installs base_epoch in each worker's command
                 # fence. Adopt the new epoch before probing and releasing admission.
-                self._start(recovery_version)
-                self.env = replace(self.env, base_epoch=epoch, target_epoch=epoch + 1)
+                ctx = self._start(recovery_version)
+                ctx.env = replace(ctx.env, base_epoch=epoch, target_epoch=epoch + 1)
                 rows = await self._call(
-                    self.adapter.transition, "inspect", recovery_version, recovery_version, replace=True
+                    ctx,
+                    self.adapter.transition,
+                    "inspect",
+                    recovery_version,
+                    recovery_version,
+                    replace=True,
                 )
-                self._rows(rows, "inspect", recovery_version)
+                self._rows(ctx, rows, "inspect", recovery_version)
                 if any(
                     r.incarnation != by_rank[r.rank].incarnation
                     or r.logical_state != by_rank[r.rank].logical_state
@@ -856,55 +808,26 @@ class HotSwapTransactionController(TrialLifecycle):
                 rows[0].capabilities,
             )
             probes = tuple(probes)
-            w = await self._witness("restart", recovery_version, plan, probes)
-            if (
-                not parity(w.probes)
-                or (probes and len(w.probes) != len(probes))
-                or any(
-                    isinstance(request, dict)
-                    and (
-                        request.get("id", result.probe_id) != result.probe_id
-                        or (
-                            request.get("expected_digest")
-                            and request["expected_digest"] != result.output_digest
-                        )
-                    )
-                    for request, result in zip(probes, w.probes)
+
+            w = await self._witness("restart", recovery_version, plan, probes, ctx=ctx)
+            mismatches = verify_restoration(
+                tuple(by_rank.values()),
+                w,
+                RestorationMode.RESTART,
+                probes=probes,
+                saved=self._identities(),
+            )
+            if mismatches:
+                raise RecoveryRequired(
+                    "invalid restart canary: " + "; ".join(m.message for m in mismatches)
                 )
-                or any(
-                    r.incarnation != by_rank[r.rank].incarnation
-                    or r.pending_tx is not None
-                    or r.logical_state != by_rank[r.rank].logical_state
-                    for r in w.ranks
-                )
-            ):
-                raise RecoveryRequired("invalid restart canary")
-            # Resume workers BEFORE deleting pending / bumping saved incarnation so a
-            # controller crash or resume failure never drops the fence or breaks retry.
+            # Resume before advancing saved identities or clearing the durable fence.
             try:
-                await self._call(self.adapter.resume)
+                await self._call(ctx, self.adapter.resume)
             except BaseException as exc:
-                with self.db:
-                    self._event("restart_resume_failed", str(exc))
+                self.ledger.event(ctx.tx, "restart_resume_failed", str(exc))
                 raise RecoveryRequired("restart resume failed") from exc
-            prior_head = self.head
-            with self.db:
-                self.db.execute("BEGIN IMMEDIATE")
-                self._check_term()
-                self._save(rows, head=recovery_version, epoch=epoch)
-                if self._record(self.pending[0]):
-                    self._write_trial(self.pending[0], state="RESTARTED", recovered_head=recovery_version)
-                self._event(
-                    "restart_confirmed",
-                    {
-                        "witness": w,
-                        "prior_head": prior_head,
-                        "recovered_head": recovery_version,
-                        "reset_to_base": reset,
-                    },
-                )
-                self.db.execute("DELETE FROM pending")
-            self.head, self.epoch = recovery_version, epoch
+            self.ledger.confirm_restart(pending[0], ctx.tx, rows, recovery_version, epoch, w)
             self._reclaim_database()
             return w
 
