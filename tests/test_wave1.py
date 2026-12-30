@@ -871,7 +871,7 @@ class Numbers(unittest.TestCase):
             self.row[:-1],
             self.row[:-1] + [self.row[1]],
             self.row[::-1],
-            self.row[:-1] + [(30, -20)],
+            self.row[:-1] + [(30, -20.01)],
         ):
             with self.assertRaises(ValueError):
                 top20_metrics(self.top, [[row] * 16] * 16)

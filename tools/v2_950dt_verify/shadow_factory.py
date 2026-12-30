@@ -307,6 +307,18 @@ def _build(spec, fake):
             utils = _ascend_utils()
             if utils is not None:
                 utils.adapt_patch(is_global_patch=False)
+                try:
+                    ops = import_module("vllm_ascend.ops")
+                except ModuleNotFoundError as exc:
+                    if exc.name not in ("vllm_ascend", "vllm_ascend.ops"):
+                        raise
+                else:
+                    register_dummy = getattr(ops, "register_dummy_fusion_op", None)
+                    if callable(register_dummy):
+                        register_dummy()
+                register_custom = getattr(utils, "register_ascend_customop", None)
+                if callable(register_custom):
+                    register_custom(cfg)
             model = initialize_model(vllm_config=cfg)
         finally:
             torch.set_default_dtype(old)

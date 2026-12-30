@@ -180,7 +180,7 @@ class ShadowConstruction(unittest.TestCase):
             events.append(("adapt", is_global_patch))
 
         def initialize_model(vllm_config):
-            self.assertEqual(events, [("adapt", False)])
+            self.assertEqual(events, [("adapt", False), "fusion", ("custom", cfg)])
             events.append("init")
             weight = NS(fake_mode=fake, shape=(2,), stride=lambda: (1,), dtype="float32")
             return NS(forward=lambda: None, named_parameters=lambda: [("ascend_conv1d_weight", weight)])
@@ -198,7 +198,11 @@ class ShadowConstruction(unittest.TestCase):
         )
         modules = {
             "torch": torch,
-            "vllm_ascend.utils": NS(adapt_patch=adapt_patch),
+            "vllm_ascend.utils": NS(
+                adapt_patch=adapt_patch,
+                register_ascend_customop=lambda config: events.append(("custom", config)),
+            ),
+            "vllm_ascend.ops": NS(register_dummy_fusion_op=lambda: events.append("fusion")),
             "vllm.config": NS(set_current_vllm_config=nullcontext),
             "vllm.engine.arg_utils": NS(EngineArgs=object),
             "vllm.model_executor.model_loader.utils": NS(initialize_model=initialize_model),
@@ -218,7 +222,7 @@ class ShadowConstruction(unittest.TestCase):
                 parameters={"ascend_conv1d_weight": dict(shape=[2], stride=[1], dtype="float32")},
             )
             shadow_factory._build(spec, fake)
-            self.assertEqual(events, [("adapt", False), "init"])
+            self.assertEqual(events, [("adapt", False), "fusion", ("custom", cfg), "init"])
 
     def test_spec_prefers_nested_multimodal_limits_and_copies_mapping(self):
         f = test_v2.Transactions()

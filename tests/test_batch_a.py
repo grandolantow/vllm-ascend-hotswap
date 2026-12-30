@@ -385,7 +385,11 @@ class Transactions(unittest.IsolatedAsyncioTestCase):
         # independent recomputation over all 5,120 values.
         claimed = dict(mean_kl=0, p99_abs_logprob_diff=0, topk_mismatch=0)
         with patch("vllm_ascend_hotswap.adapters.numeric.top20_metrics", return_value=claimed):
-            await self.gb08(2, "candidate parity missing or failed")
+            await self.gb08(0.5, "candidate parity missing or failed")
 
     async def test_gb08_drift(self):
-        await self.gb08(2)
+        # Preserve rank order so the numeric drift gate itself is exercised.
+        await self.gb08(0.5)
+
+    async def test_gb08_invalid_rank_order(self):
+        await self.gb08(2, "Top-20 support or order mismatch")

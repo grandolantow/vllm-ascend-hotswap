@@ -1,6 +1,7 @@
 from ..core.protocol import WeightTensorDescriptor
 from ..core.types import ConsistencyError, RecoveryRequired
 from copy import deepcopy
+import ctypes
 import hashlib
 import os
 from ..core.graph_bank import graph_identity_map
@@ -203,9 +204,22 @@ class SleepExtension:
         return True
 
 
+class MallInfo(ctypes.Structure):
+    _fields_ = [
+        (n, ctypes.c_size_t)
+        for n in "arena ordblks smblks hblks hblkhd usmblks fsmblks uordblks fordblks keepcost".split()
+    ]
+
+
+try:
+    _mallinfo2 = ctypes.CDLL(None).mallinfo2
+    _mallinfo2.restype = MallInfo
+except (AttributeError, OSError):
+    _mallinfo2 = None
+
+
 def rss_anatomy():
     """Take a process-local Linux snapshot only on an explicit diagnostic RPC."""
-    import ctypes
     import gc
     from pathlib import Path
 
@@ -223,20 +237,10 @@ def rss_anatomy():
         if sep and rest.endswith(" kB") and rest.strip().split()[0].isdigit():
             smaps[key] = int(rest.split()[0])
 
-    class MallInfo(ctypes.Structure):
-        _fields_ = [
-            (n, ctypes.c_size_t)
-            for n in "arena ordblks smblks hblks hblkhd usmblks fsmblks uordblks fordblks keepcost".split()
-        ]
-
     info = {}
-    try:
-        read = ctypes.CDLL(None).mallinfo2
-        read.restype = MallInfo
-        data = read()
+    if _mallinfo2 is not None:
+        data = _mallinfo2()
         info = {k: getattr(data, k) for k, _ in MallInfo._fields_}
-    except (AttributeError, OSError):
-        pass
     try:
         fds = len(list((proc / "fd").iterdir()))
     except OSError:

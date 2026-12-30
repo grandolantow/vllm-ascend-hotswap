@@ -363,8 +363,19 @@ def top20_metrics(reference, actual, *, strict=False, minimum=16):
                     or not any(v < 0 for _, v in row)
                 ):
                     raise ValueError("invalid Top-20")
+            mismatch = "Top-20 support or order mismatch"
+            if a[0][0] != b[0][0] or any(
+                row[i][1] < row[i + 1][1] for row in (a, b) for i in range(19)
+            ):
+                raise ValueError(mismatch)
+            # Parallel topk may permute exact ties, including across the cutoff.
+            a, b = (sorted(row, key=lambda kv: (-kv[1], kv[0])) for row in (a, b))
             if [k for k, _ in a] != [k for k, _ in b]:
-                raise ValueError("Top-20 support or order mismatch")
+                cutoff = a[-1][1]
+                strict_a = [k for k, v in a if v > cutoff]
+                strict_b = [k for k, v in b if v > cutoff]
+                if b[-1][1] != cutoff or not strict_a or strict_a != strict_b:
+                    raise ValueError(mismatch)
             x, y = [[v for _, v in row] for row in (a, b)]
             errors.extend(abs(p - q) for p, q in zip(x, y))
 

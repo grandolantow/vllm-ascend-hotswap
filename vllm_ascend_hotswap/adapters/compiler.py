@@ -349,11 +349,98 @@ def _restore_attributes(owner, attrs):
         raise RecoveryRequired("attribute restoration failed")
 
 
+_TRITON_WRAP = "torch._higher_order_ops.triton_kernel_wrap"
+
+
+def _triton_value(value, *, metadata=False):
+    cls = type(value)
+    if cls in (int, float, bool, str, bytes, type(None)):
+        return (cls.__name__, value)
+    if metadata:
+        if cls in (tuple, list):
+            return (cls.__name__, tuple(_triton_value(v, metadata=True) for v in value))
+        if cls is dict and all(type(k) is str for k in value):
+            return ("dict", tuple((k, _triton_value(value[k], metadata=True)) for k in sorted(value)))
+    elif cls.__name__ in ("FakeTensor", "Tensor", "Parameter", "TensorBox"):
+        ndim = getattr(value, "ndim", None)
+        if type(ndim) in (int, type(None)):
+            return ("tensor", str(value.dtype), ndim)
+    elif cls.__name__ in ("SymInt", "SymFloat", "SymBool") or cls.__module__.startswith("sympy."):
+        # generate_ttir maps every symbolic scalar argument to the constant 2.
+        return ("sym", cls.__name__)
+    raise TypeError("unsafe Triton signature")
+
+
+def _mutation_key(kernel, kwargs, metadata):
+    jit = kernel
+    if hasattr(kernel, "configs"):
+        jit = kernel.fn
+        if kernel.configs:
+            kwargs = {**kwargs, **kernel.configs[0].kwargs}
+    src, fingerprint = getattr(jit, "src", None), getattr(jit, "hash", None)
+    if any(type(field) not in (str, bytes, int, type(None)) for field in (src, fingerprint)):
+        raise TypeError("unsafe Triton identity")
+    if not all(type(k) is str for k in kwargs):
+        raise TypeError("unsafe Triton argument name")
+    args = tuple((k, _triton_value(kwargs[k])) for k in sorted(kwargs))
+    code = digest(Semantic()(jit.fn.__code__))
+    return id(jit), src, fingerprint, code, args, _triton_value(metadata, metadata=True)
+
+
+def _guard_triton(stack, wrap, cache):
+    original = getattr(wrap, "identify_mutated_tensors", None)
+    if callable(original):
+
+        def identify(kernel, kwargs, tma_descriptor_metadata):
+            try:
+                key = _mutation_key(kernel, kwargs, tma_descriptor_metadata)
+            except Exception:
+                # Unknown symbolic values must go through PyTorch's analysis.
+                return original(kernel, kwargs, tma_descriptor_metadata)
+            if key not in cache:
+                result = original(kernel, kwargs, tma_descriptor_metadata)
+                if len(cache) >= 256:
+                    cache.pop(next(iter(cache)))
+                cache[key] = tuple(result)
+            return list(cache[key])
+
+        stack.patch(wrap, "identify_mutated_tensors", identify)
+
+    # PyTorch assigns len(table), which can overwrite a resident bank after
+    # out-of-order eviction. Fill holes under the same lock during compilation.
+    side = getattr(wrap, "kernel_side_table", None)
+    table = getattr(side, "constant_args", None)
+    if (
+        isinstance(table, dict)
+        and any(i not in table for i in range(len(table)))
+        and callable(getattr(side, "add_constant_args", None))
+        and hasattr(side, "lock")
+    ):
+        next_id = 0
+
+        def add_constant_args(args):
+            nonlocal next_id
+            with side.lock:
+                while next_id in table:
+                    next_id += 1
+                table[next_id] = args
+                return next_id
+
+        stack.patch(side, "add_constant_args", add_constant_args)
+
+
 def _prune_transient_compiler_caches():
     """Discard tracing metadata without importing optional backends or resetting Dynamo."""
     fake = sys.modules.get("torch._subclasses.fake_tensor")
     matcher = sys.modules.get("torch._inductor.pattern_matcher")
     utils = sys.modules.get("torch._dynamo.utils")
+    tls = getattr(sys.modules.get("torch._dynamo.eval_frame"), "DynamoTLS", None)
+    frames = getattr(tls, "traced_frame_infos", None)
+    if isinstance(frames, list):
+        frames.clear()
+    metrics = getattr(utils, "compilation_time_metrics", None)
+    if isinstance(metrics, dict):
+        metrics.clear()
     shapes = sys.modules.get("torch.fx.experimental.symbolic_shapes")
     shape_env = getattr(shapes, "ShapeEnv", None)
     if shape_env is not None:
@@ -516,6 +603,10 @@ class CompileResources:
         guards = getattr(getattr(dynamo, "guards", None), "_CLOSURE_VARS", None)
         if isinstance(guards, dict):
             self.before.append((guards, set(guards), False))
+        side = getattr(sys.modules.get(_TRITON_WRAP), "kernel_side_table", None)
+        constants = getattr(side, "constant_args", None)
+        if isinstance(constants, dict):
+            self.before.append((constants, set(constants), False))
         self.diagnostics = []
         for table in (
             getattr(dynamo.utils, "compilation_time_metrics", None),
@@ -675,6 +766,7 @@ class NativeCompilerCacheHook:
         self._disabled_aot = set()
         self._versions = []
         self._key_owners = Counter()
+        self._mutation_cache = {}
         self._resources = self._unbanked = None
         self.cache_context = {}
         self.build_cache = None
@@ -738,6 +830,12 @@ class NativeCompilerCacheHook:
         self._last_targets = targets
         self._undo = ExitStack()
         self._undo.callback(setattr, self, "epoch", self.epoch)
+        wrap = sys.modules.get(_TRITON_WRAP)
+        if wrap is None and hasattr(torch, "__path__"):
+            try:
+                from torch._higher_order_ops import triton_kernel_wrap as wrap
+            except ImportError:
+                pass
         resources = CompileResources(wrappers, torch._dynamo, self._key_owners)
         self._resources = resources
         self._policy_undo = self._undo.enter_context(HookStack())
@@ -762,7 +860,9 @@ class NativeCompilerCacheHook:
             )
             for module, attrs in self.saved:
                 self._undo.callback(_restore_attributes, module, attrs)
+            triton_hooks = self._policy_undo.enter_context(HookStack())
             with set_current_vllm_config(self.runner.vllm_config):
+                _guard_triton(triton_hooks, wrap, self._mutation_cache)
                 for module in targets:
                     module._allow_aot_compile = False
                 for wrapper in wrappers:
@@ -841,6 +941,7 @@ class NativeCompilerCacheHook:
                         raise CompiledOpBypassError("AOT_TIER2_STALE_RELOAD")
                     wrapper.aot_compiled_fn = self.authorized
                 delta = self.assert_no_aot_bypass(targets)
+            triton_hooks.close()
         except BaseException:
             try:
                 resources.finish(wrappers)
