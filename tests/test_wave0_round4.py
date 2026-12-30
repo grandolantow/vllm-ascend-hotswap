@@ -206,6 +206,14 @@ class DecodeSuffix(unittest.TestCase):
 
 
 class ShadowConstruction(unittest.TestCase):
+    def test_conflicting_path_precision_cannot_select_w8a8(self):
+        for precision in ("FP8", "W4A16", "BF16", "FP16"):
+            path = f"/models/W8A8/DeepSeek-{precision}"
+            self.assertFalse(compiler.is_w8a8(NS(), path))
+            self.assertFalse(compiler.is_w8a8(NS(model_config=NS(model=path))))
+        self.assertTrue(compiler.is_w8a8(NS(), "/models/W8A8/Qwen"))
+        self.assertTrue(compiler.is_w8a8(NS(quant_type="W8A8"), "/models/BF16"))
+
     def test_both_shadows_skip_nz_only_during_post_load_even_on_failure(self):
         original = Mock(return_value=True)
         utils = NS(_should_trans_nz=original)

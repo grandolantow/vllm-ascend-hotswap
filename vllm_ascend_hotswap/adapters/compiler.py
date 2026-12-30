@@ -257,10 +257,10 @@ def is_w8a8(config, model_ref=""):
         return True
     if any(other.search(v) or negated.search(v) for v in descriptions):
         return False
-    return any(
-        positive.search(v) and not negated.search(v)
-        for v in labels((model_ref, field(model, "model")))
-    )
+    paths = tuple(labels((model_ref, field(model, "model"))))
+    if any(other.search(v) or negated.search(v) for v in paths):
+        return False
+    return any(positive.search(v) for v in paths)
 
 
 def validate_w8a8_fusions(counts, baseline=None):

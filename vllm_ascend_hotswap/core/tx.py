@@ -76,6 +76,8 @@ class HotSwapTransactionController(TrialLifecycle):
 
         self.base_version = base_version
         self.ledger = TxLedger(db_path, base_version=base_version, max_events_rows=max_events_rows)
+        if self.pending:
+            self._fence_admission()
         self.compat = AdapterCompat(adapter)
 
     def close(self):
@@ -131,7 +133,11 @@ class HotSwapTransactionController(TrialLifecycle):
         return self.ledger.saved_identities()
 
     def _check_term(self):
-        return self.ledger.check_term()
+        try:
+            self.ledger.check_term()
+        except (FencedError, RecoveryRequired):
+            self._fence_admission()
+            raise
 
     def _reclaim_database(self):
         return self.ledger.reclaim()
@@ -665,9 +671,13 @@ class HotSwapTransactionController(TrialLifecycle):
         )
 
     async def _finish_and_resume(self, ctx, phase, detail, **trial):
-        self.ledger.finish(ctx.tx, phase, detail, keep_pending=True, **trial)
-        await self._call(ctx, self.adapter.resume)
-        self.ledger.clear_pending(ctx.tx, **trial)
+        try:
+            self.ledger.finish(ctx.tx, phase, detail, keep_pending=True, **trial)
+            await self._call(ctx, self.adapter.resume)
+            self.ledger.clear_pending(ctx.tx, **trial)
+        except BaseException:
+            self._fence_admission()
+            raise
         self._release_admission()
 
     async def _discard_shadow(self, ctx):
@@ -688,10 +698,13 @@ class HotSwapTransactionController(TrialLifecycle):
                 LedgerError,
             ),
         )
+        if uncertain:
+            self._fence_admission()
         if ctx.prepared and not ctx.materialized:
             try:
                 await self._cancel_prepare()
             except BaseException as failure:
+                self._fence_admission()
                 raise RecoveryRequired("shadow cleanup uncertain") from failure
         try:
             if not ctx.staging:
@@ -727,6 +740,7 @@ class HotSwapTransactionController(TrialLifecycle):
                 await self._finish_and_resume(ctx, "aborted", rst, **trial)
             self._reclaim_database()
         except BaseException as failure:
+            self._fence_admission()
             self.ledger.event(ctx.tx, "recovery_required", str(failure))
             raise RecoveryRequired(str(failure)) from failure
 

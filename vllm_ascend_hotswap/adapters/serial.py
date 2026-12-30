@@ -128,8 +128,7 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
 
     def rpc(self, envelope, op, *args, **kwargs):
         if op in ("pause", "resume", "trial_open", "trial_start", "trial_stop"):
-            with self.admission:
-                self.paused = True
+            self.fence_admission()
         if op == "active":
             kwargs["flush_after"] = True
         rows = self._collect(self.route, op, envelope, *args, **kwargs)
@@ -143,6 +142,10 @@ class VllmAscendHotSwapAdapter(SerialAdapter):
             self._acks(rows)
         self.last[op] = rows
         return rows
+
+    def fence_admission(self):
+        with self.admission:
+            self.paused = True
 
     def release_admission(self):
         with self.admission:

@@ -59,14 +59,13 @@ class TrialLifecycle:
 
     @property
     def recovery_required(self):
-        return bool(
-            self.pending
-            and (
-                not self.trial
-                or self.pending != (self.trial.tx,)
-                or int(self._meta("controller_term")) != self.term
-            )
-        )
+        pending = self.pending
+        if self.trial is None:
+            return bool(pending)
+        if pending != (self.trial.tx,) or self._meta("controller_term") != str(self.term):
+            self._fence_admission()
+            return True
+        return False
 
     def _record(self, tx):
         return self.ledger.record(tx)
@@ -120,7 +119,13 @@ class TrialLifecycle:
             raise RecoveryRequired("trial serving identity drift")
         return index_ranks(rows, self.ranks)
 
+    def _fence_admission(self):
+        fence = getattr(self.adapter, "fence_admission", None)
+        if fence is not None:
+            fence()
+
     def _release_admission(self):
+        self._check_term()
         release = getattr(self.adapter, "release_admission", None)
         if release is None:
             release = getattr(self.adapter, "release_trial_admission", None)
@@ -174,6 +179,7 @@ class TrialLifecycle:
         except Exception:
             # A failed decision retains pending. The adapter owns admission.
             if self.trial is t:
+                self._fence_admission()
                 self._forget()
 
     def _forget(self):
@@ -249,7 +255,9 @@ class TrialLifecycle:
                 await self._trial_failure(t, exc)
 
     async def _trial_failure(self, t, exc):
+        self._fence_admission()
         self._forget()
+        self._check_term()
         cleanup = self.compat.strip_trial
         if cleanup:
             try:

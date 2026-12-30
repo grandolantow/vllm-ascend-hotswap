@@ -11,7 +11,12 @@ from unittest.mock import AsyncMock, Mock, patch
 from tools.v2_950dt_verify import generalized_cases as cases
 from vllm_ascend_hotswap.adapters import compiler, numeric, shadow_worker
 from vllm_ascend_hotswap.adapters.serial import VllmAscendHotSwapAdapter
-from vllm_ascend_hotswap.core import HotSwapTransactionController, ConsistencyError, RecoveryRequired
+from vllm_ascend_hotswap.core import (
+    ConsistencyError,
+    HotSwapTransactionController,
+    RecoveryRequired,
+    SyncHotSwapController,
+)
 from vllm_ascend_hotswap.core.recovery import RestorationMode, verify_restoration
 from vllm_ascend_hotswap.core.types import FencedError, Verdict, to_wire
 
@@ -72,7 +77,7 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.f.tx.pending)
         self.assertNotIn("resume", self.f.link.ops)
 
-    def serial(self, drift=None, *, path=":memory:"):
+    def serial_adapter(self, drift=None):
         adapter = VllmAscendHotSwapAdapter(None, {0}, generate=lambda req: "ok")
         adapter.probe = self.f.link.probe
         adapter.workers = self.f.link.workers
@@ -84,9 +89,85 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
             return to_wire(rows)
 
         adapter._collect = collect
+        return adapter
+
+    def serial(self, drift=None, *, path=":memory:"):
+        adapter = self.serial_adapter(drift)
         tx = HotSwapTransactionController(adapter, path)
         self.addCleanup(tx.close)
         return tx, adapter
+
+    async def check_stale_trial(self, decision):
+        path = Path(self.enterContext(TemporaryDirectory())) / "trial.db"
+        tx, adapter = self.serial(path=path)
+        trial = (await tx.stage(self.f.intent))["tx_id"]
+        self.assertEqual(adapter.infer({}), "ok")
+        replacement, fresh = self.serial(path=path)
+        self.assertTrue(replacement.recovery_required)
+        with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+            fresh.infer({})
+        ops = self.f.link.ops.copy()
+        with self.assertRaises(FencedError):
+            if decision == "commit":
+                await tx.commit(trial, evidence_ref="gate")
+            else:
+                await tx.abort(trial)
+        self.assertEqual(self.f.link.ops, ops)
+        with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+            adapter.infer({})
+        self.assertTrue(tx.recovery_required)
+
+    async def test_stale_trial_commit_fences_before_pause(self):
+        await self.check_stale_trial("commit")
+
+    async def test_stale_trial_abort_fences_before_pause(self):
+        await self.check_stale_trial("abort")
+
+    async def test_inherited_http_trial_and_stale_local_status_fence_admission(self):
+        from vllm_ascend_hotswap.adapters.control import Admission, AsyncVllmAscendHotSwapAdapter
+
+        path = Path(self.enterContext(TemporaryDirectory())) / "trial.db"
+        tx, adapter = self.serial(path=path)
+        await tx.stage(self.f.intent)
+        gate = Admission()
+        http = AsyncVllmAscendHotSwapAdapter(NS(engine_core=Mock(), parallel_config=self.f.pc), gate)
+        replacement = HotSwapTransactionController(http, path)
+        self.addCleanup(replacement.close)
+        self.assertTrue(gate.failed)
+        self.assertTrue(tx.recovery_required)
+        with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+            adapter.infer({})
+
+    async def test_sync_inherits_lost_resume_fence_until_verified_restart(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "resume.db"
+        tx, adapter = self.serial(path=path)
+        resume = adapter.resume
+
+        async def lose_ack(env):
+            await resume(env)
+            raise ConnectionError("lost ACK")
+
+        with patch.object(adapter, "resume", lose_ack), self.assertRaisesRegex(RecoveryRequired, "lost ACK"):
+            await tx.apply(self.f.intent)
+        self.assertEqual(tx.db.execute("SELECT kind FROM pending").fetchone(), ("resume_pending",))
+        tx.close()
+
+        self.f.runner.cudagraph_manager = fixtures.Manager()
+        worker = self.f.worker(incarnation_epoch=1)
+        worker.identity = replace(worker.identity, pid=self.f.w.identity.pid + 1)
+        self.f.w = worker
+        self.f.link.workers = [worker]
+        self.f.link.ops.clear()
+        fresh = self.serial_adapter()
+        replacement = SyncHotSwapController(fresh, path)
+        self.addCleanup(replacement.close)
+        with self.assertRaisesRegex(RecoveryRequired, "admission fenced"):
+            fresh.infer({})
+        self.assertFalse(self.f.link.ops)
+        self.assertTrue(replacement.recovery_required)
+        replacement.confirm_restart(probes=({"id": "p"},))
+        self.assertFalse(replacement.pending)
+        self.assertEqual(fresh.infer({}), "ok")
 
     async def test_resume_keeps_durable_pending_until_ack(self):
         path = Path(self.enterContext(TemporaryDirectory())) / "tx.db"

@@ -118,6 +118,10 @@ class AsyncVllmAscendHotSwapAdapter:
         self.scheduler_tx = None
         self.prefix_cache = True  # require receipts until inspection proves otherwise
 
+    def fence_admission(self):
+        # The HTTP gate may wake waiters, but only verified restart clears failure.
+        self.gate.failed = True
+
     async def hotswap_control(self, op, *args, **kwargs):
         return await collective(self.core, "hybridrsi_control", op, *to_wire(args), **to_wire(kwargs))
 
