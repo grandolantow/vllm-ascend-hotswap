@@ -357,9 +357,11 @@ def _triton_value(value, *, metadata=False):
     if cls in (int, float, bool, str, bytes, type(None)):
         return (cls.__name__, value)
     if metadata:
-        if cls in (tuple, list):
-            return (cls.__name__, tuple(_triton_value(v, metadata=True) for v in value))
-        if cls is dict and all(type(k) is str for k in value):
+        fx = cls.__module__ == "torch.fx.immutable_collections"
+        if cls in (tuple, list) or (fx and isinstance(value, list)):
+            kind = "tuple" if cls is tuple else "list"
+            return (kind, tuple(_triton_value(v, metadata=True) for v in value))
+        if (cls is dict or (fx and isinstance(value, dict))) and all(type(k) is str for k in value):
             return ("dict", tuple((k, _triton_value(value[k], metadata=True)) for k in sorted(value)))
     elif cls.__name__ in ("FakeTensor", "Tensor", "Parameter", "TensorBox"):
         ndim = getattr(value, "ndim", None)

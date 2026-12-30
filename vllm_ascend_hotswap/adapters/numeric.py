@@ -12,9 +12,24 @@ def ranked(outputs):
     for output in outputs:
         positions = []
         for row in output.logprobs:
-            items = sorted(row.items(), key=lambda pair: pair[1].rank)
+            entries = list(row.items()) if hasattr(row, "items") else []
+            ranks = [getattr(v, "rank", None) for _, v in entries]
+            if (
+                len(entries) not in (20, 21)
+                or any(type(r) is not int for r in ranks)
+                or any(type(getattr(v, "logprob", None)) not in (float, int) for _, v in entries)
+            ):
+                raise ConsistencyError(f"missing or duplicate Top-20 ranks: {ranks}")
+            # vLLM inserts the sampled token first, even when outside topk.
+            items = sorted(entries[-20:], key=lambda pair: pair[1].rank)
             if [v.rank for _, v in items] != list(range(1, 21)):
-                raise ConsistencyError("missing or duplicate Top-20 ranks")
+                raise ConsistencyError(f"missing or duplicate Top-20 ranks: {ranks}")
+            if len(entries) == 21:
+                sampled = entries[0]
+                if sampled[1].rank == 1 and sampled[1].logprob == items[0][1].logprob:
+                    items = [sampled, *items[:19]]
+                elif sampled[1].rank <= 20:
+                    raise ConsistencyError(f"missing or duplicate Top-20 ranks: {ranks}")
             positions.append(tuple((token, v.logprob) for token, v in items))
         result.append(tuple(positions))
     return tuple(result)

@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import types
@@ -50,6 +51,12 @@ class _FakeWorker:
 
 class TestControlPlane0NPU(unittest.TestCase):
     def test_end_to_end_control_plane_and_hotswap(self) -> None:
+        # Suite collection may already have imported cli without FastAPI. Exercise
+        # the standalone launcher's real import order and isolate its global hooks.
+        if __name__ != "__main__":
+            subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve())], check=True)
+            return
+
         import shutil
         tmp_cmd_dir = tempfile.mkdtemp(prefix="vllm_ascend_hotswap_ut_")
         self.addCleanup(shutil.rmtree, tmp_cmd_dir, True)

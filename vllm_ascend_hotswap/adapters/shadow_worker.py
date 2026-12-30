@@ -38,6 +38,18 @@ def bind_candidate(spec, model, stack, *, draft=None):
     return code
 
 
+def _enable_shadow_triton(stack, device):
+    """Let Dynamo recognize Triton kernels without probing a device driver."""
+    if device:
+        return
+    from torch.utils import _triton
+
+    if _triton.has_triton_package():
+        for owner in (_triton, sys.modules.get("torch._dynamo.utils")):
+            if hasattr(owner, "has_triton"):
+                stack.patch(owner, "has_triton", lambda: True)
+
+
 def compile_unit(spec, device):
     import torch
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -53,7 +65,7 @@ def compile_unit(spec, device):
     def forbidden(*args, **kw):
         raise RuntimeError("shadow compiler may not open weights, KV or distributed groups")
 
-    with FakeTensorMode() as fake, HookStack() as stack:
+    with HookStack() as stack:
         for obj, key in (
             (torch, "load"),
             (torch.distributed, "init_process_group"),
@@ -61,29 +73,33 @@ def compile_unit(spec, device):
         ):
             stack.patch(obj, key, forbidden)
         factory_module = import_module(module)
-        if hasattr(factory_module,"install_parallel"):
-            factory_module.install_parallel(spec,stack)
+        if hasattr(factory_module, "install_parallel"):
+            factory_module.install_parallel(spec, stack)
         factory = getattr(factory_module, name)
         fx.attach(stack)
-        fn, args, kwargs, backend = factory(spec, fake)
-        from torch.utils._pytree import tree_leaves
+        with FakeTensorMode() as fake:
+            fn, args, kwargs, backend = factory(spec, fake)
+            from torch.utils._pytree import tree_leaves
 
-        model = getattr(fn, "__self__", None)
-        if not isinstance(model, torch.nn.Module):
-            raise ConsistencyError("shadow factory must return the bound model forward")
-        binding = bind_candidate(spec, model, stack)
-        if any(
-            getattr(t, "fake_mode", None) is not fake for t in (*model.parameters(), *model.buffers())
-        ):
-            raise ValueError("real model tensor in shadow")
-        if fn.__name__ == "forward":
-            fn = model.forward
+            model = getattr(fn, "__self__", None)
+            if not isinstance(model, torch.nn.Module):
+                raise ConsistencyError("shadow factory must return the bound model forward")
+            binding = bind_candidate(spec, model, stack)
+            if any(
+                getattr(t, "fake_mode", None) is not fake for t in (*model.parameters(), *model.buffers())
+            ):
+                raise ValueError("real model tensor in shadow")
+            if fn.__name__ == "forward":
+                fn = model.forward
 
-        if any(
-            isinstance(x, torch.Tensor) and getattr(x, "fake_mode", None) is not fake
-            for x in tree_leaves((args, kwargs))
-        ):
-            raise ValueError("non-fake tensor")
+            if any(
+                isinstance(x, torch.Tensor) and getattr(x, "fake_mode", None) is not fake
+                for x in tree_leaves((args, kwargs))
+            ):
+                raise ValueError("non-fake tensor")
+
+        # Dynamo installs its own backend fake mode during AOT tracing.
+        _enable_shadow_triton(stack, device)
         from vllm.config import set_current_vllm_config
 
         with (

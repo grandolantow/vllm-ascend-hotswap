@@ -141,7 +141,7 @@ def docker(name, cards, work, env, command, *, stage_b=False, image=IMAGE, model
         VLLM_USE_V2_MODEL_RUNNER=1,
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
         MALLOC_ARENA_MAX=4,
-        ACLNN_CACHE_LIMIT=env.pop("ACLNN_CACHE_LIMIT", "1024"),
+        ACLNN_CACHE_LIMIT=env.pop("ACLNN_CACHE_LIMIT", "512"),
         MALLOC_TRIM_THRESHOLD_=131072,
         MALLOC_MMAP_THRESHOLD_=131072,
         VLLM_CACHE_ROOT="/cache/vllm",
