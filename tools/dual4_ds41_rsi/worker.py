@@ -69,7 +69,7 @@ class RingWorker(HybridRsiVllmExtension):
             a,b=equivalent(0,True),equivalent(1,True)
             bad=replace(a,new_source=a.new_source.replace(" / 2.0)", " / 4.0)"))
             noop=replace(a,new_source=a.original_source.replace("self.variance_epsilon","(self.variance_epsilon if True else 1.0)"))
-            atomic(Path("candidates.json"),to_wire((a,b,bad,noop)))
+            atomic(Path("candidates.json"),to_wire((a,b,bad,noop,equivalent(2,True))))
         if op == "install":
             self.vahs_boot = hsb_memory()
             self.vahs_can_rebaseline = True

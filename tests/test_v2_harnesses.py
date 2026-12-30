@@ -557,7 +557,7 @@ class Metrics(unittest.TestCase):
                 metrics.engine_pid(rows, ack, 30)
 
     def test_replay_kernels(self):
-        base = dict(tpot_ms=[2] * 5, kernels=700, tokens=[1] * 256)
+        base = dict(aa_noise=0,tpot_ms=[2] * 5, kernels=700, tokens=[1] * 256)
         delta = dict(base, kernels=701)
         self.assertEqual(metrics.compare(base, delta, True)["dk"], 1)
         with self.assertRaises(RuntimeError):
@@ -583,7 +583,7 @@ class Metrics(unittest.TestCase):
                 devices=[
                     dict(pid=j, device=j, allocated_mb=4, reserved_mb=6, device_mb=7) for j in range(2)
                 ],
-                tpot_ms=1,
+                tpot_ms=1,aa_noise=0,
             )
             for _ in range(15)
         ]
@@ -605,7 +605,8 @@ class Metrics(unittest.TestCase):
             row["tpot_ms"] = 1.02
         with self.assertRaises(RuntimeError):
             metrics.convergence(rows)
-        rows[6]["tpot_ms"] = rows[8]["tpot_ms"] = 1.025
+        for row in rows:
+            row["aa_noise"]=.025
         self.assertGreater(metrics.convergence(rows)["aa_noise"], 0.02)
         for i, row in enumerate(rows):
             row["processes"]["worker1"]["VmRSS"] += 513 * i
@@ -689,23 +690,25 @@ class LiveFixes(Temporary):
         self.assertIs(probes.compiler_hook(raw), raw._hybridrsi.hook)
 
     def test_lazy_hbm_boundary(self):
-        for delta in (16, 17):
+        for delta in (0, 1):
             s = NS(
+                topology=dict(mode=0),
+                reference=lambda name:dict(process=name,topology={},tpot_ms=[1]*5,hbm_mb=100),
                 steady=lambda: dict(hbm_mb=100 + delta), switch=AsyncMock(side_effect=StopIterationProbe)
             )
             with (
                 patch.object(live, "read", return_value={"N0": {"hbm_mb": 100}}),
                 patch.object(metrics, "compare", return_value={}),
             ):
-                with self.assertRaises(StopIterationProbe if delta == 16 else RuntimeError):
+                with self.assertRaises(StopIterationProbe if delta == 0 else RuntimeError):
                     asyncio.run(live.Session.lazy(s))
 
     def test_x1a_before_switch(self):
         s = NS(
-            arm="norm",
+            arm="norm",noise=0,reference=lambda name:dict(canaries=[]),
             rpc=Mock(),
-            qt=Mock(),
-            steady=Mock(),
+            cold_qt=Mock(),
+            steady=Mock(return_value={}),
             negative=AsyncMock(),
             switch=AsyncMock(side_effect=StopIterationProbe),
         )
@@ -977,7 +980,7 @@ class StopIterationProbe(Exception):
 
 class WaveA1(Temporary):
     def test_tpot_bounds(self):
-        base = dict(tpot_ms=[1.00026, 1, 1.00026, 1, 1], kernels=20, tokens=[1] * 256)
+        base = dict(aa_noise=.00026,tpot_ms=[1.00026, 1, 1.00026, 1, 1], kernels=20, tokens=[1] * 256)
         for ratio in (0.99, 1.0, 1.01):
             metrics.compare(base, dict(base, tpot_ms=[ratio] * 5))
         for ratio in (0.9499, 0.95, 0.9893, 1.0101):

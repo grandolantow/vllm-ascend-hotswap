@@ -244,6 +244,7 @@ class Native(unittest.TestCase):
         ]
         rank = dict(bucket_markers={"1": 3}, graph_map={"1": "hot"}, base_graph_map={"1": "boot"})
         session = NS(
+            reference=lambda name:live.read(name),
             profile=lambda: {"kernels": 1},
             negative=AsyncMock(return_value={}),
             base=[{"request": {}, "expected": [1]}],

@@ -325,13 +325,13 @@ class Rollback(unittest.IsolatedAsyncioTestCase):
 
 class Campaign(unittest.TestCase):
     def test_rejection(self):
-        for reason in ("Top-20 support or order mismatch", "support", "order", "mismatch", "drift", "KL"):
+        for reason in ("Top-20 support or order mismatch", "numerical parity failed", "logit drift", "KL exceeded"):
             self.assertTrue(redrsi_cases.expected_rejection(2, dict(reasons=[reason])))
         self.assertFalse(redrsi_cases.expected_rejection(2, dict(error="stale epoch")))
         self.assertFalse(redrsi_cases.expected_rejection(2, dict(state="VERIFIED_TRIAL", error="drift")))
         self.assertFalse(redrsi_cases.expected_rejection(3, dict(error="Top-20 mismatch")))
 
-    def test_reuse_all_nine_slots(self):
+    def test_reject_unsigned_slots(self):
         with tempfile.TemporaryDirectory() as tmp:
             src, dst = Path(tmp) / "prior", Path(tmp) / "new"
             arms = [row[0] for row in campaign.SLOTS]
@@ -342,9 +342,9 @@ class Campaign(unittest.TestCase):
                 (p / "stale.sqlite").touch()
                 (p / "stale.sqlite-wal").touch()
             (src / "runtime" / "restart.json").write_text('{"ok":true}')
-            self.assertEqual(campaign.reuse_slots(src, dst, arms), set(arms))
-            self.assertFalse(list(dst.rglob("*.sqlite*")))
-            self.assertEqual(len(list(dst.rglob("*.json"))), 10)
+            with self.assertRaises((OSError,RuntimeError)):
+                campaign.reuse_slots(src,dst,arms)
+            self.assertFalse(dst.exists())
 
     def test_failed_results_not_copied(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -357,5 +357,5 @@ class Campaign(unittest.TestCase):
             for bad in (None, '{"ok":false}', "bad", "null", '{"ok":1}', json.dumps({"ok": "true"})):
                 if bad:
                     (p / "restart.json").write_text(bad)
-                self.assertFalse(campaign.reuse_slots(src, dst, ["runtime"]))
+                self.assertFalse(campaign.slot_passed(p,"runtime"))
                 self.assertFalse(dst.exists())

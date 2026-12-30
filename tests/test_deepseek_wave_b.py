@@ -230,8 +230,9 @@ class Rings(unittest.TestCase):
             ring.hybridrsi_control("install")
         path, candidates = write.call_args_list[0].args
         self.assertEqual(path, Path("candidates.json"))
-        self.assertEqual(len(candidates), 4)
-        for candidate in candidates[:2]:
+        self.assertEqual(len(candidates), 5)
+        self.assertEqual(len({candidates[i]["new_source"] for i in (0,1,4)}),3)
+        for candidate in [*candidates[:2], candidates[4]]:
             self.assertEqual(candidate["module_name"], module.__name__)
             self.assertIn("npu_rms_norm(((x * ", candidate["new_source"])
             self.assertIn("npu_add_rms_norm(x, residual)", candidate["new_source"])

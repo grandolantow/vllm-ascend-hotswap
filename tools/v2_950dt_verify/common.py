@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 SUITE = "/suite/vllm-ascend-hotswap"
@@ -56,19 +57,29 @@ def atomic(path, data):
     return hashlib.sha256(payload).hexdigest()[:12]
 
 
-def _check_output_retry(cmd, timeout, retries=3):
+def _check_output_retry(cmd, timeout, retries=3, *, budget=None):
+    deadline = time.monotonic() + budget if budget is not None else None
     for attempt in range(retries):
         try:
-            return subprocess.check_output(cmd, text=True, timeout=timeout)
+            remaining = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(cmd, budget)
+            return subprocess.check_output(cmd, text=True, timeout=remaining)
         except subprocess.TimeoutExpired:
             if attempt + 1 >= retries:
                 raise
 
 
-def lease(*, minimum=90):
+def lease(*, minimum=90, budget=15):
+    if os.getenv("VAHS_WORK_DEADLINE"):
+        import math
+        remaining=float(os.environ["VAHS_WORK_DEADLINE"])-time.monotonic()
+        require(remaining>0,"campaign work cutoff")
+        budget=min(budget,remaining)
+        minimum=max(minimum,math.ceil(remaining)+601)
     name = os.environ.get("RSI_JOB", "")
     require(re.fullmatch(r"[\w.-]+", name), "set RSI_JOB to your active exclusive npu-lock lease name")
-    status = _check_output_retry(["npu-lock", "status"], timeout=150, retries=3)
+    status = _check_output_retry(["npu-lock", "status"], timeout=5, retries=3, budget=min(15, budget))
     active = [s for s in status.splitlines() if s.startswith("Active Lease")]
     require(
         len(active) == 1 and re.search(r"\s" + re.escape(name) + r" \(id=s00886374,", active[0]),

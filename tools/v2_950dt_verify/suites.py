@@ -61,12 +61,47 @@ async def bank(s,norm=False):
     )
 
 
+def cache_negatives(s):
+    results={}
+    for case in ("stale_callable","boot_directory","load_attempt","replacement"):
+        results[case]=s.rpc("cache_negatives",case)
+        require(to_wire(s.canaries())==s.base and metrics.difference(s.logits("restored_"+case),s.original)==0,
+                "contaminated Base")
+        atomic("HW-13/contamination.json",results)
+    return results
+
+
+async def fused_case(s):
+    module=probes.fused_norm()
+    qt=s.cold_qt()
+    active=await s.switch(intent(modules=(module,)))
+    for r in active["receipt"]["witness"]["ranks"]:
+        metrics.w8_fusions(r["compiler_witness"]["fx_fusion_pass_matches"])
+        require(r["symbol_bucket_markers"] and all(cells and all(v>0 for v in cells.values())
+                for cells in r["symbol_bucket_markers"].values()),"fused branch not executed")
+    profile=s.profile()
+    metrics.fusion_trace(profile)
+    parity=metrics.qt01(qt,s.qt())
+    restored=await s.switch()
+    try:
+        trial=await s.tx.stage(intent(modules=(probes.fused_norm(True),)),probes=s.base,restore_probes=s.base)
+    except ConsistencyError as exc:
+        require("edge changed" in str(exc) and s.tx.head=="Base" and not s.tx.pending,str(exc))
+        broken=dict(error=str(exc))
+    else:
+        if isinstance(trial,dict) and trial.get("state")=="VERIFIED_TRIAL":
+            await s.tx.abort(trial["tx_id"])
+        raise RuntimeError("broken fusion did not fail W8A8 preflight")
+    return dict(module=to_wire(module),apply=active,profile=profile,QT01=parity,rollback=restored,negative=broken)
+
+
 async def w1_q32_suite(s):
-    cold=read("cold_norm")["canaries"]
+    cold=s.reference("cold_norm")["canaries"]
     change=intent(modules=(probes.source(True)[2],))
     boot=s.rpc("cache","norm")
     first=await s.compiled()
     atomic("HW-09/norm.json",first)
+    atomic("HW-09/fused.json",await fused_case(s))
     for i in range(4):
         row=await pair(s,replace(change,recapture_clean_graph=True),cold)
         require(row["apply"]["receipt"]["witness"]["clean_graph_verified"],"Plan B")
@@ -79,8 +114,7 @@ async def w1_q32_suite(s):
     for m,reason in ((noop,"invalid recompile"),(module,"parity")):
         negatives.append(await s.negative(intent(modules=(m,),recapture_clean_graph=True),reason))
     atomic("HW-08/negatives.json",negatives)
-    contamination=s.rpc("cache_negatives")
-    atomic("HW-13/contamination.json",contamination)
+    cache_negatives(s)
     cache=[]
     for i in range(5):
         active=await s.switch(change,cold)
@@ -121,6 +155,17 @@ def _vahs_copy(X, Y, n, BLOCK: tl.constexpr):
 
 async def w1_tp2_suite(s):
     require(s.sizes==[1,2,4],"TP2 descriptor set")
+    boot=s.rpc("cache","silu")
+    cache_negatives(s)
+    cache=[]
+    for _ in range(5):
+        result=await pair(s,intent(modules=(equivalent(),)))
+        ranks=result["apply"]["receipt"]["witness"]["ranks"]
+        require(all(r["compiler_witness"]["boot_aot_loaded_delta"]==0 for r in ranks),"TP2 boot reload")
+        cache.append(s.rpc("cache","silu"))
+        require(all(r["allow"]==b["allow"] and r["key"]==b["key"] for r,b in zip(cache[-1],boot,strict=True)),
+                "TP2 AOT policy drift")
+        atomic("HW-13/cache.json",cache)
     targets = s.rpc("norm_target")
     require(len(targets) == 2 and targets[0] == targets[1], "TP2 norm target disagreement")
     atomic("HW-06/norm-targets.json", targets)
@@ -150,14 +195,18 @@ async def w1_tp2_suite(s):
         require(s.rpc("runtime")==[update]*2,"rank readback mismatch")
         atomic(f"HW-07/compound-{i}.json",dict(apply=a,rollback=await s.switch()))
     refs={r["name"]:NativeArtifactRef(**r) for r in read("native/manifest")}
-    cold=read("cold_native")["canaries"]
+    native_ref=s.reference("cold_native_tp2")
+    cold=native_ref["canaries"]
     for label in ("v1_exact","v2_causal_scale","v3_retiled_exact"):
         expected=cold if label=="v2_causal_scale" else s.base
-        # A TP1 cold reference supplies the numerical oracle; exercise all three TP2 sizes.
         if label=="v2_causal_scale":
             require({p["request"]["batch"] for p in expected}>={1,2,4},"cold native missing TP2 batch sizes")
         a=await s.switch(intent(native_artifacts=(refs[label],)),expected)
-        atomic(f"HW-10/{label}.json",dict(apply=a,block0=s.rpc("block0"),rollback=await s.switch(restore=expected)))
+        oracle=native_ref["logits"] if label=="v2_causal_scale" else s.original
+        diff=metrics.difference(s.logits(label),oracle)
+        require(diff==0,"TP2 native cold logit drift")
+        atomic(f"HW-10/{label}.json",dict(apply=a,block0=s.rpc("block0"),diff_vs_reference=diff,
+               artifact_path=refs[label].path,artifact_sha256=refs[label].sha256,rollback=await s.switch(restore=expected)))
     chain=[]
     for key in ("v1_exact","v2_causal_scale",None,None):
         change=replace(intent(native_artifacts=(refs[key],)),base_version=s.tx.head) if key else None
@@ -167,6 +216,7 @@ async def w1_tp2_suite(s):
         chain.append(to_wire(receipt))
     require(s.tx.head=="Base" and chain[0]["version"]==chain[2]["version"],"wrong parent")
     atomic("HW-10/chain.json",chain)
+    await shadow_matrix(s,False)
     return await bank(s)
 
 
@@ -206,44 +256,67 @@ async def m3_rss10(s):
     return dict(convergence=metrics.compiled_convergence(rows[:10]),control=rows[10:])
 
 
+def evaluation(s,work):
+    s.rpc("steps_begin")
+    try:
+        start=time.monotonic()
+        times=[s.tpot() for _ in range(work)]
+        end=time.monotonic()
+    finally:
+        events=s.rpc("steps_end")
+    require(len(events)==s.tp and all(len(r)==64*work for r in events),"missing evaluation replays")
+    return dict(start=start,end=end,tpot=times,step_ms=[max(row) for row in zip(*events,strict=True)])
+
+
 async def shadow(s,change,overlap=False,work=1):
     await s.tx.prepare_next(change)
     start=time.monotonic()
-    times=[]
-    eval_end=start
+    measured=evaluation(s,work) if overlap else {}
     while time.monotonic()-start<300:
         rows=await s.tx.prepare_status()
-        require(all(r["state"] in ("RUNNING","READY") for r in rows),str(rows))
+        require(len(rows)==s.tp and all(r["state"] in ("RUNNING","READY") for r in rows),str(rows))
         if all(r["state"]=="READY" for r in rows):
-            break
-        if overlap and len(times)<work:
-            times.append(s.tpot())
-            eval_end=time.monotonic()
-        else:
-            await asyncio.sleep(.5)
-    else:
-        raise TimeoutError("shadow build")
-    if overlap:
-        while len(times)<work:
-            times.append(s.tpot())
-            eval_end=time.monotonic()
-    fx=s.rpc("shadow_evidence")
-    return dict(jobs=rows,fx=fx,tpot=times,end=eval_end if overlap else time.monotonic(),start=start)
+            return dict(jobs=rows,fx=s.rpc("shadow_evidence"),**measured)
+        await asyncio.sleep(.5)
+    raise TimeoutError("shadow build")
+
+
+def verify_shadow(jobs,ranks,count):
+    expected={r["rank"]:r["compiler_witness"]["compiler_artifact_digest_after"] for r in ranks}
+    require(len(jobs)==len(ranks)==count and set(expected)=={r["rank"] for r in jobs}==set(range(count)),
+            "incomplete shadow ranks")
+    for job in jobs:
+        require(job["state"]=="READY" and job["shadow_backend"]=="cpu_fake" and job["bundles"]
+                and job["fx_digest"] and job["fx_digest"]==expected[job["rank"]],"shadow FX mismatch")
+    return expected
+
+
+async def shadow_matrix(s,norm):
+    seen=set()
+    for i in range(3):
+        module=equivalent(i,norm)
+        require(module.new_source not in seen,"duplicate candidate")
+        seen.add(module.new_source)
+        change=intent(modules=(module,))
+        reference=await pair(s,change)
+        try:
+            proof=await shadow(s,change)
+            ranks=reference["apply"]["receipt"]["witness"]["ranks"]
+            expected=verify_shadow(proof["jobs"],ranks,s.tp)
+            require(len(proof["fx"])==s.tp,"missing FX ranks")
+            for rank,bundles in enumerate(proof["fx"]):
+                require(len(bundles)==1 and bundles[0]["fx"]==expected[rank],"shadow IR mismatch")
+                if norm:
+                    metrics.w8_fusions(bundles[0]["matches"])
+            atomic(f"HW-14/shadow-{i}.json",dict(**proof,reference=reference,module=to_wire(module)))
+        finally:
+            await s.tx.cancel_prepare()
+    return proof
 
 
 async def w2_q32_suite(s):
     base=intent(modules=(equivalent(norm=True),))
-    reference=await pair(s,base)
-    digest=reference["apply"]["receipt"]["witness"]["ranks"][0]["compiler_witness"]["compiler_artifact_digest_after"]
-    for i in range(3):
-        proof=await shadow(s,base)
-        try:
-            for rank in proof["fx"]:
-                require(rank[0]["fx"]==digest,"shadow IR mismatch")
-                metrics.w8_fusions(rank[0]["matches"])
-            atomic(f"HW-14/shadow-{i}.json",proof)
-        finally:
-            await s.tx.cancel_prepare()
+    proof=await shadow_matrix(s,True)
     units=max(1,round((proof["jobs"][0]["finished"]-proof["jobs"][0]["started"])/(s.tpot()*64/1000)))
     pairs=[]
     for i in range(5):
@@ -256,11 +329,11 @@ async def w2_q32_suite(s):
                 run=await pair(s,change)
                 require(all(r["compiler_witness"]["verified_shadow_aot_loaded_delta"]>0 and
                             r["compiler_witness"]["backend_compilations_delta"]==0 for r in run["apply"]["receipt"]["witness"]["ranks"]),"shadow fallback")
-                times=proof["tpot"]
+                measured=proof
             else:
-                times=[s.tpot() for _ in range(units)]
+                measured=evaluation(s,units)
                 run=await pair(s,change)
-            runs["async" if background else "serial"]=dict(run=run,times=times,wall=time.monotonic()-begin-run["rollback"]["elapsed_ms"]/1000)
+            runs["async" if background else "serial"]=dict(run=run,times=measured["tpot"],step_ms=measured["step_ms"],wall=time.monotonic()-begin-run["rollback"]["elapsed_ms"]/1000)
         pairs.append(metrics.overlap_pair(proof,runs))
         atomic(f"HW-15/pair-{i}.json",dict(proof=proof,runs=runs,metrics=pairs[-1]))
     atomic("HW-16/metrics.json",pairs)

@@ -298,6 +298,28 @@ def start(root, plans):
         token = secrets.token_urlsafe(32)
         (root / (p["ring"] + ".token")).write_text(token)
         env = dict(os.environ, VAHS_CONTROL_TOKEN=token, OPEN_RSI_CONTROL_TOKEN=token)
+        if os.getenv("VAHS_CAMPAIGN"):
+            from tools.dual4_ds41_rsi.run_ds_hw import dp4_probes
+            from tools.v2_950dt_verify.common import retire
+            cold=work.with_name(work.name+"-cold")
+            (cold/"cache").mkdir(parents=True)
+            cmd=[arg.replace(str(work)+"/",str(cold)+"/").replace(str(work)+":",str(cold)+":")
+                 for arg in p["docker"]]
+            cmd[cmd.index("--name")+1]+="-cold"
+            cmd[cmd.index("vahs.owner="+p["name"])]+="-cold"
+            cid=subprocess.check_output(cmd,text=True,env=env).strip()
+            try:
+                oracle=client(root,p)
+                oracle.ready(600,lambda:subprocess.check_output(
+                    ["docker","inspect","-f","{{.State.Running}}",cid],text=True).strip()=="true")
+                initial=oracle.control("tx_inspect")
+                descriptors,sizes,base=dp4_probes(oracle,initial)
+                atomic(work/"cold_reference.json",dict(model=p["model"],flags=p["flags"],image=p["image"],
+                       descriptors=descriptors,sizes=sizes,base=base,
+                       workers=[r["incarnation"]["worker_uuid"] for r in initial]))
+            finally:
+                retire(cid,cold/"worker_tail.log")
+            lease()
         cid = subprocess.check_output(p["docker"], text=True, env=env).strip()
         (root / (p["ring"] + ".cid")).write_text(cid)
         c = client(root, p)

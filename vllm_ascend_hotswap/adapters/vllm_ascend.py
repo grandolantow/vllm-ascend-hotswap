@@ -459,16 +459,26 @@ def _capture_model(
     return times
 
 
-def first_input_norm(group):
+def edited_fused_norm(patches):
+    import ast
+    def calls(src):
+        return [ast.dump(node) for node in ast.walk(ast.parse(src))
+                if isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute)
+                and node.func.attr=="npu_add_rms_norm"]
+    return any(calls(m.original_source)!=calls(m.new_source) for m in patches)
+
+
+def first_input_norm(group, layer=0):
     """Select the same text decoder site for live capture, shadow and diagnostics."""
     matches = [
         (path, module)
         for path, module in group
-        if ("." + path).endswith(".layers.0.input_layernorm")
-        and not {"vision", "vision_model", "visual", "vision_tower", "vision_encoder"}.intersection(path.split("."))
+        if ("." + path).endswith(f".layers.{layer}.input_layernorm")
+        and not any(part.startswith(("vision","visual","mtp","draft","speculat","multi_token"))
+                    or part.endswith(("_mtp","_vision")) for part in path.lower().split("."))
     ]
     if len(matches) != 1:
-        raise ConsistencyError("no unique text decoder layer-0 input norm")
+        raise ConsistencyError(f"no unique text decoder layer-{layer} input norm")
     return matches[0]
 
 
@@ -1148,9 +1158,24 @@ class VllmWorker(Worker):
             "AscendRMSNorm", "AscendGemmaRMSNorm"
         )
 
+        if input_norm:
+            import inspect
+            sig=inspect.signature(fn)
+            params=list(sig.parameters)
+            residual_arg=sig.parameters.get("residual")
+            if not params or params[0]!="self" or any(p.kind in (p.VAR_KEYWORD,p.VAR_POSITIONAL)
+                                                     for p in sig.parameters.values()):
+                raise ConsistencyError("ambiguous norm signature")
+            fused=edited_fused_norm(getattr(getattr(self,"intent",None),"modules",()))
+            if fused and residual_arg is None:
+                raise ConsistencyError("missing fused norm residual")
+            position=params.index("residual") if residual_arg else -1
+            default=residual_arg.default if residual_arg else None
+            compiling=getattr(getattr(sys.modules.get("torch"),"compiler",None),"is_compiling",lambda:False)
+
         def representative(group):
             if input_norm:
-                return first_input_norm(group)[1]
+                return first_input_norm(group,int(fused))[1]
             return next(
                 (m for p, m in group if p == "model.norm" or p.endswith(".model.norm")),
                 group[0][1],
@@ -1175,16 +1200,25 @@ class VllmWorker(Worker):
                     self.stats.capture_call_counts[symbol if index == slot else "draft:" + symbol] += 1
 
         def marked(*args, **kwargs):
-            # The decoder's first input norm takes the unfused branch. Keep the
-            # void marker out of norm->quant/rotary edges and off the graph tail.
             if input_norm:
-                residual = args[2] if len(args) > 2 else kwargs.get("residual")
-                if residual is None:
-                    if args[0] is selected:
+                # Dynamo needs the marker before the norm. Eager failures must
+                # never accrue execution credit, including binding failures.
+                tracing=compiling()
+                if tracing:
+                    instance=args[0] if args else kwargs["self"]
+                    residual=args[position] if 0<=position<len(args) else kwargs.get("residual",default)
+                else:
+                    bound=sig.bind(*args,**kwargs)
+                    bound.apply_defaults()
+                    instance=bound.arguments["self"]
+                    residual=bound.arguments.get("residual")
+                    out=fn(*args,**kwargs)
+                if (residual is not None)==fused:
+                    if instance is selected:
                         mark()
-                    elif draft is not None and args[0] is draft:
-                        mark(16 + slot)
-                return fn(*args, **kwargs)
+                    elif draft is not None and instance is draft:
+                        mark(16+slot)
+                return fn(*args,**kwargs) if tracing else out
             out = fn(*args, **kwargs)
             if selected is None or args[0] is selected:
                 mark()

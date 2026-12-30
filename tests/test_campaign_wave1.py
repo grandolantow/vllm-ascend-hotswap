@@ -152,7 +152,7 @@ class Audit(unittest.TestCase):
         plan=json.loads(raw)
         self.assertTrue(plan["dry_run"])
         self.assertEqual(plan["cutoffs_s"],dict(wave_a=1500,work=2850,teardown=3000))
-        self.assertEqual(len(plan["wave_a"]),9)
+        self.assertEqual(len(plan["wave_a"]),14)
         self.assertEqual([x["ports"]["http"] for x in plan["wave_b"]],[31971,31981])
         for lane in plan["wave_a"].values():
             self.assertIn("vahs.campaign="+plan["campaign"],lane["docker"])
@@ -200,7 +200,7 @@ class Audit(unittest.TestCase):
                         states=dict.fromkeys(("unattached","committed","rolled_back"),base)
                         states[phase]=dict(base,tpot_ms=100*ratio,kernels=100+dk)
                         result=check_zero_tax(base,dict(base,tpot_ms=100*(1+noise)),states,plan=plan)
-                        live=dict(tpot_ms=[100*(1+noise),100,100,100,100*(1+noise),100],tokens=base["token_ids"],kernels=100)
+                        live=dict(aa_noise=abs(1+noise-1),tpot_ms=[100]*5,tokens=base["token_ids"],kernels=100)
                         sample=dict(live,tpot_ms=[100*ratio],kernels=100+dk)
                         marked=phase=="committed" and plan=="plan_a"
                         self.assertEqual(passes(compare,live,sample,marked),result["accepted"],(phase,plan,dk,noise,ratio))

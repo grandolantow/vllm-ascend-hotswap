@@ -83,13 +83,25 @@ def source(norm):
     )
 
 
+def fused_norm(broken=False):
+    from dataclasses import replace
+    module=source(True)[2]
+    name="torch_npu.npu_add_rms_norm"
+    pattern=r"("+re.escape(name)+r"\(\s*)x(\s*,\s*residual\s*,)"
+    changed,count=re.subn(pattern,r"\g<1>((x * 2.0) / 2.0)\g<2>",module.original_source)
+    require(count==1,"unexpected fused AscendRMSNorm branch")
+    if broken:
+        changed=changed.replace(name,"torch_npu.npu_rms_norm")
+    return replace(module,new_source=changed)
+
+
 class Cold(HybridRsiVllmExtension):
     def vahs_measure(self, op, value=None):
         return probe(self, op, value)
 
     def init_worker_extension(self):
         # Independent process, before model construction, compilation and graph capture.
-        if os.environ["VAHS_ARM"] == "cold_native":
+        if os.environ["VAHS_ARM"] in ("cold_native","cold_native_tp2"):
             from vllm_ascend.ops.activation import AscendSiluAndMul
             from vllm_ascend_hotswap.adapters.native import NativeArtifactVerifier
             from vllm_ascend_hotswap import NativeArtifactRef
@@ -196,6 +208,74 @@ def compiler_hook(worker):
     return hook
 
 
+def boot_artifact(runner):
+    from vllm_ascend_hotswap.adapters.compiler_bank import wrappers
+    for wrapper in wrappers(runner):
+        name=getattr(wrapper,"_aot_compilation_path",None)
+        if name:
+            path=Path(name)
+            if path.is_file() and path.stat().st_size:
+                return path,wrapper.forward.__globals__
+    raise RuntimeError("missing populated boot AOT")
+
+
+def contamination(worker,case):
+    from copy import copy
+    from types import SimpleNamespace
+    from vllm_ascend_hotswap.adapters.hooks import HookStack
+    from vllm_ascend_hotswap.adapters.artifact_store import ArtifactStore
+    from .common import file_sha
+    import torch
+    path,namespace=boot_artifact(worker.model_runner)
+    sha=file_sha(path)
+    load=torch.compiler.load_compiled_function
+    with path.open("rb") as f:
+        stale=load(f,f_globals=namespace)
+    require(callable(stale),"unloadable boot artifact")
+    # Isolate the negative transaction. Neither the live wrapper nor its
+    # counters are overwritten. The loader guard observes real load attempts.
+    hook=copy(compiler_hook(worker))
+    with HookStack() as stack:
+        hook.guard_loaders(stack)
+        hook.aot_loaded_before=hook._loaded()
+        store=ArtifactStore()
+        stack.callback(store.close)
+        identity=dict(source_sha256=sha)
+        key=store.publish(identity,"boot-contamination",path.read_bytes(),
+                          dict(regions={"boot":sha},nodes=[sha],matches={}))
+        unit=store.root/key/"unit.aot"
+        store.open(key,identity)
+        try:
+            if case=="stale_callable":
+                hook.assert_no_aot_bypass([SimpleNamespace(aot_compiled_fn=stale)])
+            elif case=="boot_directory":
+                with path.open("rb") as f:
+                    torch.compiler.load_compiled_function(f,f_globals=namespace)
+            elif case=="load_attempt":
+                with unit.open("rb") as f:
+                    try:
+                        torch.compiler.load_compiled_function(f,f_globals=namespace)
+                    except CompiledOpBypassError:
+                        pass
+                require(hook._loader_guard[0]==1,"missing guarded loader attempt")
+                hook.assert_no_aot_bypass([])
+            elif case=="replacement":
+                replacement=unit.with_suffix(".corrupt")
+                replacement.write_bytes(unit.read_bytes()+b"corruption")
+                replacement.chmod(0o444)
+                replacement.replace(unit)
+                require(file_sha(unit)!=sha,"contamination absent")
+                store.open(key,identity)
+        except CompiledOpBypassError as exc:
+            require(file_sha(path)==sha and "AOT_TIER2_STALE_RELOAD" in str(exc),"boot drift")
+            return dict(case=case,error=str(exc),boot_sha256=sha,staged_sha256=file_sha(unit))
+    raise RuntimeError("stale AOT accepted")
+
+
+def graph_ids(manager):
+    return sorted((str(k),id(v)) for k,v in manager.graphs.items())
+
+
 def probe(worker, op, value=None):
     if op == "profile_detach":
         return profile_detach(worker)
@@ -204,8 +284,33 @@ def probe(worker, op, value=None):
     runner = worker.model_runner
     model = runner.get_model()
     rank = worker.rank
+    if op=="steps_begin":
+        from vllm_ascend_hotswap.adapters.hooks import HookStack
+        require(not hasattr(worker,"vahs_steps"),"nested evaluation")
+        manager=runner.cudagraph_manager
+        run=manager.run_fullgraph
+        stack=HookStack()
+        events=[]
+        def timed(*args,**kwargs):
+            start,end=torch.npu.Event(enable_timing=True),torch.npu.Event(enable_timing=True)
+            start.record()
+            result=run(*args,**kwargs)
+            end.record()
+            events.append((start,end))
+            return result
+        stack.patch(manager,"run_fullgraph",timed)
+        worker.vahs_steps=stack,events
+        return rank
+    if op=="steps_end":
+        stack,events=worker.vahs_steps
+        del worker.vahs_steps
+        stack.close()
+        torch.npu.synchronize()
+        return [float(a.elapsed_time(b)) for a,b in events]
     if op == "before":
         worker.vahs_stock = identities(worker)
+        worker.vahs_memory=(torch.npu.memory_allocated(),torch.npu.memory_reserved())
+        worker.vahs_graphs=graph_ids(runner.cudagraph_manager)
         worker.vahs_manager = id(runner.cudagraph_manager)
         return rank
     if op == "clean":
@@ -215,14 +320,20 @@ def probe(worker, op, value=None):
         skip = ("silu", "methods") if value in ("native", "silu","w1_tp2_suite","m3_rss10","w2_q32_suite","w1_q32_suite") else ()
         dirty = [k for k, v in worker.vahs_stock.items() if k not in skip and current[k] != v]
         if value == "lazy":
+            from vllm_ascend_hotswap.adapters.markers import ROUTES
+            require(not ROUTES,"lazy marker route")
             require(
                 not w.attached
                 and not w.banks.committed_banks
-                and id(runner.cudagraph_manager) == worker.vahs_manager,
+                and id(runner.cudagraph_manager) == worker.vahs_manager
+                and worker.vahs_graphs==graph_ids(runner.cudagraph_manager)
+                and worker.vahs_memory==(torch.npu.memory_allocated(),torch.npu.memory_reserved()),
                 "lazy install captured graphs",
             )
         require(not dirty, f"leaked {dirty}")
-        return dict(rank=rank, all_restored=True, attached=w.attached, dangling_details=dirty)
+        return dict(rank=rank, all_restored=True, attached=w.attached, dangling_details=dirty,
+                    **(dict(graph_ids=worker.vahs_graphs,allocated_reserved=worker.vahs_memory)
+                       if value=="lazy" else {}))
     if op == "runtime":
         manager = runner.cudagraph_manager
         decode_descs = getattr(manager, "_decode_descs", None)
@@ -283,7 +394,7 @@ def probe(worker, op, value=None):
         mutations={k:cache_key(value,{**cfg,k:None},rank) for k in ("model","model_config","compile","cann","parallel","descriptors","schema")}
         require(len(set([key,*mutations.values()]))==8,"cache identity collision")
         return dict(key=key,mutations=mutations,allow=[getattr(m,"_allow_aot_compile",None) for m in wrappers(runner)],
-             boot_aot=any(getattr(m,"aot_compiled_fn",None) is not None or getattr(m,"_aot_compilation_path",None) for m in wrappers(runner)),
+             boot_aot=str(boot_artifact(runner)[0]),
              last=w.hook.last_invalidation)
     if op=="shadow_evidence":
         from vllm_ascend_hotswap.core.types import digest
@@ -320,41 +431,8 @@ def probe(worker, op, value=None):
             require("overlapping" in str(exc),str(exc))
             return str(exc)
         raise RuntimeError("aliased live cells accepted")
-    if op=="cache_negatives":
-        from unittest.mock import patch
-        hook=compiler_hook(worker)
-        target=next(m for m in model.modules() if hasattr(m,"_allow_aot_compile"))
-        cases={"_allow_aot_compile":True,"aot_compiled_fn":object(),"was_aot_compile_fn_loaded_from_disk":True,"counter":1}
-        rejected={}
-        from contextlib import ExitStack
-        for k,v in cases.items():
-            with ExitStack() as stack:
-                for key,default in (("_allow_aot_compile",False),("aot_compiled_fn",None),("was_aot_compile_fn_loaded_from_disk",False)):
-                    stack.enter_context(patch.object(target,key,v if key==k else default,create=True))
-                stack.enter_context(patch.object(hook,"aot_loaded_before",hook._loaded()-int(k=="counter"),create=True))
-                try:
-                    hook.assert_no_aot_bypass([target])
-                except CompiledOpBypassError as exc:
-                    rejected[k]=str(exc)
-        require(rejected.keys()==cases.keys(),"AOT contamination accepted")
-        return rejected
-    if op == "x1c":
-        hook = compiler_hook(worker)
-        # Inject the stale-load signal into a real live compile wrapper, restore even on rejection.
-        from unittest.mock import patch
-
-        target = next(m for m in model.modules() if hasattr(m, "_allow_aot_compile"))
-        with (
-            patch.object(hook, "aot_loaded_before", hook._loaded(), create=True),
-            patch.object(target, "_allow_aot_compile", False),
-            patch.object(target, "aot_compiled_fn", None, create=True),
-            patch.object(target, "was_aot_compile_fn_loaded_from_disk", True, create=True),
-        ):
-            try:
-                hook.assert_no_aot_bypass([target])
-            except CompiledOpBypassError as exc:
-                return str(exc)
-        raise RuntimeError("accepted stale AOT")
+    if op in ("cache_negatives","x1c"):
+        return contamination(worker,value or "boot_directory")
     if op == "norm":
         return live_norm(model)["path"]
     if op == "norm_target":

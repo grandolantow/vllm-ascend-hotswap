@@ -48,6 +48,11 @@ def intent(**kwargs):
     return PatchIntent("Base", state_compatibility=StateCompatibility.IDENTICAL, **kwargs)
 
 
+def lazy_norm(clean):
+    from .suites import equivalent
+    return intent(modules=(equivalent(norm=True),),recapture_clean_graph=clean)
+
+
 def canary_prompts(batch):
     return [
         "Continue counting by one. Use only numbers separated by commas.\n"
@@ -59,20 +64,20 @@ def canary_prompts(batch):
 
 class Session:
     def __init__(self, track, arm):
-        if os.getenv("VAHS_POPULATE_BOOT_AOT")=="1":
+        if os.getenv("VAHS_TARGET_ARM",arm)=="norm" or os.getenv("VAHS_POPULATE_BOOT_AOT")=="1":
             os.environ.update(VLLM_USE_AOT_COMPILE="1",VLLM_DISABLE_COMPILE_CACHE="0")
-        from vllm import LLM
 
         cards, model, _, _ = TRACKS[track]
         if arm.startswith("cold_silu_"):
             arm = "cold_silu"
-        self.arm = arm
+        self.arm = "lazy" if arm.startswith("lazy_") else arm
+        arm = os.getenv("VAHS_TARGET_ARM", arm)
         if arm == "reference_runtime":
             arm = "runtime"
         self.tp = len(cards)
         self.sizes = [1, 2] if self.tp == 2 else [1, 2, 4] if arm in ("runtime", "restart", "nz") else [1]
         mode = 3 if arm.removeprefix("cold_") in ("norm", "silu", "soak3", "reference3") else 0
-        if arm in ("w1_q32_suite","w1_tp2_suite","m3_rss10","w2_q32_suite"):
+        if arm in ("cold_native_tp2","lazy_q32","w1_q32_suite","w1_tp2_suite","m3_rss10","w2_q32_suite"):
             mode=3
         if os.getenv("VAHS_CAPTURE_SIZES"):
             self.sizes=list(map(int,os.environ["VAHS_CAPTURE_SIZES"].split(",")))
@@ -109,11 +114,16 @@ class Session:
                 enable_sleep_mode=True,
                 additional_config={"weight_nz_mode": 2 if arm == "nz" else 0},
             )
-        self.trace = Path.cwd() / ("profiles_" + arm)
-        if arm in ("vanilla", "lazy", "norm", "native","w1_q32_suite","w1_tp2_suite"):
+        self.topology=dict(model=model,tp=self.tp,sizes=self.sizes,mode=mode)
+        self.trace = Path.cwd() / ("profiles_" + self.arm)
+        if arm in ("vanilla", "lazy","lazy_q27","lazy_q32", "norm", "native","w1_q32_suite","w1_tp2_suite"):
             kw["profiler_config"] = dict(
                 profiler="torch", torch_profiler_dir=str(self.trace), torch_profiler_with_stack=False
             )
+        self.kw=kw
+        if self.arm.startswith("stock"):
+            return
+        from vllm import LLM
         if arm == "vanilla":
             kw["worker_extension_cls"] = probes.__name__ + ".ProfileOnly"
         else:
@@ -121,6 +131,12 @@ class Session:
                 ".Cold" if arm.startswith("cold_") else ".Measured"
             )
         self.llm = LLM(**kw)
+
+    def reference(self,name):
+        row=read(name)
+        require(row["ok"] and row["topology"]==self.topology and
+                row["process"]!=process_id(), "cold process or topology mismatch")
+        return row
 
     def rpc(self, op, value=None):
         rows = self.llm.collective_rpc("vahs_measure", args=(op, value), timeout=180)
@@ -183,6 +199,12 @@ class Session:
             for item in self.outputs(16, 16, 20)
         ]
 
+    def cold_qt(self):
+        reference,=[p["expected_top20"] for p in self.base if p["id"]=="top20"]
+        qt=[[{str(k):v for k,v in row} for row in prompt] for prompt in reference]
+        metrics.qt01(qt,self.qt())
+        return qt
+
     def tpot(self):
         times = {}
         for n in (1, 65):
@@ -223,7 +245,10 @@ class Session:
     def steady(self):
         tokens = self.tokens(dict(n=256))[0]
         timing = [self.tpot() for _ in range(5)]
-        return dict(tokens=tokens, tpot_ms=timing, hbm_mb=metrics.hbm(), **self.profile())
+        result=dict(tokens=tokens,tpot_ms=timing,hbm_mb=metrics.hbm(),**self.profile())
+        if self.arm=="lazy" and self.topology["model"]==W8:
+            result["qt"]=self.qt()
+        return result
 
     def check_cleanliness(self, stage=None):
         raw = self.link.check_cleanliness()
@@ -275,11 +300,14 @@ class Session:
         return dict(error=error, cleanliness=self.check_cleanliness())
 
     async def lazy(self):
-        vanilla = read("vanilla")["N0"]
+        vanilla = self.reference("stock0")
+        repeat=self.reference("stock1")
+        vanilla["aa_noise"]=metrics.aa_noise(vanilla,repeat)
+        metrics.compare(vanilla,repeat)
         h0 = self.steady()
         result = dict(H0=h0, phase0=metrics.compare(vanilla, h0))
         result["phase0"]["hbm_delta_mb"] = h0["hbm_mb"] - vanilla["hbm_mb"]
-        require(result["phase0"]["hbm_delta_mb"] <= 16, "extra lazy HBM")
+        require(result["phase0"]["hbm_delta_mb"] == 0, "extra lazy HBM")
         for clean in (False, True):
             result["planB" if clean else "planA"] = dict(samples=[])
         for repeat in range(5):
@@ -287,11 +315,12 @@ class Session:
                 plan = result["planB" if clean else "planA"]
                 apply = await self.switch(
                     intent(slots={"attention@1": MARKER}, recapture_clean_graph=clean)
+                    if self.topology["mode"]==0 else lazy_norm(clean)
                 )
                 require(apply["receipt"]["witness"]["clean_graph_verified"] == clean, "wrong graph plan")
-                active = self.steady() if not repeat else dict(tpot_ms=[self.tpot()])
+                active = self.steady()
                 rb = await self.switch()
-                restored = self.steady() if not repeat else dict(tpot_ms=[self.tpot()])
+                restored = self.steady()
                 plan["samples"].append(
                     dict(repeat=repeat, apply=apply, H1=active, rollback=rb, H2=restored)
                 )
@@ -300,6 +329,8 @@ class Session:
             plan = result[name]
             samples = plan["samples"]
             for phase in ("H1", "H2"):
+                for sample in samples:
+                    metrics.compare(vanilla,sample[phase],name=="planA" and phase=="H1")
                 data = dict(samples[0][phase], tpot_ms=[median(x[phase]["tpot_ms"]) for x in samples])
                 plan[phase] = dict(
                     **metrics.compare(vanilla, data, name == "planA" and phase == "H1"),
@@ -314,13 +345,13 @@ class Session:
 
     async def compiled(self):
         norm = self.arm in ("norm","w1_q32_suite")
-        cold = read("cold_norm" if norm else "cold_silu")
+        cold = self.reference("cold_norm" if norm else "cold_silu")
         result = {}
         if norm:
             result.update(X1c=self.rpc("x1c"), unfused=self.rpc("norm"))
-            qt = self.qt()
+            qt = self.cold_qt()
             atomic("qt_base.json", qt)
-            result["before"] = self.steady()
+            result["before"] = dict(self.steady(),aa_noise=self.noise)
         change = intent(modules=(probes.source(norm)[2],))
         if norm:
             result["X1a"] = await self.negative(
@@ -364,17 +395,7 @@ class Session:
             result["QT01"] = metrics.qt01(qt, restored)
             result["after"] = self.steady()
             result["rollback_delta"] = metrics.compare(result["before"], result["after"])
-            hw = result["active"]["traces"][1]["duration_us"]
-
-            def duration(name):
-                return sum(v for k, v in hw.items() if name.lower() in k.lower())
-
-            require(
-                duration("aclnnAddRmsNormQuant") > 1000
-                and duration("split_qkv_rmsnorm_rope") > 500
-                and duration("_triton_rope") == 0,
-                "missing fused HW path",
-            )
+            metrics.fusion_trace(result["active"])
             dk = result["active"]["kernels"] - result["before"]["kernels"]
             ratio = median(result["active"]["tpot_ms"]) / median(result["before"]["tpot_ms"])
             metrics.check_w8_tax(dk, ratio, result["rollback_delta"]["aa_noise"])
@@ -409,7 +430,7 @@ class Session:
 
     async def native(self):
         refs = {r["name"]: NativeArtifactRef(**r) for r in read("native/manifest")}
-        cold = read("cold_native")
+        cold = self.reference("cold_native")
         ref = refs["v1_exact"]
         import shutil
         import tempfile
@@ -556,7 +577,7 @@ class Session:
                     module, new_source=module.new_source.replace(" * 0.99)", f" * {0.99 - i * 0.001})")
                 )
                 change = intent(modules=(module,))
-            expected = read(f"cold_silu_{i}")["canaries"] if compiled else self.base
+            expected = self.reference(f"cold_silu_{i}")["canaries"] if compiled else self.base
             apply = await self.switch(change, expected)
             rb = await self.switch(restore=expected)
             atomic(f"cycle_{i + 1}.json", dict(apply=apply, rollback=rb))
@@ -578,7 +599,7 @@ class Session:
                 require(devices[j]["pid"] == pid, "worker PID changed")
                 processes[f"worker{j}"] = dict(metrics.proc(pid), anatomy=anatomy[j])
             rows.append(
-                dict(cycle=i + 1, processes=processes, devices=devices, tpot_ms=tpot, rollback_diff=delta)
+                dict(cycle=i + 1, aa_noise=self.noise, processes=processes, devices=devices, tpot_ms=tpot, rollback_diff=delta)
             )
             if compiled:
                 rows[-1]["candidate"] = apply["receipt"]["version"]
@@ -607,10 +628,11 @@ class Session:
         if self.arm == "vanilla":
             self.canaries()
             return dict(N0=self.steady())
-        if self.arm.startswith("reference"):
-            return dict(canaries=self.canaries())
+        if self.arm.startswith(("reference","base_reference","aa_reference")):
+            return dict(canaries=self.canaries(),logits=self.logits(self.arm),topology=self.topology,
+                        process=process_id(),tpot_ms=[self.tpot() for _ in range(5)])
         if self.arm.startswith("cold_"):
-            return dict(canaries=self.canaries(), logits=self.logits(self.arm))
+            return dict(canaries=self.canaries(), logits=self.logits(self.arm),topology=self.topology,process=process_id())
         self.rpc("before", self.arm)
         self.link = VllmAscendHotSwapAdapter(self.llm, range(self.tp), generate=self.tokens,max_banks=3 if self.arm=="w1_tp2_suite" else 2)
         self.link.install(baseline_mode="adopt_stock", incarnation_epoch=int(self.arm == "restart"))
@@ -643,9 +665,16 @@ class Session:
                 if self.arm == "runtime"
                 else "reference0"
             )
-            self.base = self.canaries() if os.getenv("VAHS_CAMPAIGN_ARM") else read(name)["canaries"]
+            primary=self.reference("base_reference" if os.getenv("VAHS_TARGET_ARM") else name)
+            self.base=primary["canaries"]
+            self.original=primary["logits"]
+            if self.arm in ("norm","w1_q32_suite","soak","soak3"):
+                repeat=self.reference("aa_reference")
+                self.noise=metrics.aa_noise(primary,repeat)
+                require(primary["canaries"]==repeat["canaries"] and
+                        metrics.difference(primary["logits"],repeat["logits"])==0,"A/A numerical drift")
             if self.arm != "lazy":
-                self.original = self.logits(self.arm + "_base")
+                require(metrics.difference(self.logits(self.arm+"_base"),self.original)==0,"cold Base drift")
             if self.arm in ("w1_q32_suite","w1_tp2_suite","m3_rss10","w2_q32_suite"):
                 from . import suites
                 return await getattr(suites,self.arm)(self)
@@ -663,12 +692,79 @@ class Session:
             self.tx.close()
 
 
-def main(track, arm=None):
+def process_id():
+    # Container PID namespaces can both assign pid 1.
+    return [os.readlink("/proc/self/ns/pid"),os.getpid()]
+
+
+def roles(arm):
+    if arm.startswith("cold_") or arm in ("bench","w2_redrsi_plugin","online","restart","nz"):
+        return [arm]
+    prefix=["base_reference"]
+    if arm in ("norm","w1_q32_suite","soak","soak3"):
+        prefix.append("aa_reference")
+    if arm.startswith("lazy"):
+        prefix.extend(("stock0","stock1"))
+    return [*prefix,arm,*(["restart"] if arm=="runtime" and os.getenv("VAHS_CAMPAIGN_ARM") else [])]
+
+
+def sequence(track,target):
+    for role in roles(target):
+        env=dict(os.environ,VAHS_TARGET_ARM=target,VAHS_ARM=role)
+        for key in ("VLLM_CACHE_ROOT","TORCHINDUCTOR_CACHE_DIR","ASCEND_CACHE_PATH","TRITON_CACHE_DIR"):
+            env[key]=str(Path(env[key])/target/role)
+            Path(env[key]).mkdir(parents=True,exist_ok=True)
+        subprocess.run([sys.executable,"-m",__spec__.name,track,role],env=env,check=True)
+
+
+def stock(session):
+    env={k:v for k,v in os.environ.items() if not k.startswith(("VAHS_","OPEN_RSI","PYTHONPATH"))}
+    env["VLLM_PLUGINS"]="ascend"
+    cmd=[sys.executable,"-I",str(Path(__file__).with_name("stock.py"))]
+    traces=[]
+    with subprocess.Popen(cmd,env=env,text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE) as child:
+        try:
+            child.stdin.write(json.dumps([session.kw,canary_prompts(16)])+"\n")
+            child.stdin.flush()
+            prior={}
+            for line in child.stdout:
+                if not line.startswith("STOCK_RESULT "):
+                    print(line,end="")
+                    continue
+                row=json.loads(line.split(" ",1)[1])
+                if "pid" in row:
+                    require(row["pid"]==child.pid,"stock identity")
+                    result=dict(row,process=[os.readlink("/proc/self/ns/pid"),child.pid],
+                                topology=session.topology,hbm_mb=metrics.hbm())
+                elif "qt" in row:
+                    result["qt"]=row["qt"]
+                else:
+                    current=probes.trace_files(session.trace)
+                    traces.append(probes.kernels([p for p,t in current.items() if prior.get(p)!=t]))
+                    prior=current
+                child.stdin.write("continue\n")
+                child.stdin.flush()
+            require(child.wait()==0 and len(traces)==2,"stock process failed")
+        finally:
+            if child.poll() is None:
+                child.kill()
+    steps=probes.decode_kernels(*(t.pop("sequences") for t in traces))
+    require(len(steps)==session.tp and all(r==steps[0] for r in steps),"stock rank traces")
+    require(session.topology["model"]!=W8 or "qt" in result,"missing W8 stock Top-20")
+    return dict(result,kernels=steps[0][0],steps=steps,traces=traces)
+
+
+def main(track, arm=None,target=None):
     _, model, arms, _ = TRACKS[track]
+    if arm=="sequence":
+        return sequence(track,target)
     if arm is None:
         if track.startswith("t3"):
             subprocess.run(["bash", str(ROOT / "va_ascendc_hotswap/build.sh"), "native"], check=True)
         for name in arms:
+            if name in ("lazy","norm","soak","soak3"):
+                sequence(track,name)
+                continue
             env = dict(os.environ, VAHS_ARM=name)
             for key in (
                 "VLLM_CACHE_ROOT",
@@ -685,6 +781,8 @@ def main(track, arm=None):
     if arm=="w2_redrsi_plugin" or (arm=="restart" and os.getenv("VAHS_CAMPAIGN_ARM")):
         from .online import plugin_suite
         result=plugin_suite(model,arm=="w2_redrsi_plugin")
+    elif arm.startswith("stock"):
+        result=stock(Session(track,arm))
     elif arm == "bench":
         result = metrics.bench(model)
     elif arm == "online":
@@ -693,7 +791,7 @@ def main(track, arm=None):
         result = online(model)
     else:
         result = asyncio.run(Session(track, arm).run())
-    atomic(arm + ".json", dict(ok=True, **result))
+    atomic(arm + ".json", dict(ok=True,model_id=model, **result))
 
 
 if __name__ == "__main__":

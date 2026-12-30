@@ -38,6 +38,7 @@ def bind_candidate(spec, model, stack):
             plan = SimpleNamespace(requires_compiler_invalidation=True)
 
         capture = Capture()
+        capture.intent=SimpleNamespace(modules=patches)
         capture.model, capture.binder = model, binder
         for slot, symbol in enumerate(spec["targets"]):
             capture._patch_one(stack, symbol, slot)
@@ -66,7 +67,10 @@ def compile_unit(spec, device):
             (torch.distributed, "new_group"),
         ):
             stack.patch(obj, key, forbidden)
-        factory = getattr(import_module(module), name)
+        factory_module = import_module(module)
+        if hasattr(factory_module,"install_parallel"):
+            factory_module.install_parallel(spec,stack)
+        factory = getattr(factory_module, name)
         fx.attach(stack)
         fn, args, kwargs, backend = factory(spec, fake)
         from torch.utils._pytree import tree_leaves

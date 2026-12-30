@@ -248,13 +248,34 @@ def specification(worker, intent, term, epoch):
     wire = to_wire(intent)
     for ref in wire["native_artifacts"] + wire["parent_native_artifacts"]:
         ref.pop("path")
+    # Reproduce the serving shape limits without copying scheduler state,
+    # group handles, model objects or any weight storage into the child.
+    limits = {}
+    for owner, names in (
+        (model, ("max_model_len", "tokenizer_mode")),
+        (getattr(worker.cfg,"scheduler_config",None), ("max_num_seqs","max_num_batched_tokens")),
+        (getattr(worker.cfg,"cache_config",None), ("block_size",)),
+    ):
+        for key in names:
+            value=getattr(owner,key,None)
+            if type(value) in (int,str):
+                limits[key]=value
+    speculative=getattr(worker.cfg,"speculative_config",None)
+    if getattr(speculative,"method",None)=="ngram":
+        limits["speculative_config"]={key:getattr(speculative,key) for key in (
+            "method","num_speculative_tokens","prompt_lookup_min","prompt_lookup_max"
+        ) if getattr(speculative,key,None) is not None}
     return dict(
         identity=identity,
         targets=list(plan.executable_targets),
+        parallel=dict(tp=getattr(base,"tp_size",1),dp=getattr(base,"dp_size",1),
+                      ep=getattr(base,"ep_enabled",False),
+                      **{k:getattr(worker.identity,k,0) for k in ("rank","tp_rank","dp_rank","ep_rank")}),
         factory_config=dict(model=base.model_ref, dtype=str(getattr(model,"dtype","bfloat16")).removeprefix("torch."),
             quantization=getattr(model,"quantization",None), tensor_parallel_size=getattr(base,"tp_size",1),
             trust_remote_code=True, enable_expert_parallel=getattr(base,"ep_enabled",False),
-            language_model_only=True, enable_prefix_caching=False,
+            language_model_only=getattr(model,"language_model_only",True), enable_prefix_caching=False,
+            **limits,
             compilation_config=dict(mode=3,cudagraph_mode="FULL_DECODE_ONLY",
                 cudagraph_capture_sizes=list(worker.caps.captured_buckets)),
             additional_config=to_wire(getattr(worker.cfg, "additional_config", {}) or {})),

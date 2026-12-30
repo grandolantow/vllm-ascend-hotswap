@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 import time
+from urllib.error import HTTPError
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
 from tools.dual4_ds41_rsi import ring_manager as rings
@@ -14,7 +15,7 @@ from tools.v2_950dt_verify.metrics import rollback_metrics
 from tools.v2_950dt_verify.common import atomic,require,lease
 
 
-def dp4_probes(client, initial):
+def dp4_inventory(initial):
     require(len(initial) == 4 and {r["rank"] for r in initial} == set(range(4)), "DP4 ranks")
     descriptors = initial[0]["capabilities"]["descriptors"]
     for row in initial:
@@ -26,8 +27,22 @@ def dp4_probes(client, initial):
     # across replicas, keeping the separate numerical reference at global BS16.
     sizes = sorted({d[1] for d in descriptors.values()})
     require(len(sizes) > 1 and all(type(n) is int and n > 0 for n in sizes), "invalid DP4 sizes")
+    return descriptors,sizes
+
+
+def dp4_probes(client,initial):
+    descriptors,sizes=dp4_inventory(initial)
     probes = http_probes(client, [n * 4 for n in sizes])
     return descriptors, sizes, [dict(p, speculative=True) for p in probes]
+
+
+def independent_base(p,initial,ref):
+    descriptors,sizes=dp4_inventory(initial)
+    workers={r["incarnation"]["worker_uuid"] for r in initial}
+    require(len(workers)==len(set(ref["workers"]))==4 and not workers.intersection(ref["workers"])
+            and p["model"]==ref["model"] and p["flags"]==ref["flags"] and ref["image"]==p["image"]
+            and ref["descriptors"]==descriptors and ref["sizes"]==sizes,"wrong DS cold topology or identity")
+    return descriptors,sizes,ref["base"]
 
 
 def execute(root,p,deadline):
@@ -38,8 +53,11 @@ def execute(root,p,deadline):
     def control(action,**kw):
         check()
         return c.control(action,**kw)
-    descriptors, sizes, base = dp4_probes(c, control("tx_inspect"))
+    from tools.v2_950dt_verify.redrsi_cases import expected_rejection
+    from tools.v2_950dt_verify.suites import verify_shadow
+    descriptors,sizes,base=independent_base(p,control("tx_inspect"),json.loads((work/"cold_reference.json").read_text()))
     modules=json.loads((work/"candidates.json").read_text())
+    require(len({modules[i]["new_source"] for i in (0,1,4)})==3,"duplicate DS candidate")
     def intent(i,**kw):
         return dict(base_version="Base",state_compatibility="identical",modules=[modules[i]],**kw)
     def verified(receipt):
@@ -82,27 +100,32 @@ def execute(root,p,deadline):
     for i in range(5):
         cycle(f"HW-08/clean-{i}",intent(0,recapture_clean_graph=True))
     for i in (2,3):
-        neg=control("tx_apply",intent=intent(i,recapture_clean_graph=True),probes=base,restore_probes=base)
+        try:
+            neg=control("tx_apply",intent=intent(i,recapture_clean_graph=True),probes=base,restore_probes=base)
+        except HTTPError as exc:
+            neg=dict(http_status=exc.code,error=exc.read().decode())
         atomic(work/f"HW-08/negative-{i}.json",neg)
-        require((neg.get("error") or neg.get("verdict")=="REJECTED") and
+        require(expected_rejection(i,neg) and (neg.get("error") or neg.get("verdict")=="REJECTED") and
                 control("tx_status")==dict(head="Base",pending=False),"negative admitted or fenced")
     scores = []
     for i in range(10):
         score,applied=cycle(f"HW-11/bank-{i}",intent(i%2),warm=i%2==0)
         scores.append(score)
-    if p["ring"]=="ring0" and deadline-time.monotonic()>=120:
-        for i in range(3):
-            check()
-            try:
-                jobs=c.shadow_compile(intent(1))
-                require(len(jobs)==4 and all(r["shadow_backend"]=="cpu_fake" for r in jobs),"shadow path")
-                evidence=control("tx_prepare_status")
-                expected={r["rank"]:r["compiler_witness"]["compiler_artifact_digest_after"] for r in applied["witness"]["ranks"]}
-                require(all(r["fx_digest"]==expected[r["rank"]] for r in evidence),"DS shadow FX mismatch")
-                atomic(work/f"HW-14/job-{i}.json",evidence)
-            finally:
-                c.control("tx_cancel_prepare")
-    return dict(rollback_ms=[r["elapsed_ms"] for r in scores],
+    shadow_proofs=[]
+    for i,index in enumerate((0,1,4)):
+        check()
+        change=intent(index)
+        _,sync=cycle(f"HW-14/sync-{i}",change)
+        try:
+            jobs=c.shadow_compile(change)
+            verify_shadow(jobs,sync["witness"]["ranks"],4)
+            proof=dict(jobs=jobs,intent=change)
+            atomic(work/f"HW-14/job-{i}.json",proof)
+            shadow_proofs.append(proof)
+        finally:
+            c.control("tx_cancel_prepare")
+    require(len(shadow_proofs)==3,"incomplete DS shadow matrix")
+    return dict(shadow=shadow_proofs,rollback_ms=[r["elapsed_ms"] for r in scores],
                 rollback_switch_ms=[r["switch_ms"] for r in scores], rollbacks=scores)
 
 

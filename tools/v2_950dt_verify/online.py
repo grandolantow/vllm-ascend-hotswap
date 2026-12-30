@@ -251,7 +251,7 @@ def online(model):
 
 
 def http_probes(client, sizes):
-    """Get a greedy numerical reference before opening a transaction."""
+    """Collect greedy probes from an isolated, topology-matched cold server."""
     from .live import canary_prompts
     probes=[]
     for n in sorted(set(sizes)|{16}):
@@ -285,7 +285,7 @@ def http_probes(client, sizes):
     return probes
 
 
-def launch_vllm_server(model,official_plugin,*,cold=False):
+def launch_vllm_server(model,official_plugin,*,cold=False,role="."):
     from vllm_ascend_hotswap.client import HotSwapClient
     from vllm_ascend_hotswap.plugins.endpoint import detect_mode
     port=int(os.environ["VLLM_HTTP_PORT"])
@@ -295,7 +295,8 @@ def launch_vllm_server(model,official_plugin,*,cold=False):
     if official_plugin:
         require(detect_mode()=="native","switch13 lacks official endpoint plugin support")
     control=HotSwapClient(None,ranks=range(2 if official_plugin else 1),mode=mode)
-    env=control.launch_env(os.environ,Path.cwd()/("cold-ledger" if cold else "."),token)
+    client.generation=control.generation
+    env=control.launch_env(os.environ,Path.cwd()/role,token)
     env.update(VAHS_DISABLE_ENDPOINT_PLUGIN=str(int(not official_plugin)),OPEN_RSI_CONTROL_TOKEN=token)
     comp=dict(mode=3 if official_plugin else 0,cudagraph_mode="FULL_DECODE_ONLY",cudagraph_capture_sizes=[1,2,4])
     flags=["--host","127.0.0.1","--port",str(port),"--tensor-parallel-size","2" if official_plugin else "1",
@@ -308,8 +309,9 @@ def launch_vllm_server(model,official_plugin,*,cold=False):
     cmd=control.launch_command(sys.executable,[model,*flags] if official_plugin else ["--model",model,*flags])
     if cold:
         cmd[-1]="tools.v2_950dt_verify.redrsi_cases.ColdPlugin"
+    if role!=".":
         for key in ("VLLM_CACHE_ROOT","TORCHINDUCTOR_CACHE_DIR","ASCEND_CACHE_PATH","TRITON_CACHE_DIR"):
-            env[key]=str(Path.cwd()/"cache"/"cold"/key)
+            env[key]=str(Path.cwd()/"cache"/role/key)
     if not official_plugin:
         cmd=[sys.executable,SUITE+"/orsi_vllm_entrypoint.py",*cmd[3:]]
     process=subprocess.Popen(cmd,env=env)
@@ -341,7 +343,18 @@ def plugin_suite(model,official):
     from .live import read,canary_prompts
     from .suites import equivalent
     from vllm_ascend_hotswap.core.types import to_wire
+    if official:
+        ref,server=launch_vllm_server(model,True,role="golden")
+        try:
+            wait_control(ref,server)
+            probes=http_probes(ref,[1,2,4])
+            ids=ref.completion(probes[0]["prompts"][0],64)
+            atomic("HW-19/golden.json",dict(pid=server.pid,model=model,tp=2,probes=probes,ids=ids))
+        finally:
+            stop_server(server)
     c,p=launch_vllm_server(model,official)
+    if official:
+        require(p.pid!=server.pid,"self-reference")
     rows=[]
     try:
         status=wait_control(c,p)
@@ -366,7 +379,6 @@ def plugin_suite(model,official):
             c.expect_http_error(401,None if i%2 else "wrong")
             c.expect_http_error(403,c.token,generation="wrong")
             require(c.control("tx_status")==dict(head="Base",pending=False),"auth")
-        probes=http_probes(c,[1,2,4])
         change=dict(base_version="Base",state_compatibility="identical")
         if official:
             change["modules"]=[to_wire(equivalent())]
@@ -390,15 +402,26 @@ def plugin_suite(model,official):
             rows.append(dict(decision=decision,clean=clean))
         if official:
             from .redrsi_cases import run
-            accepted=run(c,probes)
+            def verify(index):
+                nonlocal p,c
+                stop_server(p)
+                cold,child=launch_vllm_server(model,True,cold=True,role=f"cold-{index}")
+                try:
+                    wait_control(cold,child)
+                    check=http_probes(cold,[1,2,4])
+                    require(child.pid!=p.pid and check==probes and
+                            cold.completion(probes[0]["prompts"][0],64)==ids,"cold verify drift")
+                    atomic(f"HW-19/cold-{index}.json",dict(pid=child.pid,probes=check))
+                    if index==1:
+                        atomic("HW-19/cold.json",dict(pid=child.pid,probes=check))
+                finally:
+                    stop_server(child)
+                if index!=1:
+                    c,p=launch_vllm_server(model,True,role="accepted-base")
+                    require(wait_control(c,p)["head"]=="Base","fresh Base unavailable")
+                return True
+            run(lambda:c,probes,ids,verify)
     finally:
-        stop_server(p)
-    if official and accepted:
-        c,p=launch_vllm_server(model,True,cold=True)
-        try:
-            wait_control(c,p)
-            require(http_probes(c,[1,2,4])==probes,"cold verify drift")
-            atomic("HW-19/cold.json",dict(probes=probes))
-        finally:
+        if p.poll() is None:
             stop_server(p)
     return dict(plugin="native" if official else "compat",trials=rows)

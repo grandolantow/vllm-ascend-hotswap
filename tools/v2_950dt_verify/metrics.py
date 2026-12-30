@@ -73,11 +73,19 @@ def w8_fusions(counts):
 
     validate_w8a8_fusions(counts)
     require(
-        counts["fusible_add_rmsnorm_quant_edges"] >= 127
-        and counts["fusible_qknorm_rope_edges"] >= 128
+        counts["fusible_add_rmsnorm_quant_edges"] == 127
+        and counts["fusible_qknorm_rope_edges"] == 128
         and not counts.get("unclassified_norms", 0),
         "fusion lost",
     )
+
+
+def fusion_trace(profile):
+    hw=profile["traces"][1]["duration_us"]
+    def duration(name):
+        return sum(v for k,v in hw.items() if name.lower() in k.lower())
+    require(duration("aclnnAddRmsNormQuant")>1000 and duration("split_qkv_rmsnorm_rope")>500
+            and duration("_triton_rope")==0,"missing fused HW path")
 
 
 def native_parity(diff, parity, restored, tokens, base_tokens, exact_diff=None):
@@ -138,10 +146,18 @@ def check_w8_tax(dk, ratio, noise):
     require(tax_ok(dk, ratio, noise, "plan_a"), f"W8A8 tax: dk={dk}, TPOT={ratio}, AA={noise}")
 
 
+def aa_noise(a,b):
+    require(a["process"]!=b["process"] and a["topology"]==b["topology"],"A/A process or topology")
+    for row in (a,b):
+        require(len(row["tpot_ms"])>=5 and all(math.isfinite(x) and x>0 for x in row["tpot_ms"]),"A/A timing")
+    return abs(median(b["tpot_ms"])/median(a["tpot_ms"])-1)
+
+
 def compare(base, row, marker=False):
     ratio = median(row["tpot_ms"]) / median(base["tpot_ms"])
-    xs = base["tpot_ms"]
-    noise = abs(median(xs[::2]) / median(xs[1::2]) - 1)
+    noise=base["aa_noise"]
+    if "qt" in base:
+        qt01(base["qt"],row["qt"])
     dk = row["kernels"] - base["kernels"]
     require(row["tokens"] == base["tokens"] and len(row["tokens"]) == 256, "256-token drift")
     require(tpot_ok(ratio, noise), f"TPOT ratio {ratio} outside bounds, AA {noise}")
@@ -231,8 +247,7 @@ def convergence(rows):
 
     slope = linear_regression(range(10), [rss(r) for r in rows[5:]]).slope
     host = ("driver", "engine_core")
-    aa = [r["tpot_ms"] for r in rows[5:10]]
-    aa_noise = abs(median(aa[::2]) / median(aa[1::2]) - 1)
+    aa_noise=start["aa_noise"]
     result = dict(
         slope_kib=slope,
         aa_noise=aa_noise,
@@ -392,7 +407,10 @@ def overlap_pair(proof,runs):
     def phase(run):
         return run["run"]["apply"]["receipt"]["phase_timings"]
     def steps(run):
-        return median(t for p in run["run"]["apply"]["receipt"]["witness"]["probes"] for t in p["step_ms"])
+        values=run["step_ms"]
+        require(len(values)==64*len(run["times"]) and values and
+                all(math.isfinite(t) and t>0 for t in values),"invalid evaluation steps")
+        return median(values)
     cs=phase(b)["recompile_ms"]/1000
     es=b["wall"]-b["run"]["apply"]["elapsed_ms"]/1000
     require(min(cs,es)>0 and min(cs,es)/(cs+es)>=.25,"unbalanced serial run")
